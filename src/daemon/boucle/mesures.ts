@@ -19,6 +19,13 @@ export interface MesuresEtape {
   jetons: Jetons | null;
   coutUsd: Compteur | null;
   quotas: Quotas | null;
+  echeancesQuotaVues?: Partial<Record<Quota['statut'], Record<string, number[]>>>;
+}
+
+export function mesuresPubliques(mesures: MesuresEtape) {
+  const publiques = { ...mesures };
+  delete publiques.echeancesQuotaVues;
+  return publiques;
 }
 
 export interface ChronologieBoucle {
@@ -135,15 +142,25 @@ export function ajouterQuota(
   const type = kind !== null && TYPES_QUOTA.has(kind) ? kind : 'inconnu';
   const parStatut = mesures.quotas?.[statut];
   const precedent = parStatut?.[type];
+  const echeance = nombre(resetsAt);
+  // -1 représente un signal sans échéance, hors du domaine des dates validées.
+  const cle = echeance ?? -1;
+  const vuesParStatut = mesures.echeancesQuotaVues?.[statut];
+  const vues = vuesParStatut?.[type] ?? (precedent ? [precedent.resetsAt ?? -1] : []);
+  if (vues.includes(cle)) return mesures;
   return {
     ...mesures,
+    echeancesQuotaVues: {
+      ...mesures.echeancesQuotaVues,
+      [statut]: { ...vuesParStatut, [type]: [...vues, cle] },
+    },
     quotas: {
       ...mesures.quotas,
       [statut]: {
         ...parStatut,
         [type]: {
           nombre: (precedent?.nombre ?? 0) + 1,
-          resetsAt: nombre(resetsAt) ?? precedent?.resetsAt ?? null,
+          resetsAt: echeance ?? precedent?.resetsAt ?? null,
         },
       },
     },

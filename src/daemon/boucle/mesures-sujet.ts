@@ -1,5 +1,5 @@
 import type { lirePourSujet } from './depot.js';
-import { lireMesuresBoucle, type MesuresEtape } from './mesures.js';
+import { lireMesuresBoucle, mesuresPubliques, type MesuresEtape } from './mesures.js';
 
 type Compteur = NonNullable<MesuresEtape['coutUsd']>;
 type Valeur = number | Compteur | null | undefined;
@@ -46,7 +46,7 @@ export function lireMesuresSujet(enregistrements: ReturnType<typeof lirePourSuje
       etapes: etat.etapes.map(({ type, tentative, mesures }) => ({
         type,
         tentative,
-        mesures: mesures ?? null,
+        mesures: mesures ? mesuresPubliques(mesures) : null,
       })),
     };
   });

@@ -118,6 +118,7 @@ La relecture de la PR #217 par le lab (DM 109455) a relevé trois défauts :
 - **L'unité de `resetsAt`.** Les deux CLI l'émettent en secondes Unix, et ce test le fige.
 
 - _Acceptation._ Couvert par `test/conversation-mesures-reprise.test.ts` et `test/boucle/mesures-quotas.test.ts` (308da6d, 7 cas), écrits par le testeur avant le code. Unité établie : claude 2.1.332 compare `resetsAt` à `Date.now()/1000`. Le protocole de codex 0.167.0 documente des secondes, que l'app-server recopie telles quelles.
+- _Révision._ Fait par le dev. Après un `thread/resume`, codex part sans référence (`cumulPrecedent = null`) : le premier tour vaut `null`, et son total sert de référence au suivant. `ajouterQuota` garde les échéances déjà vues dans un champ interne de l'étape, `echeancesQuotaVues`, qui ne contient que des nombres. `-1` y note un signal sans échéance. `mesuresPubliques` retire ce champ des réponses de l'API et de la CLI. Pour une étape enregistrée avant cette retouche, seule la dernière échéance est connue.
 
 ## 5. Pièges
 

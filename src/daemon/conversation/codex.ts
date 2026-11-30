@@ -188,6 +188,7 @@ export class CodexDriver implements ConversationDriver {
   constructor(opts: CodexDriverOptions) {
     this.opts = opts;
     this.threadId = opts.sessionId;
+    if (opts.resume) this.cumulPrecedent = null;
     this.settings = opts.settings ?? DEFAULT_SETTINGS;
   }
 

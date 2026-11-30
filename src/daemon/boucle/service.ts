@@ -21,7 +21,7 @@ import {
   type EmpreinteEnvironnement,
 } from './controles.js';
 import * as depotBoucle from './depot.js';
-import { transition, type EtatBoucle, type EvenementBoucle } from './etat.js';
+import { transition, type EtatBoucle, type EvenementBoucle, type Tentative } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
 import { lireReglagesBoucle, type ReglagesBoucle } from './reglages.js';
 import {
@@ -37,6 +37,7 @@ import {
   ajouterTour,
   collecter,
   lireMesuresBoucle,
+  mesuresPubliques,
   mesuresVides,
   type ChronologieBoucle,
 } from './mesures.js';
@@ -286,9 +287,11 @@ export class ServiceBoucle {
     const mesures = etat && collecter(() => lireMesuresBoucle(etat.etapes, etat.chronologie));
     const tempsParEtapeMs: Record<string, number> = {};
     const historique = [];
+    const etapePublique = (etape: Tentative) =>
+      etape.mesures ? { ...etape, mesures: mesuresPubliques(etape.mesures) } : etape;
     for (const etape of etat?.etapes ?? []) {
       if (etape.issue === null || etape.fin === undefined) continue;
-      historique.push(etape);
+      historique.push(etapePublique(etape));
       const dureeMurale = etape.fin - etape.debut;
       const duree = dureeMurale >= 0 ? dureeMurale : (etape.mesures?.dureeMs ?? 0);
       tempsParEtapeMs[etape.type] = (tempsParEtapeMs[etape.type] ?? 0) + duree;
@@ -298,7 +301,8 @@ export class ServiceBoucle {
     const escalade = etat?.escalade;
     return {
       phase: etat?.phase ?? null,
-      etapeCourante: courante?.issue === null && courante.type === etat?.phase ? courante : null,
+      etapeCourante:
+        courante?.issue === null && courante.type === etat?.phase ? etapePublique(courante) : null,
       historique,
       plan: plan === undefined ? null : textePublic(plan),
       escalade: escalade
