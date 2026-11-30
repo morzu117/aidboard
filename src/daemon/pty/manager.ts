@@ -1,11 +1,24 @@
+import { execFileSync, spawn as spawnProcess } from 'node:child_process';
+import { GIT_ENV_DECOUVERTE } from '../git/exec.js';
+import {
+  environnementIsole,
+  envelopper,
+  profilPour,
+  spawnChildIsole,
+} from '../isolation/lanceur.js';
+import type { ConsignerGroupe } from '../boucle/groupes.js';
+import type { RoleEtape } from '../boucle/reglages.js';
 import { envSwarph } from '../mesh/env.js';
 import type { MeshRegistry } from '../mesh/registre.js';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readSync,
+  readlinkSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -47,6 +60,7 @@ import { homedir } from 'node:os';
 import { poseUneQuestion } from '../../shared/question.js';
 import { REMOTE_CONTROL, type RemoteControlState } from '../../shared/agentSettings.js';
 
+const fsIsolation = { existsSync, lstatSync, statSync, readlinkSync, realpathSync };
 const ulid = monotonicFactory();
 /** D70 : bornes des pièces jointes d'un message. */
 const ATTACHMENTS_MAX = 5;
@@ -77,6 +91,7 @@ export interface LiveAgent {
   exit: { exitCode: number | null; signal: number | null; reason: string } | null;
   stopReason?: StopReason;
   kind: SpawnKind;
+  isole?: boolean;
   mesh?: string;
   /** dernière sortie du terminal (ms) : le silence fonde l'estimation */
   lastOutputAt: number;
@@ -96,6 +111,7 @@ export interface LiveStream {
   runId: string;
   workspaceId: string;
   kind: SpawnKind;
+  isole?: boolean;
   driver: ConversationDriver;
   exited: boolean;
   exit: { exitCode: number | null; signal: NodeJS.Signals | null; reason: string } | null;
@@ -116,6 +132,7 @@ export interface ManagerDeps {
   db: Db;
   paths: AidPaths;
   config: AidConfig;
+  bwrapBin?: string;
   meshes?: () => MeshRegistry;
   auth: AuthState;
   port: () => number;
@@ -185,6 +202,7 @@ export class AgentManager {
   /** D71 : dernier catalogue annoncé par un pilote codex, gardé après sa sortie. */
   private codexCatalog: ModelOption[] = [];
   // à part de `LiveStream` (interface publique, D62) : `recordStreamEvent` et `inputStream` en ont besoin hors du closure de `spawnStream`.
+  private groupesBoucle = new Map<string, { pid: number; sortie: Promise<void> }>();
   private streamSubscribers = new Map<string, Set<(ev: ConversationEvent) => void>>();
   private readonly ticker: NodeJS.Timeout;
 
@@ -261,7 +279,78 @@ export class AgentManager {
     return [...this.live.values()].filter((a) => !a.exited);
   }
 
-  spawn(o: { topicId: string; kind: SpawnKind; mesh?: string }): Agent {
+  isolationGate(sujetId: string, agentId: string) {
+    if (this.deps.config.agents.isolation !== 'bwrap') return undefined;
+    const topic = this.deps.db.prepare('SELECT * FROM topics WHERE id = ?').get(sujetId) as
+      TopicRow | undefined;
+    if (!topic) throw new AidHttpError(404, 'sujet inconnu');
+    return this.isolationPour('codex', topic, agentId);
+  }
+
+  private isolationPour(kind: SpawnKind, topic: TopicRow, agentId: string) {
+    const { config, paths, bwrapBin } = this.deps;
+    if (config.agents.isolation !== 'bwrap' || (kind !== 'claude' && kind !== 'codex'))
+      return undefined;
+    if (!bwrapBin) throw new AidHttpError(422, 'isolation demandée mais bubblewrap indisponible');
+    try {
+      const depot = this.deps.db
+        .prepare('SELECT root FROM workspaces WHERE id = ?')
+        .get(topic.workspace_id) as { root: string };
+      const profil = profilPour(
+        {
+          worktree: topic.worktree,
+          home: process.env.HOME ?? homedir(),
+          paths,
+          agentId,
+          depot: depot.root,
+        },
+        (bin, args) =>
+          execFileSync(bin, args, {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, ...GIT_ENV_DECOUVERTE },
+          }),
+        fsIsolation,
+      );
+      return { bwrapBin, profil };
+    } catch (err) {
+      throw new AidHttpError(422, (err as Error).message);
+    }
+  }
+
+  private boucleActive(sujetId: string): boolean {
+    return Boolean(
+      this.deps.db
+        .prepare(
+          "SELECT 1 FROM boucles WHERE sujet_id = ? AND phase NOT IN ('arretee', 'livraison_prete')",
+        )
+        .get(sujetId),
+    );
+  }
+
+  verifierAgentHorsBoucle(agentId: string): void {
+    if (
+      this.deps.db
+        .prepare("SELECT 1 FROM boucle_etapes WHERE json_extract(donnees, '$.agentId') = ? LIMIT 1")
+        .get(agentId)
+    )
+      throw new AidHttpError(409, 'Utilisez la vue Boucle pour cette session');
+  }
+
+  spawn(o: {
+    topicId: string;
+    kind: SpawnKind;
+    mesh?: string;
+    roleBoucle?: RoleEtape;
+    consignerGroupe?: ConsignerGroupe;
+  }): Agent {
+    const boucleActive = this.boucleActive(o.topicId);
+    if (o.roleBoucle) {
+      if (!boucleActive || (o.kind !== 'claude' && o.kind !== 'codex'))
+        throw new AidHttpError(409, 'Aucune étape de boucle à lancer');
+      return this.spawnStream({ ...o, kind: o.kind });
+    }
+    if (boucleActive) throw new AidHttpError(409, 'Le sujet est tenu par la boucle');
     if (
       this.deps.config.agents.transport === 'stream' &&
       (o.kind === 'claude' || o.kind === 'codex')
@@ -334,15 +423,23 @@ export class AgentManager {
         ...hookEnv(),
       },
     );
+    const isolation = this.isolationPour(o.kind, topic, agentId);
     let pty: IPty;
+    let nettoyerIsolation: (() => void) | undefined;
     try {
-      pty = getPty().spawn(file, args, {
+      if (isolation) mkdirSync(isolation.profil.piecesJointes, { recursive: true, mode: 0o700 });
+      const lancement = isolation
+        ? envelopper(isolation.bwrapBin, isolation.profil, { pty: true }, fsIsolation, file, args)
+        : { file, args };
+      nettoyerIsolation = lancement.nettoyer;
+      pty = getPty().spawn(lancement.file, lancement.args, {
         name: 'xterm-256color',
         ...INITIAL,
         cwd: topic.worktree,
-        env,
+        env: isolation ? environnementIsole(env) : env,
       });
     } catch (err) {
+      nettoyerIsolation?.();
       throw new AidHttpError(422, `impossible de lancer ${bin} : ${(err as Error).message}`);
     }
 
@@ -360,6 +457,7 @@ export class AgentManager {
       exited: false,
       exit: null,
       kind: o.kind,
+      ...(isolation && { isole: true }),
       ...(configMesh && { mesh: nomMesh }),
       lastOutputAt: Date.now(),
       hooked: false,
@@ -382,6 +480,7 @@ export class AgentManager {
       for (const cb of subscribers) cb(chunk);
     });
     pty.onExit(({ exitCode, signal }) => {
+      nettoyerIsolation?.();
       live.exited = true;
       const reason = live.stopReason ?? 'exit';
       live.exit = { exitCode: signal ? null : exitCode, signal: signal ?? null, reason };
@@ -436,6 +535,7 @@ export class AgentManager {
       kind: o.kind,
       role: 'free',
       transport: 'pty',
+      ...(live.isole && { isole: true }),
       status: 'starting',
       cwd: topic.worktree,
       command,
@@ -467,6 +567,8 @@ export class AgentManager {
     resume: boolean;
     seq: number;
     settings: AgentSettings;
+    roleBoucle?: RoleEtape;
+    consignerGroupe?: ConsignerGroupe;
   }): { stream: LiveStream; command: string[] } {
     const { paths, config, auth } = this.deps;
     const file = resolveOnPath(o.kind, process.env.PATH ?? '');
@@ -480,10 +582,44 @@ export class AgentManager {
       AID_AGENT: o.agentId,
       AID_SPOOL: paths.spool,
     });
+    const isolation = this.isolationPour(o.kind, o.topic, o.agentId);
     // D70 : le dossier existe avant le lancement, `--add-dir` le désigne à claude
     const attachmentsDir = join(paths.attachments, o.agentId);
     mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
+    const spawnGroupe = o.roleBoucle
+      ? (((bin, args, opts) => {
+          const enfant = spawnProcess(bin, args, { ...opts, detached: true });
+          const pid = enfant.pid;
+          if (pid) {
+            const sortie = new Promise<void>((resoudre) => {
+              enfant.once('exit', () => resoudre());
+            });
+            this.groupesBoucle.set(o.agentId, { pid, sortie });
+            try {
+              o.consignerGroupe?.(pid);
+            } catch (erreur) {
+              process.kill(-pid, 'SIGKILL');
+              this.groupesBoucle.delete(o.agentId);
+              throw erreur;
+            }
+            enfant.kill = (signal = 'SIGTERM') => {
+              try {
+                return process.kill(-pid, signal);
+              } catch (erreur) {
+                if ((erreur as NodeJS.ErrnoException).code === 'ESRCH') return false;
+                throw erreur;
+              }
+            };
+          }
+          return enfant;
+        }) satisfies import('../conversation/driver.js').SpawnChild)
+      : undefined;
     const driverOpts = {
+      ...(o.roleBoucle && {
+        remonterTexteFinal: true,
+        extraArgs: o.kind === 'claude' ? ['--strict-mcp-config'] : [],
+        sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
+      }),
       bin: file,
       cwd: o.topic.worktree,
       env,
@@ -491,6 +627,9 @@ export class AgentManager {
       resume: o.resume,
       settings: o.settings,
       attachmentsDir,
+      spawnChild: isolation
+        ? spawnChildIsole(isolation.bwrapBin, isolation.profil, fsIsolation, spawnGroupe)
+        : spawnGroupe,
     };
     const driver: ConversationDriver =
       o.kind === 'claude' ? new ClaudeDriver(driverOpts) : new CodexDriver(driverOpts);
@@ -505,6 +644,7 @@ export class AgentManager {
       workspaceId: o.topic.workspace_id,
       kind: o.kind,
       driver,
+      ...(isolation && { isole: true }),
       exited: false,
       exit: null,
       seq: o.seq,
@@ -522,7 +662,39 @@ export class AgentManager {
   }
 
   /** Agent conversationnel (D59-D62) : même sujet/run/worktree que la voie PTY, process piloté par `ConversationDriver`. */
-  private spawnStream(o: { topicId: string; kind: 'claude' | 'codex' }): Agent {
+  observerBoucle(agentId: string, observer: (event: ConversationEvent) => void) {
+    this.streamSubscribers.get(agentId)?.add(observer);
+  }
+
+  ecrireBoucle(agentId: string, texte: string) {
+    this.streamOr409(agentId);
+    const demande = this.pendingOf(agentId);
+    if (!demande) return this.inputStream(agentId, texte, []);
+    const option = demande.options.find(({ label, answer }) => label === texte || answer === texte);
+    if (!option) throw new AidHttpError(422, 'Choisissez une réponse proposée');
+    this.answerStream(agentId, demande.id, option.answer);
+  }
+
+  async arreterBoucle(agentId: string) {
+    await this.stop(agentId, 'user');
+    const groupe = this.groupesBoucle.get(agentId);
+    if (!groupe) return;
+    const { pid, sortie } = groupe;
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (erreur) {
+      if ((erreur as NodeJS.ErrnoException).code !== 'ESRCH') throw erreur;
+    }
+    await sortie;
+    this.groupesBoucle.delete(agentId);
+  }
+
+  private spawnStream(o: {
+    topicId: string;
+    kind: 'claude' | 'codex';
+    roleBoucle?: RoleEtape;
+    consignerGroupe?: ConsignerGroupe;
+  }): Agent {
     const { db, store } = this.deps;
     const topic = db.prepare('SELECT * FROM topics WHERE id = ?').get(o.topicId) as
       TopicRow | undefined;
@@ -538,7 +710,9 @@ export class AgentManager {
     const agentId = `ag_${ulid()}`;
     const sessionId = o.kind === 'claude' ? randomUUID() : '';
     const settings = this.defaultSettings(o.kind);
-    const { command } = this.createStream({
+    const role = o.roleBoucle ?? 'free';
+    if (o.roleBoucle) settings.mode = role === 'dev' || role === 'acceptation' ? 'auto' : 'plan';
+    const { stream, command } = this.createStream({
       agentId,
       topic,
       runId: run.id,
@@ -547,6 +721,8 @@ export class AgentManager {
       resume: false,
       seq: 0,
       settings,
+      roleBoucle: o.roleBoucle,
+      consignerGroupe: o.consignerGroupe,
     });
 
     const now = new Date().toISOString();
@@ -558,17 +734,18 @@ export class AgentManager {
         topicId: topic.id,
         runId: run.id,
         agentId,
-        data: { kind: o.kind, role: 'free', cwd: topic.worktree, pid: null, command },
+        data: { kind: o.kind, role, cwd: topic.worktree, pid: null, command },
       },
       (tx) =>
         tx
           .prepare(
-            "INSERT INTO agents (id, run_id, kind, role, transport, status, cwd, command, pid, session_id, created_at, updated_at) VALUES (?, ?, ?, 'free', 'stream', 'starting', ?, ?, NULL, ?, ?, ?)",
+            "INSERT INTO agents (id, run_id, kind, role, transport, status, cwd, command, pid, session_id, created_at, updated_at) VALUES (?, ?, ?, ?, 'stream', 'starting', ?, ?, NULL, ?, ?, ?)",
           )
           .run(
             agentId,
             run.id,
             o.kind,
+            role,
             topic.worktree,
             JSON.stringify(command),
             sessionId || null,
@@ -589,8 +766,9 @@ export class AgentManager {
       id: agentId,
       runId: run.id,
       kind: o.kind,
-      role: 'free',
+      role,
       transport: 'stream',
+      ...(stream.isole && { isole: true }),
       status: 'starting',
       cwd: topic.worktree,
       command,
@@ -633,6 +811,7 @@ export class AgentManager {
    * repart sur sa session et attend, comme un agent neuf.
    */
   reprendre(agentId: string): void {
+    this.verifierAgentHorsBoucle(agentId);
     const row = this.deps.db
       .prepare('SELECT transport, closed_at FROM agents WHERE id = ?')
       .get(agentId) as { transport: string; closed_at: string | null } | undefined;
@@ -654,6 +833,8 @@ export class AgentManager {
     const run = db.prepare('SELECT id, topic_id FROM runs WHERE id = ?').get(row.run_id) as
       { id: string; topic_id: string } | undefined;
     if (!run) throw new AidHttpError(409, 'ce sujet n’a pas de run');
+    if (this.boucleActive(run.topic_id))
+      throw new AidHttpError(409, 'Le sujet est tenu par la boucle');
     const topic = db.prepare('SELECT * FROM topics WHERE id = ?').get(run.topic_id) as
       TopicRow | undefined;
     if (!topic) throw new AidHttpError(404, 'sujet inconnu');
@@ -941,6 +1122,7 @@ export class AgentManager {
 
   /** Arrêt du tour en cours (D64) : réservé aux agents conversationnels, l'équivalent de la pause pour eux. */
   interrupt(agentId: string): void {
+    this.verifierAgentHorsBoucle(agentId);
     if (this.live.has(agentId))
       throw new AidHttpError(409, 'interruption réservée aux agents conversationnels');
     this.streamOr409(agentId).driver.interrupt();
@@ -1110,6 +1292,7 @@ export class AgentManager {
 
   /** Un message tapé pour l'agent : le texte, puis Entrée. Plusieurs lignes passent en collage encadré. */
   input(agentId: string, raw: string, attachments: AttachmentUpload[] = []): void {
+    this.verifierAgentHorsBoucle(agentId);
     if (this.streams.has(agentId) || this.dormantStream(agentId)) {
       this.inputStream(agentId, raw, attachments);
       return;
@@ -1205,6 +1388,7 @@ export class AgentManager {
 
   /** Répond à la demande en cours, au clavier, après avoir vérifié que l'écran la montre toujours (E4). */
   answer(agentId: string, pendingId: string, answer: string): void {
+    this.verifierAgentHorsBoucle(agentId);
     if (this.streams.has(agentId)) {
       this.answerStream(agentId, pendingId, answer);
       return;

@@ -1,3 +1,4 @@
+import { limitesBoucle } from '../../shared/limites-boucle.js';
 import { lireVersionCommande as run } from '../../shared/version-commande.js';
 import {
   swarphAtLeast,
@@ -28,7 +29,14 @@ import { hooksStatus } from '../../daemon/hooks/claudeSettings.js';
 import { daemonFetch, runningDaemon } from '../daemonInfo.js';
 import { readVersion } from '../version.js';
 import { currentServer, installMode } from '../../daemon/install.js';
-import type { InstallMode, MeshTailscale } from '../../shared/model.js';
+import type {
+  Environnement,
+  InstallMode,
+  MachineLocale,
+  MeshTailscale,
+} from '../../shared/model.js';
+import { racineDepot } from '../../acceptation/verifier.js';
+import { lireChemins, lireLanceurs, lireManifesteAcceptation } from './acceptation.js';
 
 export type Level = 'ok' | 'warn' | 'ko';
 export interface Check {
@@ -66,8 +74,10 @@ export interface Probes {
   loadSqlite(): Promise<string | null>;
   homeMode(): number | null; // null = ~/.aid absent
   port(): Promise<{ port: number; state: 'aid' | 'libre' | 'occupe' }>;
+  bwrapVersion?(): Promise<string | undefined>;
   /** chantier 30 (D162) : le second port, celui des artefacts ; `aid` = ouvert par le daemon */
   artefactsPort(): Promise<{ port: number; state: 'aid' | 'libre' | 'occupe'; raison?: string }>;
+  environnement?(): Promise<Environnement | null>;
   claudeHooks(): boolean; // les hooks d'A-I-D sont-ils dans la configuration de Claude Code ?
   memoryHealth(): Promise<MemoryHealth | null>; // null = daemon arrêté ou injoignable
   mcpRegistration(): boolean; // true si `aid-memory` (06.5) est encore enregistré dans ~/.claude.json (DS10)
@@ -220,6 +230,34 @@ export async function runChecks(p: Probes): Promise<Check[]> {
       detail: 'par autre chose qu’A-I-D : changer `port` dans ~/.aid/config.yaml',
     },
   );
+
+  const bwrapVersion = await p.bwrapVersion?.();
+  if (bwrapVersion !== undefined) {
+    const isolation =
+      bwrapVersion === 'off'
+        ? 'off'
+        : `bwrap ${bwrapVersion.replace(/^bubblewrap\s+/, '')} (expérimental). L’agent peut lire et remplacer le jeton d’abonnement. Le réseau reste ouvert. À la racine, .claude/ et .mcp.json sont en lecture seule. Leurs équivalents imbriqués et .github/ restent modifiables et relèvent du relevé de fin d’étape de la boucle (chantier 69). L’agent peut modifier CLAUDE.md et AGENTS.md, que lit la session suivante. Ces changements sont visibles dans le diff. Un agent qui doit modifier .claude/ ou .mcp.json à la racine travaille sans isolation.`;
+    add('ok', `Isolation : ${isolation}`);
+    if (bwrapVersion !== 'off') {
+      add('ok', 'Réseau : les sockets Unix abstraites de l’hôte restent accessibles sous bwrap.');
+    }
+  }
+
+  const environnement = await p.environnement?.();
+  if (environnement) {
+    const segments = [
+      `Environnement : ${environnement.os} ${environnement.arch}${environnement.wsl ? ' (WSL)' : ''}`,
+    ];
+    const outils = Object.entries(environnement.outils)
+      .flatMap(([nom, version]) => (version === null ? [] : [`${nom} ${version}`]))
+      .join(', ');
+    if (outils) segments.push(outils);
+    if (environnement.modelesOllama !== null) {
+      const n = environnement.modelesOllama.length;
+      segments.push(`Ollama : ${n} modèle${n === 1 ? '' : 's'}`);
+    }
+    add('ok', segments.join(' · '));
+  }
 
   const artefacts = await p.artefactsPort();
   verify(
@@ -432,6 +470,22 @@ export async function runChecks(p: Probes): Promise<Check[]> {
       );
     }
     verify(reasons.length === 0, label, { level: 'warn', label, detail: reasons.join(' ; ') });
+    if (mem.faits) {
+      const { candidats, aujourdhui, plafond } = mem.faits;
+      add(
+        plafond > 0 && aujourdhui >= plafond ? 'warn' : 'ok',
+        plafond === 0
+          ? 'Faits candidats : capture éteinte'
+          : `Faits candidats : ${candidats} en mémoire, ${aujourdhui} extraits aujourd'hui sur ${plafond}`,
+      );
+    }
+    if (mem.retros) {
+      const { manquantes, proposees, abandonnees } = mem.retros;
+      add(
+        abandonnees > 0 ? 'warn' : 'ok',
+        `Rétros : ${manquantes} manquantes, ${proposees} proposées, ${abandonnees} à écrire à la main`,
+      );
+    }
   }
   return c;
 }
@@ -457,7 +511,7 @@ export function realProbes(paths: AidPaths): Probes {
       return { home: paths.home, depots };
     },
     has: (b) => onPath(b),
-    version: run,
+    version: (bin, args) => run(bin, args, bin === 'ssh'),
     async loadPty() {
       try {
         const { ptyPreflight } = await import('../../daemon/pty/native.js');
@@ -492,6 +546,26 @@ export function realProbes(paths: AidPaths): Probes {
         s.once('error', () => resolve({ port, state: 'occupe' }));
         s.listen(port, '127.0.0.1', () => s.close(() => resolve({ port, state: 'libre' })));
       });
+    },
+    async bwrapVersion() {
+      const info = await runningDaemon(paths);
+      if (!info) return undefined;
+      try {
+        const { status, json } = await daemonFetch(info, 'GET', '/api/state');
+        if (status === 200 && typeof json.bwrapVersion === 'string') return json.bwrapVersion;
+      } catch {
+        return undefined;
+      }
+    },
+    async environnement() {
+      const info = await runningDaemon(paths);
+      if (!info) return null;
+      try {
+        const { status, json } = await daemonFetch(info, 'GET', '/api/machines/local');
+        return status === 200 ? ((json as Partial<MachineLocale>)?.environnement ?? null) : null;
+      } catch {
+        return null;
+      }
     },
     async artefactsPort() {
       const port = portArtefacts(loadConfig(paths));
@@ -615,6 +689,35 @@ function mcpServerNames(path: string): string[] {
 
 const MARK: Record<Level, string> = { ok: '✓', warn: '⚠', ko: '✗' };
 
+async function verifierLanceursAcceptation(): Promise<Check[]> {
+  const cwd = process.cwd();
+  const depot = await racineDepot(cwd).catch(() => cwd);
+  const manifeste = await lireManifesteAcceptation(depot).catch(() => null);
+  if (!Array.isArray(manifeste?.phases) || !manifeste.phases.includes('acceptation')) return [];
+
+  const lancer = manifeste.acceptation?.lancer;
+  let prefixes: string[];
+  try {
+    prefixes = Object.keys(lireLanceurs(lancer));
+  } catch {
+    return [{ level: 'warn', label: 'acceptation.lancer invalide dans agent.yml' }];
+  }
+  if (prefixes.length === 0) {
+    return [{ level: 'warn', label: 'acceptation.lancer absent ou vide dans agent.yml' }];
+  }
+
+  try {
+    return lireChemins(manifeste.acceptation?.chemins)
+      .filter((chemin) => !prefixes.some((prefixe) => chemin.startsWith(prefixe)))
+      .map((chemin) => ({
+        level: 'warn',
+        label: `acceptation.lancer : aucune commande pour ${chemin}`,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 export async function runDoctor(
   paths: AidPaths,
   probes: Probes = realProbes(paths),
@@ -622,6 +725,21 @@ export async function runDoctor(
 ): Promise<number> {
   out(`aidboard ${readVersion()}`);
   const checks = await runChecks(probes);
+  if (!probes.has('ssh')) {
+    checks.push({ level: 'warn', label: 'ssh introuvable' });
+  } else {
+    const ssh = await probes.version('ssh', ['-V']);
+    const version = /\bOpenSSH[_ ](\d+\.\d+)/.exec(ssh ?? '')?.[1];
+    if (!ssh || !version) {
+      checks.push({ level: 'warn', label: ssh || 'ssh : version illisible' });
+    } else if (gitAtLeast(version, 9, 6)) {
+      checks.push({ level: 'ok', label: ssh });
+    } else {
+      checks.push({ level: 'warn', label: ssh, detail: 'OpenSSH 9.6 ou plus recommandé' });
+    }
+  }
+  checks.push(...(await verifierLanceursAcceptation()));
   for (const k of checks) out(`  ${MARK[k.level]} ${k.label}${k.detail ? ` : ${k.detail}` : ''}`);
+  out(`  Boucle — ${limitesBoucle}`);
   return checks.some((k) => k.level === 'ko') ? 1 : 0;
 }

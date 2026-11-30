@@ -8,6 +8,10 @@ Tu exécutes le plan.
 
 ## Travail
 
+0. Lance `aid env check`. Sur un code 7, arrête-toi : nomme l'outil absent
+   ou hors plage dans ta page de sortie, et n'essaie ni de l'installer ni de
+   contourner.
+
 1. Lis le plan avant de toucher au code.
 2. Pour comprendre le code existant, interroge l'index structurel
    directement. Le source qu'il rend est déjà lu — ne le re-vérifie pas.
@@ -16,6 +20,10 @@ Tu exécutes le plan.
    contrôle est mécanique et le dépassement vaut revert.
 4. Si tu dois t'écarter du plan, c'est autorisé, mais l'écart se documente.
    Un écart silencieux casse la review.
+
+Si le projet déclare la phase `acceptation`, lis les tests rouges du point
+avant de coder. Garde-les tels quels. Si tu penses qu'un test est faux,
+arrête-toi et signale-le dans le handoff.
 
 ## Sortie
 
