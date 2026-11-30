@@ -102,6 +102,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - La route `mesures`, le bloc de la vue Boucle et `aid boucle mesures`.
 - Un e2e de scénario : une boucle jouée de bout en bout avec de faux agents qui rapportent des jetons et un quota. Il vérifie les chiffres affichés, le « — » des valeurs inconnues et le libellé de l'équivalent API.
+- _Acceptation._ Couvert par `test/boucle/mesures-sujet.test.ts`, `test/web/boucle-mesures.test.tsx` et `e2e/boucle-mesures.spec.ts` (74d724a), écrits par le testeur depuis DM78 et DM79. `GET /api/topics/:id/boucle/mesures` rend `{ cumul, etats: { livrees, arretees, escalades }, boucles: [{ id, phase, mesures, etapes }] }`. Les compteurs du cumul sont en `{ somme, inconnues }`. Un sujet sans boucle rend un cumul vide. Un sujet inconnu rend 404, et la route est protégée. La vue montre les mesures de chaque étape et le bloc « Ce sujet », avec « — », « ≥ X (n inconnues) » et le coût en « équivalent API ». `aid boucle mesures <sujet>` affiche le cumul et le détail, et `--json` rend le même objet que l'API. L'e2e joue une boucle jusqu'à « Livraison prête » avec de vrais clics, puis vérifie les chiffres affichés.
 
 ## 5. Pièges
 
