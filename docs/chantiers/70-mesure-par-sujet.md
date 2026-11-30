@@ -96,6 +96,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - Le daemon agrège, par étape, les tours, le temps actif, les jetons, le coût et les quotas. Par boucle, il calcule le temps total, l'attente humaine, le temps machine et les reprises.
 - Une erreur de mesure ne change aucune transition.
+- _Acceptation._ Couvert par `test/boucle/mesures-acceptation.test.ts` (dd1861a, 11 cas), écrit par le testeur depuis DM76, DM77 et DM80. Les tests injectent les événements normalisés du 70.2 dans `traiterEvenementAgent`. Une étape a `mesures` : `dureeMs`, `tours`, `tempsActifMs: { cli, daemon }`, `jetons` (quatre compteurs en `{ somme, inconnues }`), `coutUsd` (`{ somme, inconnues }`) et `quotas` (par statut puis par type, `{ nombre, resetsAt }`). Au gate, tout vaut `null`, sauf `dureeMs`. La boucle a `tempsTotalMs`, `attenteHumaineMs`, `tempsMachineMs` et `reprisesParEtape`, en plus des trois mesures du 69. Le temps machine exclut les suspensions humaines. Une horloge murale qui recule ne donne aucune durée négative. Une mesure invalide ne change aucune transition. Aucun texte libre n'arrive en base.
 
 ### 70.4 Le cumul, l'API, la vue et la CLI (DM78, DM79)
 
