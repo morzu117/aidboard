@@ -1,4 +1,5 @@
 import type { GroupeBoucle } from './groupes.js';
+import type { MesuresEtape } from './mesures.js';
 
 type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
@@ -19,6 +20,7 @@ export interface Tentative {
   preuve?: { codeSortie?: number; comptes?: Record<string, number> };
   categories?: string[];
   route?: 'dev' | 'humain' | 'livraison';
+  mesures?: MesuresEtape;
 }
 
 interface ResultatEtape {

@@ -5,6 +5,7 @@ import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
 import { verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
+import type { ConversationEvent } from '../../shared/conversation.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
 import { artefactPresent, executer } from './conducteur.js';
@@ -30,6 +31,14 @@ import {
 } from './git.js';
 import { heureDepartGroupe, memeGroupe, type ConsignerGroupe } from './groupes.js';
 import { lireRevue } from './revue.js';
+import {
+  ajouterQuota,
+  ajouterTour,
+  collecter,
+  lireMesuresBoucle,
+  mesuresVides,
+  type ChronologieBoucle,
+} from './mesures.js';
 
 type DependancesConducteur = Parameters<typeof executer>[2];
 type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
@@ -42,7 +51,11 @@ type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
   ): ReturnType<DependancesConducteur['lancer']>;
 };
 type EvenementAgent =
-  | { type: 'turn_end'; texteFinal?: string | null }
+  | ({ type: 'turn_end'; texteFinal?: string | null } & Pick<
+      Extract<ConversationEvent, { type: 'turn_end' }>,
+      'usage' | 'durationMs' | 'costUsd'
+    >)
+  | Extract<ConversationEvent, { type: 'quota' }>
   | { type: 'exit' }
   | { type: 'needs_input'; question: string }
   | { type: 'session'; sessionId: string; modele?: string };
@@ -70,6 +83,7 @@ interface EtatService extends EtatBoucle {
   constats?: string[];
   tests?: { tete: string; commits: string[]; fichiers: string[]; points: string[] };
   findings?: string;
+  chronologie?: ChronologieBoucle;
 }
 type Boucle = NonNullable<ReturnType<typeof depotBoucle.lire>> & { etat: EtatService };
 const terminal = (phase: EtatBoucle['phase']) => phase === 'arretee' || phase === 'livraison_prete';
@@ -85,9 +99,22 @@ function textePublic(texte: string) {
 
 export const TAILLE_MAX_REPONSE_BOUCLE = 256 * 1024;
 
+interface HorlogeEtape {
+  depuis?: number;
+  actifMs: number;
+  dernierTourMs: number;
+}
+
+function tempsActif(horloge: HorlogeEtape, maintenant: number) {
+  return (
+    horloge.actifMs + (horloge.depuis === undefined ? 0 : Math.max(0, maintenant - horloge.depuis))
+  );
+}
+
 type CauseInterruptionGate = 'arreter' | 'tic' | 'plan' | 'fermer';
 
 export class ServiceBoucle {
+  private readonly horloges = new Map<string, { debut: number; etape?: HorlogeEtape }>();
   private readonly verrous = new Map<string, Promise<unknown>>();
   private readonly configGitGlobale = lireConfigGitGlobale();
   private readonly maintenant: () => number;
@@ -151,6 +178,79 @@ export class ServiceBoucle {
     depotBoucle.enregistrer(this.deps.db, boucle);
   }
 
+  private actualiserChronologie(boucle: Boucle, maintenant: number, monotone: number) {
+    const { etat } = boucle;
+    const chronologie = (etat.chronologie ??= { attentes: [] });
+    if (etat.phase === 'attente_go' || etat.phase === 'escalade') {
+      chronologie.attenteDepuis ??= maintenant;
+    } else if (chronologie.attenteDepuis !== undefined) {
+      chronologie.attentes.push([chronologie.attenteDepuis, maintenant]);
+      delete chronologie.attenteDepuis;
+    }
+    const horloge = this.horloges.get(boucle.id);
+    chronologie.fin = maintenant;
+    chronologie.bornesMonotones = horloge ? [horloge.debut, monotone] : undefined;
+    if (terminal(etat.phase)) this.horloges.delete(boucle.id);
+  }
+
+  private mesurerFin(boucle: Boucle, etape: EtatBoucle['etapes'][number], monotone: number) {
+    const horloge = this.horloges.get(boucle.id);
+    etape.mesures = {
+      ...(etape.mesures ?? mesuresVides(etape.type)),
+      dureeMs: horloge?.etape ? tempsActif(horloge.etape, monotone) : null,
+    };
+    if (horloge) delete horloge.etape;
+  }
+
+  private mesurerTransition(boucle: Boucle, avant: EtatService, maintenant: number) {
+    collecter(() => {
+      const monotone = performance.now();
+      const horloge = this.horloges.get(boucle.id);
+      const etapes = boucle.etat.etapes;
+      const position = avant.etapes.length - 1;
+      const ancienne = avant.etapes[position];
+      const precedente = etapes[position];
+      if (ancienne?.issue === null && precedente && precedente.issue !== null)
+        this.mesurerFin(boucle, precedente, monotone);
+      for (const etape of etapes.slice(position + 1)) {
+        etape.mesures = mesuresVides(etape.type);
+        if (etape.type === 'triage') etape.mesures.dureeMs = 0;
+        else if (horloge) horloge.etape = { depuis: monotone, actifMs: 0, dernierTourMs: 0 };
+      }
+      this.actualiserChronologie(boucle, maintenant, monotone);
+    });
+  }
+
+  private mesurerEvenement(
+    boucle: Boucle,
+    etape: EtatBoucle['etapes'][number],
+    evenement: Extract<EvenementAgent, { type: 'turn_end' | 'quota' }>,
+    reception?: number,
+  ) {
+    collecter(() => {
+      const precedentes = etape.mesures;
+      const mesures = precedentes ?? mesuresVides(etape.type);
+      const horloge = this.horloges.get(boucle.id)?.etape;
+      if (evenement.type === 'turn_end') {
+        let duree = null;
+        if (horloge && reception !== undefined) {
+          const actif = tempsActif(horloge, reception);
+          duree = Math.max(0, actif - horloge.dernierTourMs);
+          horloge.dernierTourMs = actif;
+        }
+        etape.mesures = ajouterTour(mesures, evenement, duree);
+      } else {
+        etape.mesures = ajouterQuota(mesures, evenement);
+      }
+      try {
+        this.sauver(boucle);
+      } catch (erreur) {
+        etape.mesures = precedentes;
+        throw erreur;
+      }
+    });
+  }
+
   private pageMemoire(etat: EtatService, sujet: Sujet, type: string) {
     return this.deps.memory.get(`${etat.namespace ?? 'aid'}/${type}/${sujet.slug}`);
   }
@@ -177,12 +277,15 @@ export class ServiceBoucle {
   lire(sujetId: string) {
     const sujet = this.sujet(sujetId);
     const etat = this.chercher(sujetId)?.etat;
+    const mesures = etat && collecter(() => lireMesuresBoucle(etat.etapes, etat.chronologie));
     const tempsParEtapeMs: Record<string, number> = {};
     const historique = [];
     for (const etape of etat?.etapes ?? []) {
       if (etape.issue === null || etape.fin === undefined) continue;
       historique.push(etape);
-      tempsParEtapeMs[etape.type] = (tempsParEtapeMs[etape.type] ?? 0) + etape.fin - etape.debut;
+      const dureeMurale = etape.fin - etape.debut;
+      const duree = dureeMurale >= 0 ? dureeMurale : (etape.mesures?.dureeMs ?? 0);
+      tempsParEtapeMs[etape.type] = (tempsParEtapeMs[etape.type] ?? 0) + duree;
     }
     const courante = etat?.etapes.at(-1);
     const plan = etat?.phase === 'attente_go' ? this.page(etat, sujet, 'plan') : etat?.plan;
@@ -203,6 +306,7 @@ export class ServiceBoucle {
         tempsParEtapeMs,
         interventionsHumaines: etat?.interventions ?? 0,
         redevs: etat?.redevs ?? 0,
+        ...mesures,
       },
     };
   }
@@ -294,11 +398,20 @@ export class ServiceBoucle {
               echeance: debut + reglages.delais.plan * 60_000,
               issue: null,
               teteDepart: tete,
+              mesures: collecter(() => mesuresVides('plan')),
             },
           ],
         },
       };
       this.verifierAbsenceSession(sujetId);
+      collecter(() => {
+        const monotone = performance.now();
+        this.horloges.set(boucle.id, {
+          debut: monotone,
+          etape: { depuis: monotone, actifMs: 0, dernierTourMs: 0 },
+        });
+        this.actualiserChronologie(boucle, debut, monotone);
+      });
       depotBoucle.creer(this.deps.db, boucle);
       await this.conduire(boucle, sujet, { type: 'lancer_etape', etape: 'plan' });
     });
@@ -362,6 +475,12 @@ export class ServiceBoucle {
       delete boucle.etat.phaseSuspendue;
       delete boucle.etat.escalade;
       boucle.etat.interventions = (boucle.etat.interventions ?? 0) + 1;
+      collecter(() => {
+        const monotone = performance.now();
+        const horloge = this.horloges.get(boucle.id)?.etape;
+        if (horloge) horloge.depuis = monotone;
+        this.actualiserChronologie(boucle, this.maintenant(), monotone);
+      });
       this.sauver(boucle);
     });
   }
@@ -390,9 +509,11 @@ export class ServiceBoucle {
     ) {
       await this.deps.agents.arreter(ancienAgent);
     }
-    const { etat, actions } = transition(avant, evenement, this.maintenant());
+    const maintenant = this.maintenant();
+    const { etat, actions } = transition(avant, evenement, maintenant);
     if (etat === avant) return;
     boucle.etat = etat;
+    this.mesurerTransition(boucle, avant, maintenant);
     this.sauver(boucle);
     for (const action of actions) {
       if (evenement.type === 'arreter' && action.type === 'arreter_etape') continue;
@@ -407,10 +528,12 @@ export class ServiceBoucle {
       etape.issue = 'cannot_evaluate';
       etape.fin = this.maintenant();
       etape.teteArrivee = boucle.etat.tete;
+      collecter(() => this.mesurerFin(boucle, etape, performance.now()));
     }
     boucle.etat.phase = 'escalade';
     boucle.etat.escalade = { raison };
     boucle.etat.constats = constats;
+    collecter(() => this.actualiserChronologie(boucle, this.maintenant(), performance.now()));
     this.sauver(boucle);
     if (agentActif) await this.deps.agents.arreter(agentActif);
   }
@@ -537,7 +660,13 @@ export class ServiceBoucle {
             sujetId: sujet.id,
             consignerGroupe: contexte.gate.consignerGroupe,
           }),
-        ecrire: (session, texte) => this.deps.agents.ecrire(session, texte),
+        ecrire: (session, texte) => {
+          collecter(() => {
+            const horloge = this.horloges.get(boucle.id)?.etape;
+            if (horloge) horloge.dernierTourMs = tempsActif(horloge, performance.now());
+          });
+          return this.deps.agents.ecrire(session, texte);
+        },
         arreter: (session) => this.deps.agents.arreter(session),
         consignerActeur: async (acteur) => {
           if (
@@ -633,8 +762,14 @@ export class ServiceBoucle {
     ).map(({ sujet_id }) => sujet_id);
   }
 
-  async traiterEvenementAgent(sessionId: string, evenement: EvenementAgent) {
+  async traiterEvenementAgent(
+    sessionId: string,
+    evenement: EvenementAgent,
+    reponse?: { texteFinal: string | null | undefined },
+  ) {
     if (this.fermeture) return;
+    const reception =
+      evenement.type === 'turn_end' ? collecter(() => performance.now()) : undefined;
     const ligne = this.deps.db
       .prepare(
         `SELECT b.sujet_id FROM boucles b JOIN boucle_etapes e ON e.boucle_id = b.id
@@ -646,6 +781,11 @@ export class ServiceBoucle {
       const boucle = this.chercher(ligne.sujet_id);
       const etape = boucle?.etat.etapes.at(-1);
       if (!boucle || etape?.agentId !== sessionId || etape.issue !== null) return;
+      if (evenement.type === 'quota') {
+        this.mesurerEvenement(boucle, etape, evenement);
+        return;
+      }
+      if (evenement.type === 'turn_end') this.mesurerEvenement(boucle, etape, evenement, reception);
       const sujet = this.sujet(boucle.sujetId);
       try {
         if (await this.planChange(boucle, sujet)) return;
@@ -671,9 +811,23 @@ export class ServiceBoucle {
           boucle.etat.phase = 'escalade';
           boucle.etat.escalade = { raison: 'needs_input', question: evenement.question };
           delete boucle.etat.constats;
+          collecter(() => {
+            const monotone = performance.now();
+            const horloge = this.horloges.get(boucle.id)?.etape;
+            if (horloge) {
+              horloge.actifMs = tempsActif(horloge, monotone);
+              delete horloge.depuis;
+            }
+            this.actualiserChronologie(boucle, this.maintenant(), monotone);
+          });
           this.sauver(boucle);
         } else if (boucle.etat.phase !== 'escalade') {
-          await this.terminer(boucle, sujet, etape, evenement.texteFinal);
+          await this.terminer(
+            boucle,
+            sujet,
+            etape,
+            reponse ? reponse.texteFinal : evenement.texteFinal,
+          );
         }
       } catch {
         await this.escalader(boucle, 'cannot_evaluate');
