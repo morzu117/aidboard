@@ -45,6 +45,13 @@ La boucle v1 (chantier 69) mesure déjà trois choses, pour la boucle en cours s
 - **Le temps actif** d'un agent est la somme des durées de ses tours. On prend `duration_ms` de claude quand il existe, sinon la mesure du daemon entre le début et la fin du tour.
 - Les mesures vivent dans `boucle_etapes.donnees`, dans un champ `mesures`. Les CHECK de la migration 040 ne changent pas.
 
+- **Remarques du lab sur le plan (DM 109350), reprises ici :**
+  - **Codex : un total ou un delta.** Le schéma dit si `thread/tokenUsage/updated` porte le total cumulé du thread ou un delta. Si c'est un total, on garde la dernière valeur de l'étape, ou la différence avec la valeur du début de l'étape, sans additionner les notifications. Un test avec au moins deux notifications successives tranche.
+  - **Le cache de claude.** `cache_creation` peut se subdiviser selon la durée du cache. On additionne les champs que le schéma donne, sans supposer qu'il n'y en a qu'un.
+  - **Le statut du quota reste tel quel.** Un avertissement et un refus ne pèsent pas pareil : on les compte séparément, par statut, sans les réduire à « pas allowed ».
+  - **La source du temps actif.** Chaque durée porte sa source : `cli` pour le `duration_ms` de claude, qui est un temps mural, et `daemon` pour la mesure du daemon. Le `duration_api_ms` de claude n'est pas retenu. Un cumul ne mélange pas deux sources en silence : il les additionne à part.
+  - **Les horloges.** Les durées mesurées par le daemon utilisent une horloge monotone. L'attente humaine se calcule à partir des horodatages de la base. Un changement d'heure ou un réglage NTP ne doit jamais donner une durée négative.
+
 ### DM77. Le temps de cycle d'une boucle
 
 - **Le temps total** va du lancement de la boucle à son dernier état : livraison prête, escalade ou arrêt.
@@ -57,6 +64,8 @@ La boucle v1 (chantier 69) mesure déjà trois choses, pour la boucle en cours s
 
 - Un sujet peut avoir plusieurs boucles successives (arrêtées, livrées, relancées). Le cumul additionne leurs mesures. Il dit aussi combien de boucles ont été livrées, arrêtées ou laissées en escalade.
 - Le cumul se calcule à la lecture, à partir des boucles en base. Il n'est pas stocké.
+
+- **Un cumul avec des valeurs inconnues** n'est ni `0` ni `null` en bloc. Il rend la somme des valeurs connues et le nombre de valeurs inconnues, et il s'affiche « ≥ X (n inconnues) » (lab, DM 109350). Un seul `null` ne doit ni effacer le cumul ni le fausser.
 
 ### DM79. Où on le lit
 
@@ -95,7 +104,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 ## 5. Pièges
 
 - **Ne jamais deviner un champ de CLI.** Un nom faux donne des zéros silencieux. On ne lit que des champs vus dans le schéma ou dans une sortie réelle.
-- **`null` n'est pas `0`.** Un compteur absent s'affiche « — ».
+- **`null` n'est pas `0`.** Un compteur absent s'affiche « — ». Un cumul partiel s'affiche « ≥ X (n inconnues) ».
 - **Pas de texte.** Une erreur de quota peut contenir un message long ; on n'en garde que le type et l'heure de remise à zéro.
 - **Ne pas confondre attente et travail.** L'escalade est du temps humain, pas du temps machine.
 
