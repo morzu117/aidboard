@@ -66,6 +66,8 @@ La boucle v1 (chantier 69) mesure déjà trois choses, pour la boucle en cours s
 - Le cumul se calcule à la lecture, à partir des boucles en base. Il n'est pas stocké.
 
 - **Un cumul avec des valeurs inconnues** n'est ni `0` ni `null` en bloc. Il rend la somme des valeurs connues et le nombre de valeurs inconnues, et il s'affiche « ≥ X (n inconnues) » (lab, DM 109350). Un seul `null` ne doit ni effacer le cumul ni le fausser.
+- **Le gate et le triage sont exclus des jetons et du coût**, parce qu'ils ne consomment rien. Le gate n'appelle aucun modèle. Le triage est fait par le daemon, sans agent, et sa durée vaut 0 (lab, DM 109455).
+- **Une somme vide** s'affiche « — », et non « 0 ». Elle n'arrive que si le sujet n'a aucune étape d'agent mesurée : rien n'est connu, et un 0 affirmerait une mesure qui n'a pas eu lieu.
 
 ### DM79. Où on le lit
 
@@ -107,12 +109,23 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - _Acceptation._ Couvert par `test/boucle/mesures-sujet.test.ts`, `test/web/boucle-mesures.test.tsx` et `e2e/boucle-mesures.spec.ts` (74d724a), écrits par le testeur depuis DM78 et DM79. `GET /api/topics/:id/boucle/mesures` rend `{ cumul, etats: { livrees, arretees, escalades }, boucles: [{ id, phase, mesures, etapes }] }`. Les compteurs du cumul sont en `{ somme, inconnues }`. Un sujet sans boucle rend un cumul vide. Un sujet inconnu rend 404, et la route est protégée. La vue montre les mesures de chaque étape et le bloc « Ce sujet », avec « — », « ≥ X (n inconnues) » et le coût en « équivalent API ». `aid boucle mesures <sujet>` affiche le cumul et le détail, et `--json` rend le même objet que l'API. L'e2e joue une boucle jusqu'à « Livraison prête » avec de vrais clics, puis vérifie les chiffres affichés.
 - _Révision._ Fait par le dev. Le cumul est calculé à la lecture dans `src/daemon/boucle/mesures-sujet.ts`, à partir de toutes les boucles du sujet (`depot.lirePourSujet`), sans rien stocker de plus. La route `GET /api/topics/:id/boucle/mesures` est déclarée à côté de la route de la boucle, donc protégée comme elle. La vue et la CLI partagent `src/shared/affichage-mesures-boucle.ts`, qui produit « — », « ≥ X (n inconnues) » et le libellé « équivalent API ». La vue Boucle montre les mesures de chaque étape de l'historique et le bloc « Ce sujet ». `aid boucle mesures <sujet> [--json]` lit la route du daemon. Le README a gagné une section « Mesures d'un sujet ». Aucune ligne existante modifiée, et les captures aux deux formats ont été relues.
 
+### 70.5 Retouche après la relecture du lab
+
+La relecture de la PR #217 par le lab (DM 109455) a relevé trois défauts :
+
+- **La reprise codex.** Après `thread/resume`, le premier tour n'a pas de référence. Son usage vaut donc `null`, au lieu du total de tout le thread.
+- **Les quotas répétés.** Dans une étape, un même (statut, type, `resetsAt`) ne compte qu'une fois.
+- **L'unité de `resetsAt`.** Les deux CLI l'émettent en secondes Unix, et ce test le fige.
+
+- _Acceptation._ Couvert par `test/conversation-mesures-reprise.test.ts` et `test/boucle/mesures-quotas.test.ts` (308da6d, 7 cas), écrits par le testeur avant le code. Unité établie : claude 2.1.332 compare `resetsAt` à `Date.now()/1000`. Le protocole de codex 0.167.0 documente des secondes, que l'app-server recopie telles quelles.
+
 ## 5. Pièges
 
 - **Ne jamais deviner un champ de CLI.** Un nom faux donne des zéros silencieux. On ne lit que des champs vus dans le schéma ou dans une sortie réelle.
 - **`null` n'est pas `0`.** Un compteur absent s'affiche « — ». Un cumul partiel s'affiche « ≥ X (n inconnues) ».
 - **Pas de texte.** Une erreur de quota peut contenir un message long ; on n'en garde que le type et l'heure de remise à zéro.
 - **Ne pas confondre attente et travail.** L'escalade est du temps humain, pas du temps machine.
+- **L'ordre des notifications codex.** Si `thread/tokenUsage/updated` arrivait après `turn/completed`, le total de ce tour serait perdu, et le delta du tour suivant deviendrait inconnu. La valeur serait `null`, jamais fausse. Le schéma de codex 0.167.0 ne fixe pas cet ordre. Aucune trace ne le contredit pour l'instant (lab, DM 109455).
 
 ## 6. Fini quand
 
