@@ -1,3 +1,4 @@
+import { mesureNumerique, type UsageTour } from '../../shared/conversation.js';
 import { ASK_TEXT_ANSWER } from '../../shared/question.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -33,6 +34,29 @@ const PERMISSION_OPTIONS: PendingOption[] = [
   { label: 'Toujours autoriser', answer: 'always' },
   { label: 'Refuser', answer: 'no' },
 ];
+
+const TYPES_QUOTA = new Set([
+  'five_hour',
+  'seven_day',
+  'seven_day_opus',
+  'seven_day_sonnet',
+  'overage',
+]);
+
+function usageClaude(valeur: unknown): UsageTour | null {
+  if (valeur === undefined) return null;
+  if (!valeur || typeof valeur !== 'object' || Array.isArray(valeur)) {
+    console.warn('Claude : mesure de jetons invalide');
+    return null;
+  }
+  const usage = valeur as Record<string, unknown>;
+  return {
+    inputTokens: mesureNumerique(usage.input_tokens),
+    outputTokens: mesureNumerique(usage.output_tokens),
+    cacheReadInputTokens: mesureNumerique(usage.cache_read_input_tokens),
+    cacheWriteInputTokens: mesureNumerique(usage.cache_creation_input_tokens),
+  };
+}
 
 function summarizeInput(input: unknown): string {
   if (input && typeof input === 'object') {
@@ -290,8 +314,10 @@ export class ClaudeDriver implements ConversationDriver {
       this.readTaskUpdate(o);
     } else if (o.type === 'result') {
       this.handleResult(o);
+    } else if (o.type === 'rate_limit_event') {
+      this.lireQuota(o.rate_limit_info);
     }
-    // hooks, rate_limit_event, thinking_tokens, permission_denied… : ignorés.
+    // hooks, thinking_tokens, permission_denied… : ignorés.
   }
 
   /**
@@ -396,6 +422,23 @@ export class ClaudeDriver implements ConversationDriver {
         request_id: requestId,
         request: { subtype: 'remote_control', enabled, ...(enabled && name && { name }) },
       });
+    });
+  }
+
+  private lireQuota(valeur: unknown): void {
+    const quota = valeur as Record<string, unknown> | null | undefined;
+    const statut = quota?.status;
+    if (statut === 'allowed') return;
+    if (statut !== 'allowed_warning' && statut !== 'rejected') {
+      console.warn('Claude : signal de quota invalide');
+      return;
+    }
+    const kind = quota?.rateLimitType;
+    this.emit({
+      type: 'quota',
+      statut,
+      kind: typeof kind === 'string' && TYPES_QUOTA.has(kind) ? kind : null,
+      resetsAt: mesureNumerique(quota?.resetsAt),
     });
   }
 
@@ -510,8 +553,9 @@ export class ClaudeDriver implements ConversationDriver {
       ...(ok &&
         this.opts.remonterTexteFinal &&
         typeof o.result === 'string' && { texteFinal: o.result }),
-      costUsd: typeof o.total_cost_usd === 'number' ? o.total_cost_usd : undefined,
-      durationMs: typeof o.duration_ms === 'number' ? o.duration_ms : undefined,
+      costUsd: mesureNumerique(o.total_cost_usd),
+      durationMs: mesureNumerique(o.duration_ms),
+      usage: usageClaude(o.usage),
       error: ok ? undefined : (turnError ?? String(o.subtype ?? 'erreur')),
       ...(this.tasks.size > 0 && { background: this.tasks.size }),
     });

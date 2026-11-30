@@ -170,6 +170,7 @@ export function buildTurns(items: AgentStreamItem[]): Turn[] {
         break;
       case 'session':
       case 'thinking':
+      case 'quota':
       case 'request_cancelled':
         break;
     }

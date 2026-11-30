@@ -1,3 +1,4 @@
+import { mesureNumerique, type UsageTour } from '../../shared/conversation.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   type AgentSettings,
@@ -115,6 +116,23 @@ function fileChangeDiffs(changes: unknown): string {
     .slice(0, FILE_CHANGE_DIFF_MAX);
 }
 
+const TYPES_QUOTA = new Set([
+  'rate_limit_reached',
+  'workspace_owner_credits_depleted',
+  'workspace_member_credits_depleted',
+  'workspace_owner_usage_limit_reached',
+  'workspace_member_usage_limit_reached',
+]);
+
+function codeQuota(erreur: unknown): string | null {
+  const code = (erreur as { codexErrorInfo?: unknown } | null)?.codexErrorInfo;
+  return code === 'usageLimitExceeded' || code === 'rateLimitExceeded' ? code : null;
+}
+
+function differenceJetons(total: number | null, precedent: number | null = 0): number | null {
+  return total === null || precedent === null ? null : mesureNumerique(total - precedent);
+}
+
 function errorMessageOf(err: unknown): string {
   if (
     err &&
@@ -158,6 +176,8 @@ export class CodexDriver implements ConversationDriver {
   private phase: 'init' | 'ready' | 'turn' = 'init';
   private queue: unknown[][] = [];
   private activeTurnId: string | null = null;
+  private cumulPrecedent?: UsageTour | null;
+  private cumulTour?: { id: string; usage: UsageTour | null };
   private texteFinal?: { turnId: unknown; texte: string };
   private interruptRequested = false;
   private settings: AgentSettings;
@@ -344,10 +364,90 @@ export class CodexDriver implements ConversationDriver {
       this.handleTurnCompleted(params as Record<string, unknown> | undefined);
     } else if (method === 'serverRequest/resolved') {
       this.handleServerRequestResolved(params as Record<string, unknown> | undefined);
+    } else if (method === 'thread/tokenUsage/updated') {
+      this.lireCumul(params as Record<string, unknown> | undefined);
+    } else if (method === 'account/rateLimits/updated') {
+      this.lireQuotaCompte(params as Record<string, unknown> | undefined);
+    } else if (method === 'error') {
+      const notification = params as { threadId?: unknown; error?: unknown } | null;
+      if (notification?.threadId !== this.threadId) return;
+      const kind = codeQuota(notification.error);
+      if (kind) this.emit({ type: 'quota', statut: 'rejected', kind, resetsAt: null });
     }
     // bruit ignoré : thread/started, thread/status/changed, turn/started, mcpServer/startupStatus/updated,
-    // account/*, thread/tokenUsage/updated, remoteControl/status/changed, item/agentMessage/delta,
+    // remoteControl/status/changed, item/agentMessage/delta,
     // thread/goal/cleared…
+  }
+
+  private lireCumul(params: Record<string, unknown> | undefined): void {
+    const id = params?.turnId;
+    if (
+      this.phase !== 'turn' ||
+      params?.threadId !== this.threadId ||
+      typeof id !== 'string' ||
+      (this.activeTurnId && id !== this.activeTurnId)
+    )
+      return;
+    const total = (params.tokenUsage as { total?: unknown } | null)?.total;
+    if (!total || typeof total !== 'object' || Array.isArray(total)) {
+      console.warn('Codex : cumul de jetons invalide');
+      this.cumulTour = { id, usage: null };
+      return;
+    }
+    const compteurs = total as Record<string, unknown>;
+    this.cumulTour = {
+      id,
+      usage: {
+        inputTokens: mesureNumerique(compteurs.inputTokens),
+        outputTokens: mesureNumerique(compteurs.outputTokens),
+        cacheReadInputTokens: mesureNumerique(compteurs.cachedInputTokens),
+        cacheWriteInputTokens: mesureNumerique(compteurs.cacheWriteInputTokens),
+      },
+    };
+  }
+
+  private terminerUsage(id: unknown): UsageTour | null {
+    const cumul = this.cumulTour;
+    this.cumulTour = undefined;
+    const total = cumul?.id === id ? (cumul?.usage ?? null) : null;
+    const precedent = this.cumulPrecedent;
+    // Un tour sans total rend le delta suivant inconnu jusqu'au prochain relevé.
+    this.cumulPrecedent = total;
+    if (!total || precedent === null) return null;
+    return {
+      inputTokens: differenceJetons(total.inputTokens, precedent?.inputTokens),
+      outputTokens: differenceJetons(total.outputTokens, precedent?.outputTokens),
+      cacheReadInputTokens: differenceJetons(
+        total.cacheReadInputTokens,
+        precedent?.cacheReadInputTokens,
+      ),
+      cacheWriteInputTokens: differenceJetons(
+        total.cacheWriteInputTokens,
+        precedent?.cacheWriteInputTokens,
+      ),
+    };
+  }
+
+  private lireQuotaCompte(params: Record<string, unknown> | undefined): void {
+    const limites = params?.rateLimits as
+      | {
+          rateLimitReachedType?: unknown;
+          primary?: { resetsAt?: unknown };
+        }
+      | null
+      | undefined;
+    if (!limites || typeof limites !== 'object' || Array.isArray(limites)) {
+      console.warn('Codex : relevé de quota invalide');
+      return;
+    }
+    const kind = limites.rateLimitReachedType;
+    if (typeof kind !== 'string' || !TYPES_QUOTA.has(kind)) return;
+    this.emit({
+      type: 'quota',
+      statut: 'rejected',
+      kind,
+      resetsAt: mesureNumerique(limites.primary?.resetsAt),
+    });
   }
 
   private handleItem(method: string, params: Record<string, unknown> | undefined): void {
@@ -416,6 +516,7 @@ export class CodexDriver implements ConversationDriver {
   private handleTurnCompleted(params: Record<string, unknown> | undefined): void {
     const turn = params?.turn as Record<string, unknown> | undefined;
     if (!turn) return;
+    const usage = params?.threadId === this.threadId ? this.terminerUsage(turn.id) : null;
     const status = turn.status;
     const ok = status === 'completed';
     const final = this.texteFinal;
@@ -426,7 +527,9 @@ export class CodexDriver implements ConversationDriver {
       ...(ok &&
         final &&
         (final.turnId === undefined || final.turnId === turn.id) && { texteFinal: final.texte }),
-      durationMs: typeof turn.durationMs === 'number' ? turn.durationMs : undefined,
+      costUsd: null,
+      durationMs: mesureNumerique(turn.durationMs),
+      usage,
       error: ok
         ? undefined
         : status === 'interrupted'
@@ -497,6 +600,7 @@ export class CodexDriver implements ConversationDriver {
 
   private advanceQueue(): void {
     this.activeTurnId = null;
+    this.cumulTour = undefined;
     this.phase = 'ready';
     const next = this.queue.shift();
     if (next !== undefined) this.startTurn(next);
@@ -519,7 +623,16 @@ export class CodexDriver implements ConversationDriver {
       })
       .catch((err: unknown) => {
         if (this.exited) return;
-        this.emit({ type: 'turn_end', ok: false, error: errorMessageOf(err) });
+        const kind = codeQuota(err) ?? codeQuota((err as { data?: unknown } | null)?.data);
+        if (kind) this.emit({ type: 'quota', statut: 'rejected', kind, resetsAt: null });
+        this.emit({
+          type: 'turn_end',
+          ok: false,
+          costUsd: null,
+          durationMs: null,
+          usage: null,
+          error: errorMessageOf(err),
+        });
         this.advanceQueue();
       });
   }
@@ -533,7 +646,14 @@ export class CodexDriver implements ConversationDriver {
     this.interruptRequested = false;
     this.sendRequest('thread/compact/start', { threadId: this.threadId }).catch((err: unknown) => {
       if (this.exited) return;
-      this.emit({ type: 'turn_end', ok: false, error: errorMessageOf(err) });
+      this.emit({
+        type: 'turn_end',
+        ok: false,
+        costUsd: null,
+        durationMs: null,
+        usage: null,
+        error: errorMessageOf(err),
+      });
       this.advanceQueue();
     });
   }
