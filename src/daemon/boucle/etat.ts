@@ -29,6 +29,7 @@ interface ResultatEtape {
 }
 
 export interface EtatBoucle {
+  chronologie?: import('./mesures.js').ChronologieBoucle;
   phase: Etape | 'attente_go' | 'triage' | 'livraison_prete' | 'escalade' | 'arretee';
   acceptation: boolean;
   redevCap: number;

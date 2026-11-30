@@ -1,3 +1,4 @@
+import { lireMesuresSujet } from './mesures-sujet.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { parse } from 'yaml';
@@ -272,6 +273,11 @@ export class ServiceBoucle {
       project?: { namespace?: string };
       acceptation?: { chemins?: unknown; lancer?: unknown };
     };
+  }
+
+  lireMesures(sujetId: string) {
+    this.sujet(sujetId);
+    return lireMesuresSujet(depotBoucle.lirePourSujet(this.deps.db, sujetId));
   }
 
   lire(sujetId: string) {

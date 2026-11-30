@@ -93,6 +93,15 @@ export function lireDerniere(db: Db, sujetId: string): Boucle | undefined {
   if (ligne) return decoder(db, ligne);
 }
 
+export function lirePourSujet(db: Db, sujetId: string): Boucle[] {
+  return db.transaction(() => {
+    const lignes = db
+      .prepare('SELECT * FROM boucles WHERE sujet_id = ? ORDER BY rowid')
+      .all(sujetId) as LigneBoucle[];
+    return lignes.map((ligne) => decoder(db, ligne));
+  })();
+}
+
 export function verdictRevueBoucle(db: Db, sujetId: string) {
   const boucle = lireDerniere(db, sujetId);
   if (!boucle) return undefined;
