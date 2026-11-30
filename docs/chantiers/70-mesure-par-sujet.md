@@ -90,6 +90,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - Les pilotes claude et codex lisent `usage`, `total_cost_usd` et les signaux de quota, et les rendent dans le flux normalisé.
 - Les tests utilisent des sorties enregistrées de chaque CLI, réduites au strict nécessaire et sans aucune donnée réelle.
+- _Acceptation._ Couvert par `test/conversation-mesures.test.ts` (48a45c1, 10 cas), écrit par le testeur depuis DM76 et DM80, avec des sorties factices de CLI. Les champs sont établis dans le schéma de codex 0.167.0 (`thread/tokenUsage/updated` : `tokenUsage.{last,total}` ; `account/rateLimits/updated` : `rateLimitReachedType`, `resetsAt` ; erreurs `usageLimitExceeded` et `rateLimitExceeded`) et dans le paquet de Claude Code 2.1.332 (`rate_limit_event.rate_limit_info.{status,rateLimitType,resetsAt}` ; `result.usage`, dont `cache_creation_input_tokens`, déjà total des sous-champs du cache). Interface : `turn_end` gagne `usage: { inputTokens, outputTokens, cacheReadInputTokens, cacheWriteInputTokens } | null`. Un nouvel événement `{ type: 'quota', statut, kind, resetsAt }` apparaît. L'usage codex d'un tour est la différence des `total`. Codex n'a aucun signal structuré d'avertissement : ses quotas sont tous `rejected`.
 
 ### 70.3 Les mesures d'étape et de boucle (DM76, DM77)
 
