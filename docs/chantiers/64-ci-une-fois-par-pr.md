@@ -32,7 +32,7 @@ Le run sur `push` reteste, après le merge, un arbre que la PR a déjà testé, 
 - Retirer le run sur `push` n'est sûr que si `main` ne reçoit qu'un arbre déjà testé. C'est ce que garantit la protection de branche avec « Require branches to be up to date before merging » :
   - une PR en retard sur `main` doit être mise à jour, ce qui relance sa CI ;
   - l'arbre mergé est alors celui que la CI a testé.
-- Les checks requis : `gate (node 22)`, `gate (node 24)`, `labo serveur` et `e2e`.
+- Les checks requis : `gate (node 22)`, `gate (node 24)`, `isolation`, `labo serveur`, `e2e` et `contrat-cli`, soit les six jobs de `ci.yml` au 30 novembre. Les jobs `isolation` et `contrat-cli` sont arrivés après la révision 0.
 - **C'est un réglage du dépôt, pas du code.** Julien le fait, ou il dit oui pour que cell-gestion le fasse par `gh api`. Il précède le merge de ce chantier.
 - Aucun push direct sur `main` : c'est déjà la règle (« ce qui part sur GitHub passe par une PR », §6.4 de la note). La protection n'oblige pas d'approbation, puisque Julien est seul à merger.
 
@@ -71,6 +71,8 @@ Fait :
 ### 64.3 La protection (DM40)
 
 C'est le réglage GitHub, après le oui de Julien. Il est relu par `gh api repos/<dépôt>/branches/main/protection`.
+
+- Julien a dit oui le 30 novembre : « Oui, je règle et je merge ». Le réglage exige que la PR soit à jour avec main et que les six checks passent. Il n'exige aucune approbation et ne s'impose pas aux admins. Il est posé avant le merge de la #209.
 
 ## 4. Pièges
 
