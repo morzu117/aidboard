@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 2 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§13.3, « le mécanique décide, le modèle éclaire »), demandé par Julien le 2 décembre. Le lab a été prévenu avant le plan (DM 112743). Sa réponse (DM 112747) est reprise en DM83 et en DM84. **Le plan est soumis à Julien avant tout code.** |
+| État | **Révision 1, 2 décembre 2026.** Réponses de Julien en §5, relecture du lab (DM 112752) reprise en DM82, DM86 et DM87. Révision 0 : Sujet de la note d'idéation du 17 novembre (§13.3, « le mécanique décide, le modèle éclaire »), demandé par Julien le 2 décembre. Le lab a été prévenu avant le plan (DM 112743). Sa réponse (DM 112747) est reprise en DM83 et en DM84. **Le plan est soumis à Julien avant tout code.** |
 | Emplacement final | `docs/chantiers/71-merge-sur-preuves.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 70. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -61,15 +61,18 @@ Toutes sont évaluées par une fonction pure, `conditionsMerge(faits)`. Elle ren
 2. **Le gate est vert sur `T`.** Le gate du 65 inclut la vérification d'acceptation et les preuves rouge puis vert du 67.
 3. **Les tests d'acceptation sont intacts.** `verifierAcceptation` est relancé sur `go..T` au moment du merge, et il rend `ok` avec au moins un point.
 4. **La revue est passée sur `T`.** Tous les verdicts sont `pass`, et la revue n'a aucun finding. Un `nit` ouvert suffit à refuser, puisque le triage l'aurait renvoyé au dev.
-5. **Le relecteur et le dev sont de deux fournisseurs différents** (§13.3), d'après `genres` dans les réglages du GO.
-6. **Le diff reste dans le périmètre déclaré** (DM85). Chaque fichier de `git diff --name-only go..T` est couvert par le périmètre approuvé au GO.
+5. **Le relecteur et le dev sont de deux fournisseurs différents** (§13.3). On lit le fournisseur réellement servi : le modèle annoncé par l'événement `session` de l'étape dev et de l'étape revue. Les réglages du GO ne suffisent pas, car un modèle retiré peut être remplacé en silence (lab, DM 112752). Un modèle absent ou inconnu rend la condition fausse.
+6. **Le diff reste dans le périmètre déclaré** (DM85). La liste vient de `git diff --name-status --no-renames go..T`. Elle contient donc l'ancien et le nouveau chemin d'un renommage, ainsi que les suppressions (lab, DM 112752). Chaque chemin doit être couvert par le périmètre approuvé au GO.
 7. **Les contrôles du 69 sont propres sur `T`.** Ce sont `releverDiff` (aucun fichier bloquant), l'empreinte de l'environnement et l'empreinte des métadonnées git.
 8. **La tête locale, la tête poussée et la tête de la PR sont toutes `T`.** Le worktree est propre.
 9. **La branche est à jour.** `T` contient la tête exacte de `origin/<base>`, relue juste avant le merge, et comparée par SHA (DM84).
-10. **La CI est verte sur `T`.** Tous les checks de `statusCheckRollup` sont terminés et en succès sur `headRefOid = T`. Un check en attente fait attendre, et un check en échec fait refuser. `mergeable` vaut `MERGEABLE`.
+10. **La CI est verte sur `T`.** `statusCheckRollup` n'est pas vide, et tous ses checks sont terminés et en succès sur `headRefOid = T`. Un rollup vide est faux : ce n'est pas une CI verte. Un check `SKIPPED`, `NEUTRAL` ou `CANCELLED` est faux lui aussi (lab, DM 112752). Un check en attente fait attendre, un check en échec fait refuser. `mergeable` vaut `MERGEABLE`.
 11. **Personne n'a arrêté la boucle** pendant le délai d'attente (DM86).
+12. **La PR est la bonne.** Elle n'est pas un brouillon, sa base est bien `<base>` (une PR peut avoir été reciblée), et sa tête vient du même dépôt, pas d'un fork (lab, DM 112752).
+13. **La base est protégée en mode strict.** `gh api` lit la protection de `<base>`, qui doit exiger une branche à jour (`required_status_checks.strict`). `--match-head-commit` fige la tête, mais pas la base. Sans le mode strict, GitHub pourrait merger sur une base avancée entre la relecture et le merge, donc un résultat jamais testé (lab, DM 112752). Une protection illisible rend la condition fausse.
+14. **L'isolation du 65 est active** pour les agents de la boucle (DM87).
 
-Aucune condition ne lit un avis de modèle. Une condition qui ne peut pas être évaluée est fausse, avec la raison `illisible`.
+Aucune condition ne lit un avis de modèle. Une condition qui ne peut pas être évaluée est fausse, avec la raison `illisible`. Le lab confirme la règle : chez lui, des lectures en 403 changées en refus silencieux ont duré une semaine (DM 112752). Chaque refus est donc nommé et visible.
 
 ### DM83. Les preuves dans le corps du merge
 
@@ -90,6 +93,7 @@ Aucune condition ne lit un avis de modèle. Une condition qui ne peut pas être 
 - La branche est jugée à jour par le SHA de la base, relu par `git ls-remote origin refs/heads/<base>` juste avant le merge, et non par l'état `mergeable` de GitHub. Le lab a vu ces deux sources diverger (DM 112747).
 - Le merge passe toujours par `gh pr merge <N> --merge|--squash --match-head-commit T`, sans `--admin`, sans `--auto` et sans `--delete-branch`. La branche est gardée, et le nettoyage reste un geste humain.
 - Un refus de GitHub (protection de branche, check requis absent…) est rendu tel quel. La boucle escalade alors avec la raison `merge_refuse`.
+- **Après le merge**, le daemon relit le commit produit. Son premier parent doit être la base lue avant le merge, et son arbre doit être celui de `T` fusionné sur cette base. Sinon, la boucle passe en `mergee` avec un écart signalé (`base_ecart`), qui reste visible dans la vue et dans la CLI. Le merge est fait, et le cacher serait pire.
 
 ### DM85. Le périmètre déclaré
 
@@ -103,12 +107,16 @@ Aucune condition ne lit un avis de modèle. Une condition qui ne peut pas être 
 
 - Quand toutes les conditions sont vraies sauf la 11, le daemon attend `boucle.delais.merge` minutes, 10 par défaut. Il les montre dans la vue Boucle comme un compte à rebours.
 - Pendant ce délai, Arrêter annule le merge. La boucle passe en `arretee`, et la livraison redevient humaine.
-- À la fin du délai, le daemon réévalue toutes les conditions, puis il merge. Si la tête, la base ou la CI ont bougé, il recommence l'attente de la CI, ou il refuse.
+- À la fin du délai, le daemon réévalue toutes les conditions, y compris la 3 (les tests d'acceptation), puis il merge (lab, DM 112752). Si la tête, la base ou la CI ont bougé, il recommence l'attente de la CI, ou il refuse.
 - `0` supprime le délai.
 
 ### DM87. La porte des confirmations reste l'autorité
 
 - Le daemon ne contourne pas la porte du 34. Le merge passe par `porte.demander('merge', …)`, avec un acteur système : `daemon`, la boucle et la tête.
+- **Un agent ne peut pas se faire passer pour le daemon.** Le lab rappelle sa faille #20 : sous un même uid, un processus qui lit le secret d'un acteur peut forger ses demandes (DM 112752). D'où trois règles :
+  - l'acteur `daemon` n'existe que par un appel interne au processus du daemon. Il n'a ni jeton ni secret, et aucune route HTTP ne l'accepte : une requête HTTP qui s'en réclame est refusée ;
+  - le mode `preuves` exige l'isolation du 65 pour les agents de la boucle. Sans elle, le lancement refuse le mode `preuves`, et la boucle reste en `humain`. Isolés, les agents ne lisent ni le jeton du daemon ni sa base ;
+  - la porte relit elle-même le mode, dans `agent.yml` au commit du GO enregistré en base, et pas dans la mémoire du daemon ni dans le worktree. Au moment d'exécuter, elle revérifie que la tête de la PR vaut `T`.
 - Si la porte exige une confirmation pour `merge`, la demande part sur le téléphone. Le merge n'a lieu qu'après la confirmation, et la porte refait elle-même ses contrôles sur les paramètres signés.
 - Sinon, le daemon merge directement.
 - La porte accepte cet acteur seulement pour l'action `merge`, et seulement quand la boucle du sujet est en mode `preuves` à la tête `T`.
@@ -165,12 +173,12 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
   - Arrêter pendant le délai ;
   - la confirmation par la porte armée.
 
-## 5. Questions à Julien
+## 5. Réponses de Julien (2 décembre)
 
-- La porte des confirmations : faut-il que le téléphone confirme le merge du daemon quand la porte l'exige (DM87) ?
-- Le délai avant le merge : 10 minutes par défaut (DM86) ?
-- Le périmètre : faut-il l'exiger du plan en mode `preuves` (DM85) ?
-- La poussée et la PR : le daemon les fait-il lui-même (DM88), ou l'humain ouvre-t-il la PR et le daemon merge-t-il seulement ?
+- **La porte décide (DM87).** Si elle est armée et exige le merge, Julien confirme sur le téléphone. Sinon, le daemon merge seul.
+- **Le délai est de 10 minutes par défaut (DM86)**, réglable par dépôt.
+- **Le périmètre est exigé en mode `preuves` (DM85).** En mode `humain`, il n'est qu'un avertissement.
+- **Le daemon fait tout, de bout en bout (DM88)** : la poussée avec bail, la PR, l'attente de la CI et le merge.
 
 ## 6. Pièges
 
