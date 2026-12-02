@@ -29,6 +29,7 @@ import {
   type Tentative,
 } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
+import { lirePerimetre } from './perimetre.js';
 import { lireReglagesBoucle } from './reglages.js';
 import {
   contexteConfigGitGlobale,
@@ -481,6 +482,13 @@ export class ServiceBoucle {
       const manifeste = reglages.phases.includes('acceptation')
         ? await this.manifeste(sujet, tete)
         : undefined;
+      const perimetre = lirePerimetre(page.body);
+      if (reglages.livraison === 'preuves' && !perimetre.ok) {
+        Object.assign(boucle.etat, { livraison: reglages.livraison, livraisonRepli });
+        boucle.etat.plan = page.body;
+        await this.escalader(boucle, perimetre.raison);
+        throw new AidHttpError(409, perimetre.raison);
+      }
       Object.assign(boucle.etat, {
         go: tete,
         empreinteGo,
@@ -498,6 +506,7 @@ export class ServiceBoucle {
         tete,
         plan: page.body,
         empreintePlan: empreintePlan(page),
+        perimetre: perimetre.ok ? perimetre.motifs : undefined,
         acceptation: reglages.phases.includes('acceptation'),
         redevCap: reglages.redevCap,
         interventions: (boucle.etat.interventions ?? 0) + 1,
@@ -985,6 +994,13 @@ export class ServiceBoucle {
       case 'plan': {
         const page = this.pageMemoire(boucle.etat, sujet, 'plan');
         boucle.etat.plan = page?.body;
+        if (boucle.etat.livraison === 'preuves') {
+          const perimetre = lirePerimetre(page && !page.closed ? page.body : '');
+          if (!perimetre.ok) {
+            await this.escalader(boucle, perimetre.raison);
+            return;
+          }
+        }
         await this.appliquer(boucle, sujet, {
           type: 'plan_termine',
           empreinte: empreintePlan(page),

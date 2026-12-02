@@ -48,6 +48,11 @@ Une page `<namespace>/plan/<task>` contenant :
 - les options écartées et leur raison
 - ce qui reste incertain
 
+Termine la page par un bloc de code étiqueté `perimetre` contenant un
+tableau JSON de motifs glob relatifs au dépôt, par exemple
+`["src/module/**", "docs/notice.md"]`. Les motifs couvrant toute la
+racine (`**`, `*`, `/` ou `.`) sont refusés.
+
 Le rayon d'impact est le contrat que la review vérifiera. S'il n'a pas pu
 être établi, dis-le explicitement plutôt que de l'omettre.
 

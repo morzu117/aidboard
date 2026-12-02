@@ -60,6 +60,7 @@ export interface EtatBoucle {
   redevs: number;
   tete: string;
   empreintePlan: string | null;
+  perimetre?: string[];
   gate: ResultatEtape | null;
   revue: ResultatEtape | null;
   etapes: Tentative[];
@@ -197,6 +198,7 @@ export function transition(
           ...portes,
           phase: 'attente_go',
           empreintePlan: evenement.empreinte,
+          perimetre: undefined,
           etapes: clore('skipped'),
         },
         arreter(),
