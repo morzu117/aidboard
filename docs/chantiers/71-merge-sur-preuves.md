@@ -164,6 +164,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - Le bloc `aid-preuve/1` dans le corps du merge et dans l'étape.
 - Les refus nommés et la reprise après un redémarrage.
 - Les tests utilisent un faux `gh` et un dépôt distant local (`file://`), sans GitHub.
+- _Acceptation._ Couvert par `test/boucle/mergeur-acceptation.test.ts` (ad3f87e, 18 scénarios), écrit par le testeur depuis DM82 à DM88. Le faux `gh` étend celui de la Livraison avec la CI, la protection stricte et le commit produit. Le dépôt distant est local, en `file://`. Interface : `src/daemon/boucle/mergeur.ts` est piloté depuis `ServiceBoucle`. L'horloge est injectée par `maintenant`, `gh` par `AID_GH_BIN` et la porte par `ServiceBoucle({ porte })`. L'appel interne est `porte.demander('merge', { …, acteur: { type: 'daemon', boucleId, tete } })`, et la route HTTP refuse cet acteur. `rows` reprend les 14 noms de conditions du 71.3, et `outcomes` les booléens correspondants. `lire()` expose `etapeCourante.sousEtat`, `historique[].preuve`, `escalade.conditions` et `ecart: 'base_ecart'`.
 
 ### 71.5 La vue, la CLI et les e2e (DM82, DM86)
 
