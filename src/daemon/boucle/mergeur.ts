@@ -120,13 +120,13 @@ export async function ouvrirPr(depot: string, branche: string, base: string, pla
       branche,
       '--base',
       base,
-      '--title',
-      titre?.replace(/^#+\s+/, '') || branche,
-      '--body',
-      suite
-        .join('\n')
-        .trim()
-        .split(/\r?\n[ \t]*\r?\n/, 1)[0] ?? '',
+      `--title=${titre?.replace(/^#+\s+/, '') || branche}`,
+      `--body=${
+        suite
+          .join('\n')
+          .trim()
+          .split(/\r?\n[ \t]*\r?\n/, 1)[0] ?? ''
+      }`,
     );
     prs = await lire();
   }
@@ -236,6 +236,8 @@ export async function preparerMergeDaemon(
 }
 
 export async function executerMergeDaemon(db: Db, params: ParametresActions['merge']) {
+  if (params.strategie !== 'merge' && params.strategie !== 'squash')
+    throw new AidHttpError(409, 'Stratégie de merge invalide');
   const daemon = params.daemon!;
   const relus = await preparerMergeDaemon(db, params.topicId, {
     type: 'daemon',
@@ -255,6 +257,8 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
   const actuelle = lire(db, daemon.boucleId)?.etat;
   if (actuelle?.phase !== 'merge_en_cours' || actuelle.tete !== params.tete)
     throw new AidHttpError(409, 'Boucle arrêtée ou tête modifiée');
+  if (params.strategie !== 'merge' && params.strategie !== 'squash')
+    throw new AidHttpError(409, 'Stratégie de merge invalide');
   try {
     await gh(
       sujet.worktree,
