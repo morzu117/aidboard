@@ -39,6 +39,7 @@ export interface ParametresActions {
     supprimerBranche: boolean;
     nettoyer: boolean;
     teteNettoyage: string | null;
+    daemon?: { boucleId: string; empreinte: string };
   };
   push: { topicId: string; branche: string; tete: string; distante: string | null };
   nettoyage: {
@@ -255,6 +256,21 @@ export function validerParamsAction(action: ActionConfirmee, params: unknown): b
   if (!params || typeof params !== 'object' || Array.isArray(params)) return false;
   const schema = schemas[action];
   const p = params as Record<string, unknown>;
+  if (action === 'merge' && Object.hasOwn(p, 'daemon')) {
+    const { daemon, ...humain } = p;
+    const d = daemon as Record<string, unknown> | null;
+    return (
+      !!d &&
+      typeof d === 'object' &&
+      Object.keys(d).length === 2 &&
+      identifiant(d.boucleId) &&
+      motif(/^[a-f0-9]{64}$/)(d.empreinte) &&
+      (p.strategie === 'merge' || p.strategie === 'squash') &&
+      p.supprimerBranche === false &&
+      p.nettoyer === false &&
+      validerParamsAction('merge', humain)
+    );
+  }
   return (
     (action !== 'mesh.etat' || lireParamsEtat(p.action as ActionEtat, p.params).ok) &&
     (action !== 'mesh.ecrire' || lireParamsEcriture(p.action as ActionEcriture, p.params, '').ok) &&

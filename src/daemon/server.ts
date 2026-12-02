@@ -292,6 +292,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
   });
   if (deps.boucle) {
     const boucle = deps.boucle;
+    boucle.brancherPorte(porte, deps.store);
     const chemin = '/api/topics/:id/boucle';
     app.get<{ Params: { id: string } }>(chemin, async (req) => boucle.lire(req.params.id));
     app.get<{ Params: { id: string } }>(`${chemin}/mesures`, async (req) =>

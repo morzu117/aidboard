@@ -17,6 +17,27 @@ type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
 export type Issue = 'pass' | 'fail' | 'cannot_evaluate' | 'skipped' | 'delai_depasse';
 
+export interface PreuveMerge {
+  repo: string;
+  head: string;
+  base: string;
+  patch_id: string;
+  rows: string[];
+  outcomes: boolean[];
+  closers: Record<string, string>;
+  relationship: 'not-author';
+  aid: {
+    version: 1;
+    go: string;
+    heure: number;
+    points: number[];
+    gate: { codeSortie: number; points: number };
+    interventions: number;
+  };
+  codeSortie?: never;
+  comptes?: never;
+}
+
 export interface Tentative {
   type: Etape | 'triage' | 'merge';
   sousEtat?: SousEtatMerge;
@@ -30,7 +51,12 @@ export interface Tentative {
   acteur?: { genre: string; modele: string; role: string; sessionId: string };
   teteDepart?: string;
   teteArrivee?: string;
-  preuve?: { codeSortie?: number; comptes?: Record<string, number> };
+  preuve?: { codeSortie?: number; comptes?: Record<string, number> } | PreuveMerge;
+  modeleServi?: string;
+  verdictsMerge?: string[];
+  derniereCi?: number;
+  erreurMerge?: string;
+  tentativeMerge?: boolean;
   categories?: string[];
   route?: 'dev' | 'humain' | 'livraison';
   mesures?: MesuresEtape;

@@ -99,6 +99,20 @@ const adressesDistantes = [
   /^(?!-|file:)(?=[^:]*[a-z])[a-z0-9._-]+:[^:/\\].*$/i,
 ];
 
+// La livraison est un acte du daemon et utilise ses identifiants Git.
+export function gitLivraison(depot: string, args: string[]): Promise<string> {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...configGitGlobale() };
+  for (const nom of Object.keys(env)) {
+    if (
+      /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|CONFIG_COUNT|CONFIG_PARAMETERS|CONFIG_KEY_.*|CONFIG_VALUE_.*)$/.test(
+        nom,
+      )
+    )
+      delete env[nom];
+  }
+  return executerGit(depot, args, env, 120_000);
+}
+
 export async function lireBaseDistante(depot: string, base: string): Promise<string> {
   const valeur = await gitBoucle(depot, [
     'config',

@@ -1,3 +1,18 @@
+import type { EventStore } from '../events/store.js';
+import type { Porte } from '../confirmations/porte.js';
+import { conditionsMerge, type FaitsMerge } from './conditions-merge.js';
+import { couvrirDiff } from './perimetre.js';
+import {
+  construirePreuve,
+  depotPr,
+  lireProtection,
+  gh,
+  lirePrMerge,
+  lireRefDistante,
+  ouvrirPr,
+  pousserTete,
+  shaValide,
+} from './mergeur.js';
 import { lireMesuresSujet } from './mesures-sujet.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -15,6 +30,7 @@ import {
   constatsEmpreinteHome,
   empreinteEnvironnement,
   entreesGelees,
+  releverDiff,
   gitSujet,
   empreinteDepot,
   empreinteMetadonnees,
@@ -34,6 +50,7 @@ import { lireReglagesBoucle } from './reglages.js';
 import {
   contexteConfigGitGlobale,
   gitBoucle,
+  gitLivraison,
   lireBaseDistante,
   lireConfigGitGlobale,
 } from './git.js';
@@ -74,9 +91,12 @@ interface Sujet {
   worktree: string;
   state: string;
   base: string;
+  branch: string;
+  pr_number: number | null;
 }
 interface EtatService extends EtatBoucle {
   go?: string;
+  heureGo?: number;
   optionsAcceptation?: NonNullable<Parameters<typeof lancerGate>[0]['acceptation']>;
   revisionAttendue?: number;
   empreinteGo?: EmpreinteEnvironnement;
@@ -96,6 +116,8 @@ interface EtatService extends EtatBoucle {
   tests?: { tete: string; commits: string[]; fichiers: string[]; points: string[] };
   findings?: string;
   chronologie?: ChronologieBoucle;
+  ecart?: 'base_ecart';
+  shaMerge?: string;
 }
 type Boucle = NonNullable<ReturnType<typeof depotBoucle.lire>> & { etat: EtatService };
 const terminal = (phase: EtatBoucle['phase']) =>
@@ -141,6 +163,8 @@ export class ServiceBoucle {
     private readonly deps: {
       db: Db;
       memory: MemoryService;
+      porte?: Porte;
+      evenements?: EventStore;
       agents: Agents;
       maintenant?: () => number;
       lancerGate?: typeof lancerGate;
@@ -151,6 +175,11 @@ export class ServiceBoucle {
     },
   ) {
     this.maintenant = deps.maintenant ?? Date.now;
+  }
+
+  brancherPorte(porte: Porte, evenements: EventStore) {
+    this.deps.porte = porte;
+    this.deps.evenements = evenements;
   }
 
   private avecVerrou<T>(sujetId: string, action: () => Promise<T>): Promise<T> {
@@ -165,7 +194,7 @@ export class ServiceBoucle {
 
   private sujet(id: string): Sujet {
     const sujet = this.deps.db
-      .prepare('SELECT id, slug, worktree, state, base FROM topics WHERE id = ?')
+      .prepare('SELECT id, slug, worktree, state, base, branch, pr_number FROM topics WHERE id = ?')
       .get(id) as Sujet | undefined;
     if (!sujet) throw new AidHttpError(404, 'Sujet inconnu');
     return sujet;
@@ -320,6 +349,8 @@ export class ServiceBoucle {
       etapeCourante:
         courante?.issue === null && courante.type === typeCourant ? etapePublique(courante) : null,
       historique,
+      ...(etat?.ecart && { ecart: etat.ecart }),
+      ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
       plan: plan === undefined ? null : textePublic(plan),
       escalade: escalade
         ? {
@@ -491,6 +522,7 @@ export class ServiceBoucle {
       }
       Object.assign(boucle.etat, {
         go: tete,
+        heureGo: this.maintenant(),
         empreinteGo,
         metadonneesGit,
         reglages,
@@ -815,7 +847,7 @@ export class ServiceBoucle {
     return (
       this.deps.db
         .prepare(
-          "SELECT sujet_id FROM boucles WHERE phase NOT IN ('arretee', 'livraison_prete', 'mergee')",
+          "SELECT sujet_id FROM boucles WHERE phase NOT IN ('arretee', 'livraison_prete', 'mergee') OR (phase = 'livraison_prete' AND json_extract(donnees, '$.livraison') = 'preuves')",
         )
         .all() as { sujet_id: string }[]
     ).map(({ sujet_id }) => sujet_id);
@@ -860,6 +892,7 @@ export class ServiceBoucle {
           if (etape.acteur) {
             etape.acteur.sessionId = evenement.sessionId;
             if (evenement.modele) etape.acteur.modele = evenement.modele;
+            etape.modeleServi = evenement.modele;
           }
           this.sauver(boucle);
         } else if (evenement.type === 'exit') {
@@ -1040,6 +1073,10 @@ export class ServiceBoucle {
         ].includes('fail')
           ? 'fail'
           : 'pass';
+        etape.verdictsMerge = [
+          ...Object.values(revue.verdicts.fichiers),
+          ...Object.values(revue.verdicts.points),
+        ];
         boucle.etat.findings = JSON.stringify(revue.findings);
         await this.appliquer(boucle, sujet, { type: 'revue_terminee', tete, issue });
         await this.appliquer(boucle, sujet, {
@@ -1048,6 +1085,318 @@ export class ServiceBoucle {
         });
         break;
       }
+    }
+  }
+
+  private async piloterMerge(boucle: Boucle, sujet: Sujet) {
+    const { etat } = boucle;
+    const maintenant = this.maintenant();
+    const { worktree: depot, branch, base } = sujet;
+    const publier = (type: 'topic.pr' | 'topic.state', data: Record<string, unknown>) => {
+      const { workspace_id } = this.deps.db
+        .prepare('SELECT workspace_id FROM topics WHERE id = ?')
+        .get(sujet.id) as { workspace_id: string };
+      this.deps.evenements?.append({
+        source: 'daemon',
+        type,
+        workspaceId: workspace_id,
+        topicId: sujet.id,
+        data,
+      });
+    };
+    const { tete, go, optionsAcceptation } = etat;
+    const lire = async <T>(fn: () => Promise<T>) => fn().catch(() => null);
+    let nomErreur = 'github';
+    try {
+      if (etat.phase === 'livraison_prete')
+        await this.appliquer(boucle, sujet, { type: 'merge_demarre' });
+      const avancer = async (sousEtat: NonNullable<Tentative['sousEtat']>) =>
+        this.appliquer(boucle, sujet, { type: 'merge_avance', sousEtat });
+      let etape = boucle.etat.etapes.at(-1)!;
+      if (
+        !this.deps.porte ||
+        !shaValide(go) ||
+        !shaValide(tete) ||
+        (await lireReglagesBoucle(depot, go)).livraison !== 'preuves'
+      )
+        throw new Error('Mode ou porte de merge indisponible');
+      if (etape.sousEtat === 'pousser' || etape.sousEtat === 'pr') {
+        nomErreur = 'controles';
+        if (
+          !etat.metadonneesGit ||
+          !etat.empreinteGo ||
+          (await this.verifierDepot(boucle, sujet)).length
+        )
+          throw new Error('Métadonnées Git ou entrées gelées modifiées');
+      }
+      if (etape.sousEtat === 'pousser') {
+        nomErreur = 'tetes';
+        if (
+          (await this.git(sujet, 'rev-parse', 'HEAD')) !== tete ||
+          (await this.git(sujet, 'rev-parse', '--verify', `refs/heads/${branch}`)) !== tete ||
+          (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))
+        )
+          throw new Error('Tête locale modifiée ou worktree sale');
+        await pousserTete(depot, branch, tete);
+        await avancer('pr');
+        etape = boucle.etat.etapes.at(-1)!;
+      }
+      nomErreur = 'github';
+      if (etape.sousEtat === 'pr') {
+        if (sujet.pr_number === null) {
+          const distante = await lireRefDistante(depot, `refs/heads/${branch}`);
+          if (distante !== tete) {
+            nomErreur = 'tetes';
+            throw new Error('Tête distante modifiée avant ouverture de la PR');
+          }
+          const { numero, url } = await ouvrirPr(depot, branch, base, etat.plan ?? '');
+          sujet.pr_number = numero;
+          if (this.deps.evenements) publier('topic.pr', { prNumber: numero, prUrl: url });
+          else
+            this.deps.db
+              .prepare('UPDATE topics SET pr_number = ?, pr_url = ? WHERE id = ?')
+              .run(numero, url ?? null, sujet.id);
+        }
+        await avancer('ci');
+        etape = boucle.etat.etapes.at(-1)!;
+      }
+      const pr = sujet.pr_number;
+      if (!pr) throw new Error('PR du sujet absente');
+      const fermer = async () => {
+        const vue = JSON.parse(
+          await gh(depot, 'pr', 'view', String(pr), '--json', 'state,mergeCommit'),
+        ) as { state: string; mergeCommit?: { oid?: string } };
+        const sha = vue.mergeCommit?.oid;
+        const preuve = etape.preuve;
+        if (vue.state !== 'MERGED' || !preuve || !('base' in preuve)) return false;
+        if (shaValide(sha)) boucle.etat.shaMerge = sha;
+        const verifierCommit =
+          shaValide(sha) &&
+          (await lire(async () => {
+            await gitLivraison(depot, [
+              'fetch',
+              '--no-tags',
+              '--no-write-fetch-head',
+              'origin',
+              sha,
+            ]);
+            return (
+              (await this.git(sujet, 'rev-parse', sha + '^1')) === preuve.base &&
+              (await this.git(sujet, 'rev-parse', sha + '^{tree}')) ===
+                (await this.git(sujet, 'rev-parse', tete + '^{tree}'))
+            );
+          }));
+        if (!verifierCommit) boucle.etat.ecart = 'base_ecart';
+        if (this.deps.evenements) publier('topic.state', { state: 'merged' });
+        else this.deps.db.prepare("UPDATE topics SET state = 'merged' WHERE id = ?").run(sujet.id);
+        await this.appliquer(boucle, sujet, { type: 'merge_termine' });
+        return true;
+      };
+      if (etape.sousEtat === 'merger' && etape.tentativeMerge) {
+        const demande = this.deps.db
+          .prepare(
+            `
+            SELECT etat, resultat, echeance FROM pda_demandes WHERE action = 'merge'
+              AND json_extract(params, '$.daemon.boucleId') = ? ORDER BY rowid DESC LIMIT 1
+          `,
+          )
+          .get(boucle.id) as
+          { etat: string; resultat: string | null; echeance: number } | undefined;
+        if (
+          demande &&
+          !demande.resultat &&
+          ((demande.etat === 'ouverte' && maintenant < demande.echeance) ||
+            (demande.etat === 'confirmee' && maintenant < demande.echeance + 120_000))
+        )
+          return;
+        if (await fermer()) return;
+        throw new Error(etape.erreurMerge ?? 'Fusion non confirmée ou refusée');
+      }
+      if (etape.echeance != null && maintenant < etape.echeance && etape.sousEtat === 'attente')
+        return;
+      if (etape.echeance != null && maintenant >= etape.echeance && etape.sousEtat === 'ci') {
+        await this.appliquer(boucle, sujet, { type: 'tic' });
+        return;
+      }
+      if (etape.derniereCi !== undefined && maintenant - etape.derniereCi < 60_000) return;
+      etape.derniereCi = maintenant;
+      this.sauver(boucle);
+      const [vue, distante, shaBase, locale, statut, diff, rapport, controles] = await Promise.all([
+        lire(() => lirePrMerge(depot, pr)),
+        lire(() => lireRefDistante(depot, `refs/heads/${branch}`)),
+        lire(() => lireRefDistante(depot, `refs/heads/${base}`)),
+        lire(() => this.git(sujet, 'rev-parse', 'HEAD')),
+        lire(() => this.git(sujet, 'status', '--porcelain', '--untracked-files=all')),
+        lire(() => this.git(sujet, 'diff', '--name-status', '--no-renames', go, tete, '--')),
+        optionsAcceptation
+          ? lire(() =>
+              verifierAcceptation({
+                depot,
+                base: go,
+                chemins: optionsAcceptation.chemins,
+                lireGit: (depot, args) =>
+                  gitBoucle(
+                    depot,
+                    args.map((arg) => (arg === 'HEAD' ? tete : arg)),
+                  ),
+              }),
+            )
+          : null,
+        lire(async () => ({
+          fichiersBloquants: (await releverDiff(depot, go, tete)).entrees.map(
+            ({ fichier }) => fichier,
+          ),
+          environnementIntact:
+            !!etat.empreinte &&
+            !comparerEmpreintes(
+              etat.empreinte,
+              await empreinteEnvironnement(homedir(), undefined, { worktree: depot }),
+            ).length,
+          gitIntact:
+            !!etat.metadonneesGit &&
+            !!etat.empreinteGo &&
+            !(await this.verifierDepot(boucle, sujet)).length,
+        })),
+      ]);
+      const repo = depotPr(vue);
+      const protection = repo ? await lire(() => lireProtection(depot, repo, base)) : null;
+      const triage = etat.etapes.findLast(({ type }) => type === 'triage');
+      const verdicts = etat.etapes.findLast(({ type }) => type === 'revue')?.verdictsMerge;
+      const horsPerimetre =
+        diff !== null && etat.perimetre
+          ? couvrirDiff(diff, etat.perimetre, optionsAcceptation?.chemins ?? [])
+          : null;
+      const faits: FaitsMerge = {
+        tete,
+        livraison:
+          triage?.categories && triage.route === 'livraison'
+            ? {
+                phase: 'livraison_prete',
+                categories: triage.categories,
+                planIntact:
+                  empreintePlan(this.pageMemoire(etat, sujet, 'plan')) === etat.empreintePlan,
+              }
+            : null,
+        gate: etat.gate,
+        acceptation: rapport && { ok: rapport.ok, points: Object.keys(rapport.points) },
+        revue:
+          etat.revue && verdicts && etat.findings
+            ? { tete: etat.revue.tete, verdicts, findings: JSON.parse(etat.findings) as unknown[] }
+            : null,
+        fournisseurs: {
+          dev: etat.etapes.findLast(({ type }) => type === 'dev')?.modeleServi ?? null,
+          revue: etat.etapes.findLast(({ type }) => type === 'revue')?.modeleServi ?? null,
+        },
+        perimetre: horsPerimetre && { chemins: horsPerimetre, motifs: [] },
+        controles,
+        tetes:
+          locale && distante && vue && statut !== null
+            ? { locale, poussee: distante, pr: vue.headRefOid, propre: statut === '' }
+            : null,
+        base: shaValide(shaBase)
+          ? {
+              sha: shaBase,
+              incluse: (await gitSujet(depot, ['merge-base', '--is-ancestor', shaBase, tete])).ok,
+            }
+          : null,
+        ci:
+          vue && Array.isArray(vue.statusCheckRollup)
+            ? {
+                headRefOid: vue.headRefOid,
+                mergeable: vue.mergeable,
+                checks: vue.statusCheckRollup.map((check) => ({
+                  status:
+                    check?.status ??
+                    (check?.state === 'SUCCESS' ||
+                    check?.state === 'FAILURE' ||
+                    check?.state === 'ERROR'
+                      ? 'COMPLETED'
+                      : (check?.state ?? '')),
+                  conclusion:
+                    check?.conclusion ||
+                    (['SUCCESS', 'FAILURE', 'ERROR'].includes(check?.state ?? '')
+                      ? (check?.state ?? null)
+                      : null),
+                })),
+              }
+            : null,
+        arret: { demande: this.chercher(sujet.id)?.etat.phase !== 'merge_en_cours' },
+        pr:
+          vue && vue.number === pr && vue.state === 'OPEN' && vue.headRefName === branch
+            ? {
+                brouillon: vue.isDraft,
+                base: vue.baseRefName,
+                baseAttendue: base,
+                fork: vue.isCrossRepository,
+              }
+            : null,
+        protection,
+        isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
+      };
+      const conditions = conditionsMerge(faits);
+      const refus = conditions.flatMap((condition): ConditionRefusee[] =>
+        condition.vraie || condition.raison === 'attendre' ? [] : [{ ...condition, vraie: false }],
+      );
+      if (refus.length) {
+        await this.appliquer(boucle, sujet, { type: 'merge_refuse', conditions: refus });
+        return;
+      }
+      if (conditions.some(({ raison }) => raison === 'attendre')) {
+        if (etape.sousEtat !== 'ci') await avancer('ci');
+        return;
+      }
+      if (etape.sousEtat === 'ci') {
+        await avancer('attente');
+        etape = boucle.etat.etapes.at(-1)!;
+        if (etape.echeance !== maintenant) return;
+      }
+      await avancer('merger');
+      etape = boucle.etat.etapes.at(-1)!;
+      const patch = await gitBoucle(depot, [
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        `${shaBase}..${tete}`,
+      ]);
+      const [patchId] = (await gitBoucle(depot, ['patch-id', '--stable'], patch))
+        .trim()
+        .split(/\s+/);
+      nomErreur = 'preuve';
+      etape.preuve = construirePreuve(
+        repo,
+        tete,
+        shaBase ?? '',
+        patchId ?? '',
+        conditions,
+        go,
+        etat.heureGo ?? NaN,
+        faits.acceptation?.points.slice() ?? [],
+        etat.resultatGate?.codeSortie ?? NaN,
+        etat.interventions ?? 0,
+      );
+      etape.tentativeMerge = true;
+      this.sauver(boucle);
+      nomErreur = 'github';
+      const demande = await this.deps.porte.demander('merge', {
+        topicId: sujet.id,
+        acteur: { type: 'daemon', boucleId: boucle.id, tete },
+      });
+      if (!('confirmation' in demande) && !(await fermer())) {
+        throw new Error('Commit produit par le merge illisible');
+      }
+    } catch (erreur) {
+      const message = erreur instanceof Error ? erreur.message : 'Merge impossible';
+      const preuve = boucle.etat.etapes.at(-1)?.preuve;
+      if (preuve && 'base' in preuve) {
+        const distante = await lire(() => lireRefDistante(depot, `refs/heads/${base}`));
+        if (distante && distante !== preuve.base) nomErreur = 'base';
+      }
+      await this.appliquer(boucle, sujet, {
+        type: 'merge_refuse',
+        conditions: [{ nom: nomErreur, vraie: false, valeur: null }],
+      });
+      boucle.etat.constats = [message];
+      this.sauver(boucle);
     }
   }
 
@@ -1078,6 +1427,13 @@ export class ServiceBoucle {
         .map((id) =>
           this.avecVerrou(id, async () => {
             const boucle = this.chercher(id);
+            if (
+              boucle?.etat.livraison === 'preuves' &&
+              ['livraison_prete', 'merge_en_cours'].includes(boucle.etat.phase)
+            ) {
+              await this.piloterMerge(boucle, this.sujet(id));
+              return;
+            }
             if (!boucle || terminal(boucle.etat.phase) || boucle.etat.phase === 'attente_go')
               return;
             const sujet = this.sujet(id);
