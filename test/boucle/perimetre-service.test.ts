@@ -25,7 +25,7 @@ let db: ReturnType<typeof openDb>;
 let memoire: MemoryService;
 let boucle: ServiceBoucle;
 
-async function terminerPlan(mode: 'preuves' | 'humain', plan: string) {
+async function terminerPlan(mode: 'preuves' | 'humain', plan: string, avecIsolation = true) {
   dossier = mkdtempSync(join(tmpdir(), 'aid-perimetre-service-'));
   const home = join(dossier, 'home');
   mkdirSync(home);
@@ -60,6 +60,20 @@ boucle: { livraison: ${mode} }
   boucle = new ServiceBoucle({
     db,
     memory: memoire,
+    ...(mode === 'preuves' &&
+      avecIsolation && {
+        isolationGate: () => ({
+          bwrapBin: 'isolation-fictive',
+          profil: {
+            worktree: depot,
+            gitCommun: join(depot, '.git'),
+            home,
+            aidHome: join(dossier, 'aid-home'),
+            spool: join(dossier, 'spool'),
+            piecesJointes: join(dossier, 'pieces'),
+          },
+        }),
+      }),
     agents: {
       lancer: async ({ genre, role }) => ({ genre, modele: 'fictif', sessionId: role }),
       ecrire: async () => {},
@@ -109,6 +123,23 @@ test('en mode humain, un plan sans périmètre atteint le dev après le GO', asy
   await boucle.go(sujet);
 
   expect(boucle.lire(sujet).phase).toBe('dev');
+});
+
+test('sans isolation, un plan sans périmètre passe le GO après le repli de preuves vers humain', async () => {
+  await terminerPlan('preuves', planSansPerimetre, false);
+  expect(boucle.lire(sujet)).toMatchObject({
+    phase: 'attente_go',
+    livraison: 'humain',
+    livraisonRepli: true,
+  });
+
+  await boucle.go(sujet);
+
+  expect(boucle.lire(sujet)).toMatchObject({
+    phase: 'dev',
+    livraison: 'humain',
+    livraisonRepli: true,
+  });
 });
 
 test.each(['preuves', 'humain'] as const)(
