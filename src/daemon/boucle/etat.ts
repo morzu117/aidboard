@@ -1,12 +1,25 @@
 import type { GroupeBoucle } from './groupes.js';
 import type { MesuresEtape } from './mesures.js';
+import type { ModeLivraison, ReglagesBoucle } from './reglages.js';
+
+const suiteMerge = {
+  pousser: ['pr'],
+  pr: ['ci'],
+  ci: ['attente'],
+  attente: ['ci', 'merger'],
+  merger: ['ci'],
+} as const;
+
+type SousEtatMerge = keyof typeof suiteMerge;
+export type ConditionRefusee = { nom: string; vraie: false; valeur: unknown; raison?: string };
 
 type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
 export type Issue = 'pass' | 'fail' | 'cannot_evaluate' | 'skipped' | 'delai_depasse';
 
 export interface Tentative {
-  type: Etape | 'triage';
+  type: Etape | 'triage' | 'merge';
+  sousEtat?: SousEtatMerge;
   tentative: number;
   agentId: string | null;
   debut: number;
@@ -30,7 +43,18 @@ interface ResultatEtape {
 
 export interface EtatBoucle {
   chronologie?: import('./mesures.js').ChronologieBoucle;
-  phase: Etape | 'attente_go' | 'triage' | 'livraison_prete' | 'escalade' | 'arretee';
+  phase:
+    | Etape
+    | 'attente_go'
+    | 'triage'
+    | 'livraison_prete'
+    | 'merge_en_cours'
+    | 'mergee'
+    | 'escalade'
+    | 'arretee';
+  livraison?: ModeLivraison;
+  livraisonRepli?: true;
+  reglages?: ReglagesBoucle;
   acceptation: boolean;
   redevCap: number;
   redevs: number;
@@ -49,13 +73,16 @@ export type EvenementBoucle =
   | { type: 'gate_termine'; tete: string; issue: Issue }
   | { type: 'revue_terminee'; tete: string; issue?: 'pass' | 'fail' }
   | { type: 'tete_modifiee'; tete: string }
-  | { type: 'triage_termine'; categories: string[] };
+  | { type: 'triage_termine'; categories: string[] }
+  | { type: 'merge_demarre' | 'merge_termine' }
+  | { type: 'merge_avance'; sousEtat: SousEtatMerge }
+  | { type: 'merge_refuse'; conditions: ConditionRefusee[] };
 
 export type ActionBoucle =
   | { type: 'lancer_etape' | 'relancer_etape'; etape: EtapeAgent }
   | { type: 'arreter_etape'; etape: Etape }
   | { type: 'lancer_gate' }
-  | { type: 'escalader'; raison: string };
+  | { type: 'escalader'; raison: string; conditions?: ConditionRefusee[] };
 
 interface ResultatTransition {
   etat: EtatBoucle;
@@ -64,7 +91,8 @@ interface ResultatTransition {
 
 function courante(etat: EtatBoucle): Tentative | undefined {
   const derniere = etat.etapes.at(-1);
-  if (derniere?.type === etat.phase && derniere.issue === null) return derniere;
+  const type = etat.phase === 'merge_en_cours' ? 'merge' : etat.phase;
+  if (derniere?.type === type && derniere.issue === null) return derniere;
 }
 
 export function transition(
@@ -79,7 +107,8 @@ export function transition(
   const tentative = courante(etat);
   const portes = { gate: null, revue: null };
   const inchange = { etat, actions: [] };
-  const terminal = etat.phase === 'arretee' || etat.phase === 'livraison_prete';
+  const terminal =
+    etat.phase === 'arretee' || etat.phase === 'mergee' || etat.phase === 'livraison_prete';
 
   function modifier(changements: Partial<EtatBoucle>, actions: ActionBoucle[] = []) {
     return { etat: { ...etat, ...changements }, actions };
@@ -95,7 +124,7 @@ export function transition(
   }
 
   function arreter(): ActionBoucle[] {
-    return tentative && tentative.type !== 'triage'
+    return tentative && tentative.type !== 'triage' && tentative.type !== 'merge'
       ? [{ type: 'arreter_etape', etape: tentative.type }]
       : [];
   }
@@ -258,12 +287,63 @@ export function transition(
       }
       return escalader('finding', consigner('humain'));
     },
+    merge_demarre: () => {
+      if (etat.phase !== 'livraison_prete' || etat.livraison !== 'preuves') return inchange;
+      const numero = (etat.etapes.findLast((etape) => etape.type === 'merge')?.tentative ?? 0) + 1;
+      return modifier({
+        phase: 'merge_en_cours',
+        etapes: [
+          ...etat.etapes,
+          {
+            type: 'merge',
+            sousEtat: 'pousser',
+            tentative: numero,
+            agentId: null,
+            debut: maintenant,
+            echeance: null,
+            issue: null,
+            teteDepart: etat.tete,
+          },
+        ],
+      });
+    },
+    merge_avance: () => {
+      if (evenement.type !== 'merge_avance' || tentative?.type !== 'merge' || !tentative.sousEtat)
+        return inchange;
+      const suivants: readonly SousEtatMerge[] = suiteMerge[tentative.sousEtat];
+      const sousEtat = evenement.sousEtat;
+      if (!suivants.includes(sousEtat)) return inchange;
+      if (sousEtat === 'merger' && tentative.echeance !== null && maintenant < tentative.echeance)
+        return inchange;
+      const delai =
+        sousEtat === 'ci'
+          ? etat.reglages?.delais.ci
+          : sousEtat === 'attente'
+            ? etat.reglages?.delais.merge
+            : undefined;
+      return modifier({
+        etapes: etapes({
+          sousEtat,
+          echeance: delai === undefined ? null : maintenant + delai * 60_000,
+        }),
+      });
+    },
+    merge_termine: () => {
+      if (tentative?.type !== 'merge' || tentative.sousEtat !== 'merger') return inchange;
+      return modifier({ phase: 'mergee', etapes: clore('pass') });
+    },
+    merge_refuse: () => {
+      if (evenement.type !== 'merge_refuse' || tentative?.type !== 'merge') return inchange;
+      return modifier({ phase: 'escalade', etapes: clore('fail') }, [
+        { type: 'escalader', raison: 'merge_refuse', conditions: evenement.conditions },
+      ]);
+    },
     tests_modifies: () => {
       if (!etat.acceptation || etat.phase !== 'dev') return inchange;
       return relancer('acceptation', { ...etat, etapes: clore('skipped') }, arreter());
     },
     artefact_manquant: () => {
-      if (tentative?.type === 'triage') return inchange;
+      if (tentative?.type === 'triage' || tentative?.type === 'merge') return inchange;
       if (!tentative || tentative.type === 'gate') return inchange;
       if (tentative.relance) {
         return escalader('ambiguity', { ...etat, etapes: clore('cannot_evaluate') });
@@ -275,6 +355,11 @@ export function transition(
     tic: () => {
       if (!tentative || tentative.echeance === null || maintenant < tentative.echeance)
         return inchange;
+      if (tentative.type === 'merge') {
+        return tentative.sousEtat === 'ci'
+          ? escalader('ci_delai', { ...etat, etapes: clore('delai_depasse') })
+          : inchange;
+      }
       return escalader('delai_depasse', { ...etat, etapes: clore('delai_depasse') }, arreter());
     },
     etape_perdue: () => {
@@ -284,5 +369,5 @@ export function transition(
     arreter: () => modifier({ phase: 'arretee', etapes: clore('skipped') }, arreter()),
   };
 
-  return terminal ? inchange : transitions[evenement.type]();
+  return terminal && evenement.type !== 'merge_demarre' ? inchange : transitions[evenement.type]();
 }

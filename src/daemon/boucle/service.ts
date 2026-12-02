@@ -21,9 +21,15 @@ import {
   type EmpreinteEnvironnement,
 } from './controles.js';
 import * as depotBoucle from './depot.js';
-import { transition, type EtatBoucle, type EvenementBoucle, type Tentative } from './etat.js';
+import {
+  transition,
+  type ConditionRefusee,
+  type EtatBoucle,
+  type EvenementBoucle,
+  type Tentative,
+} from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
-import { lireReglagesBoucle, type ReglagesBoucle } from './reglages.js';
+import { lireReglagesBoucle } from './reglages.js';
 import {
   contexteConfigGitGlobale,
   gitBoucle,
@@ -70,7 +76,6 @@ interface Sujet {
 }
 interface EtatService extends EtatBoucle {
   go?: string;
-  reglages?: ReglagesBoucle;
   optionsAcceptation?: NonNullable<Parameters<typeof lancerGate>[0]['acceptation']>;
   revisionAttendue?: number;
   empreinteGo?: EmpreinteEnvironnement;
@@ -78,7 +83,11 @@ interface EtatService extends EtatBoucle {
   plan?: string;
   namespace?: string;
   interventions?: number;
-  escalade?: { raison: string; question?: string };
+  escalade?: {
+    raison: string;
+    question?: string;
+    conditions?: ConditionRefusee[];
+  };
   phaseSuspendue?: EtatBoucle['phase'];
   empreinte?: EmpreinteEnvironnement;
   resultatGate?: ResultatGate;
@@ -88,7 +97,8 @@ interface EtatService extends EtatBoucle {
   chronologie?: ChronologieBoucle;
 }
 type Boucle = NonNullable<ReturnType<typeof depotBoucle.lire>> & { etat: EtatService };
-const terminal = (phase: EtatBoucle['phase']) => phase === 'arretee' || phase === 'livraison_prete';
+const terminal = (phase: EtatBoucle['phase']) =>
+  phase === 'arretee' || phase === 'livraison_prete' || phase === 'mergee';
 function empreintePlan(page?: MemoryPage) {
   const contenu =
     page && !page.closed ? [page.revision, page.title, page.frontmatter, page.body] : null;
@@ -299,10 +309,15 @@ export class ServiceBoucle {
     const courante = etat?.etapes.at(-1);
     const plan = etat?.phase === 'attente_go' ? this.page(etat, sujet, 'plan') : etat?.plan;
     const escalade = etat?.escalade;
+    const typeCourant = etat?.phase === 'merge_en_cours' ? 'merge' : etat?.phase;
+    // Les projections antérieures au merge sur preuves peuvent omettre le mode.
+    const mode: Pick<EtatBoucle, 'livraison'> = { livraison: etat?.livraison ?? 'humain' };
     return {
       phase: etat?.phase ?? null,
+      ...mode,
+      ...(etat?.livraisonRepli && { livraisonRepli: true as const }),
       etapeCourante:
-        courante?.issue === null && courante.type === etat?.phase ? etapePublique(courante) : null,
+        courante?.issue === null && courante.type === typeCourant ? etapePublique(courante) : null,
       historique,
       plan: plan === undefined ? null : textePublic(plan),
       escalade: escalade
@@ -310,6 +325,7 @@ export class ServiceBoucle {
             raison: escalade.raison,
             constats: (etat?.constats ?? []).map(textePublic),
             ...(escalade.question && { question: textePublic(escalade.question) }),
+            ...(escalade.conditions && { conditions: escalade.conditions }),
           }
         : null,
       mesures: {
@@ -332,7 +348,20 @@ export class ServiceBoucle {
       if (disponible && !disponible(genre))
         throw new AidHttpError(422, `${genre} introuvable dans le PATH du daemon`);
     }
-    return reglages;
+    const livraisonDemandee = reglages.livraison;
+    if (livraisonDemandee === 'preuves') {
+      // Le même profil bubblewrap protège les agents et le gate.
+      try {
+        if (!this.deps.isolationGate?.(sujet.id, randomUUID())) reglages.livraison = 'humain';
+      } catch {
+        reglages.livraison = 'humain';
+      }
+    }
+    const livraisonRepli =
+      livraisonDemandee === 'preuves' && reglages.livraison === 'humain'
+        ? (true as const)
+        : undefined;
+    return { reglages, livraisonRepli };
   }
 
   private verifierAbsenceSession(sujetId: string) {
@@ -381,7 +410,7 @@ export class ServiceBoucle {
         if (!aJour.ok)
           throw new AidHttpError(409, 'La branche du sujet doit contenir la base courante');
       }
-      const reglages = await this.reglages(sujet, tete);
+      const { reglages, livraisonRepli } = await this.reglages(sujet, tete);
       const manifeste = await this.manifeste(sujet, tete);
       const debut = this.maintenant();
       const boucle: Boucle = {
@@ -390,6 +419,8 @@ export class ServiceBoucle {
         etat: {
           phase: 'plan',
           reglages,
+          livraison: reglages.livraison,
+          ...(livraisonRepli && { livraisonRepli }),
           acceptation: reglages.phases.includes('acceptation'),
           redevCap: reglages.redevCap,
           redevs: 0,
@@ -446,7 +477,7 @@ export class ServiceBoucle {
       const metadonneesGit =
         boucle.etat.metadonneesGit ?? (await empreinteMetadonnees(sujet.worktree));
       const empreinteGo = await empreinteDepot(sujet.worktree, tete);
-      const reglages = await this.reglages(sujet, tete);
+      const { reglages, livraisonRepli } = await this.reglages(sujet, tete);
       const manifeste = reglages.phases.includes('acceptation')
         ? await this.manifeste(sujet, tete)
         : undefined;
@@ -455,6 +486,8 @@ export class ServiceBoucle {
         empreinteGo,
         metadonneesGit,
         reglages,
+        livraison: reglages.livraison,
+        livraisonRepli,
         optionsAcceptation: manifeste
           ? {
               base: tete,
@@ -531,7 +564,12 @@ export class ServiceBoucle {
     }
   }
 
-  private async escalader(boucle: Boucle, raison: string, constats?: string[]) {
+  private async escalader(
+    boucle: Boucle,
+    raison: string,
+    constats?: string[],
+    conditions?: ConditionRefusee[],
+  ) {
     const etape = boucle.etat.etapes.at(-1);
     const agentActif = etape?.issue === null ? etape.agentId : null;
     if (etape?.issue === null) {
@@ -541,7 +579,7 @@ export class ServiceBoucle {
       collecter(() => this.mesurerFin(boucle, etape, performance.now()));
     }
     boucle.etat.phase = 'escalade';
-    boucle.etat.escalade = { raison };
+    boucle.etat.escalade = { raison, ...(conditions && { conditions }) };
     boucle.etat.constats = constats;
     collecter(() => this.actualiserChronologie(boucle, this.maintenant(), performance.now()));
     this.sauver(boucle);
@@ -635,7 +673,7 @@ export class ServiceBoucle {
       if (action.type === 'escalader') {
         if (action.raison === 'ambiguity' && ancienAgent)
           await this.deps.agents.arreter(ancienAgent);
-        await this.escalader(boucle, action.raison);
+        await this.escalader(boucle, action.raison, undefined, action.conditions);
         return;
       }
       if (action.type === 'lancer_gate') {
@@ -767,7 +805,9 @@ export class ServiceBoucle {
   private sujetsActifs(): string[] {
     return (
       this.deps.db
-        .prepare("SELECT sujet_id FROM boucles WHERE phase NOT IN ('arretee', 'livraison_prete')")
+        .prepare(
+          "SELECT sujet_id FROM boucles WHERE phase NOT IN ('arretee', 'livraison_prete', 'mergee')",
+        )
         .all() as { sujet_id: string }[]
     ).map(({ sujet_id }) => sujet_id);
   }

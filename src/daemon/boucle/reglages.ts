@@ -7,13 +7,17 @@ import { gitBoucle } from './git.js';
 type GenreAgent = 'claude' | 'codex';
 export type RoleEtape = 'plan' | 'acceptation' | 'dev' | 'review';
 
-type Delais = Record<'plan' | 'acceptation' | 'dev' | 'gate' | 'revue', number>;
+export type ModeLivraison = 'humain' | 'preuves';
+type StrategieMerge = 'merge' | 'squash';
+type Delais = Record<'plan' | 'acceptation' | 'dev' | 'gate' | 'revue' | 'merge' | 'ci', number>;
 
 export interface ReglagesBoucle {
   phases: string[];
   gate?: string;
   redevCap: number;
   genres: Record<RoleEtape, GenreAgent>;
+  livraison: ModeLivraison;
+  strategieMerge: StrategieMerge;
   delais: Delais;
 }
 
@@ -22,7 +26,7 @@ interface Manifeste {
   gates?: { gate?: string };
   guardrails?: { redev_cap?: number };
   capabilities?: { dev_agent?: unknown; review_agent?: unknown };
-  boucle?: { delais?: Partial<Delais> };
+  boucle?: { livraison?: unknown; strategie_merge?: unknown; delais?: Partial<Delais> };
 }
 
 function genre(capacite: string, valeur: unknown): GenreAgent {
@@ -46,10 +50,14 @@ export async function lireReglagesBoucle(
     phases: string[];
     guardrails: { redev_cap: number };
     capabilities: { dev_agent: string; review_agent: string };
-    boucle: { delais: Delais };
+    boucle: { livraison: ModeLivraison; strategie_merge: StrategieMerge; delais: Delais };
   };
   const capacites = { ...defauts.capabilities, ...projet.capabilities };
   const dev = genre('dev_agent', capacites.dev_agent);
+  const strategieMerge = projet.boucle?.strategie_merge ?? defauts.boucle.strategie_merge;
+  if (strategieMerge !== 'merge' && strategieMerge !== 'squash') {
+    throw new Error(`boucle.strategie_merge : stratégie refusée (${String(strategieMerge)})`);
+  }
 
   return {
     phases: projet.phases ?? defauts.phases,
@@ -64,6 +72,8 @@ export async function lireReglagesBoucle(
         projet.capabilities?.review_agent ?? revueParDefaut ?? capacites.review_agent,
       ),
     },
+    livraison: projet.boucle?.livraison === 'preuves' ? 'preuves' : defauts.boucle.livraison,
+    strategieMerge,
     delais: { ...defauts.boucle.delais, ...projet.boucle?.delais },
   };
 }

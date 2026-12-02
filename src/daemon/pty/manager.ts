@@ -322,7 +322,7 @@ export class AgentManager {
     return Boolean(
       this.deps.db
         .prepare(
-          "SELECT 1 FROM boucles WHERE sujet_id = ? AND phase NOT IN ('arretee', 'livraison_prete')",
+          "SELECT 1 FROM boucles WHERE sujet_id = ? AND phase NOT IN ('arretee', 'livraison_prete', 'mergee')",
         )
         .get(sujetId),
     );

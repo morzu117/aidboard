@@ -16,6 +16,9 @@ const LIBELLES = {
   revue: 'Revue',
   triage: 'Triage',
   livraison_prete: 'Livraison prête',
+  merge: 'Merge',
+  merge_en_cours: 'Merge en cours',
+  mergee: 'Mergée',
   escalade: 'Escalade',
   arretee: 'Arrêtée',
 };
