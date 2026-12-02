@@ -149,6 +149,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - Le bloc `perimetre` du plan : lecture, validation et refus des motifs trop larges. Il est enregistré au GO, avec l'empreinte du plan.
 - La couverture d'un diff par le périmètre, qui sert à la condition 6, et l'avertissement de la Livraison en mode `humain`.
 - Le rôle de plan du noyau (`kernel/roles/plan.md`) demande le bloc.
+- _Acceptation._ Couvert par `test/boucle/perimetre-lecture.test.ts`, `perimetre-couverture.test.ts` et `perimetre-service.test.ts` (3f3a2e7, 22 cas), écrits par le testeur depuis DM85. Interface : `src/daemon/boucle/perimetre.ts` exporte `lirePerimetre(plan)`, qui rend `{ ok: true, motifs }` ou `{ ok: false, raison }`. Les raisons sont `perimetre_absent`, `perimetre_malforme`, `perimetre_vide` et `perimetre_trop_large`. Le plan finit par un bloc de code étiqueté `perimetre`, qui contient un tableau JSON de motifs. `couvrirDiff(diff, perimetre, cheminsAcceptation)` lit la sortie de `git diff --name-status --no-renames` et rend les chemins hors du périmètre. Les chemins d'acceptation sont des préfixes de répertoire.
 
 ### 71.3 Le mode, les conditions et la machine d'état (DM81, DM82, DM88)
 
