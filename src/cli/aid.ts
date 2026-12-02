@@ -22,6 +22,7 @@ const HELP = `aidboard ${readVersion()} : cockpit local des agents de code
   aid kernel install [--check]   matérialise le noyau multi-agents dans ~/.agent-kernel
   aid avis "<question>"   recueille des avis et affiche leur accord
   aid acceptation <verifier|preuve|couverture> --base <ref> [--plan <fichier>] [--json]   contrôle les tests d’acceptation
+  aid boucle preuves <sujet> [--json]   affiche les conditions et les preuves du merge
   aid boucle mesures <sujet> [--json]   affiche les mesures du sujet et de ses étapes
   aid mem …       la mémoire des agents : get, put, search, list, rm, export, import, reindex
   aid mcp         serveur MCP « aid » (stdio) : mémoire et index structurel pour un agent

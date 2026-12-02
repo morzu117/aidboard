@@ -298,6 +298,9 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     app.get<{ Params: { id: string } }>(`${chemin}/mesures`, async (req) =>
       boucle.lireMesures(req.params.id),
     );
+    app.get<{ Params: { id: string } }>(`${chemin}/preuves`, async (req) =>
+      boucle.lirePreuves(req.params.id),
+    );
     for (const [suffixe, commande] of [
       ['', 'lancer'],
       ['/go', 'go'],
@@ -394,6 +397,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     actions: actionsConfirmation,
     porte,
     indexer,
+    boucle: deps.boucle,
   });
   registerStructuralRoutes(app, { db: deps.db, engine: structural, store: deps.store, indexer });
   registerEventRoutes(app, deps.db, deps.store);

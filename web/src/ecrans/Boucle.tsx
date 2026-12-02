@@ -1,3 +1,4 @@
+import { Link } from 'react-router';
 import type { MesuresSujet } from '../../../src/daemon/boucle/mesures-sujet.js';
 import { lignesEtape, lignesSujet } from '../../../src/shared/affichage-mesures-boucle.js';
 import { limitesBoucle } from '../../../src/shared/limites-boucle.js';
@@ -22,6 +23,47 @@ const LIBELLES = {
   escalade: 'Escalade',
   arretee: 'Arrêtée',
 };
+
+const SOUS_ETATS = {
+  pousser: 'Poussée de la branche',
+  pr: 'Ouverture de la PR',
+  ci: 'Vérification de la CI',
+  attente: 'Délai avant le merge',
+  merger: 'Fusion',
+};
+
+const CONDITIONS: Record<string, string> = {
+  livraison: 'Livraison prête',
+  gate: 'Gate sur la tête',
+  acceptation: 'Tests d’acceptation intacts',
+  revue: 'Revue sans finding',
+  fournisseurs: 'Fournisseurs distincts',
+  perimetre: 'Périmètre respecté',
+  controles: 'Contrôles du dépôt',
+  tetes: 'Têtes identiques',
+  base: 'Base à jour',
+  ci: 'CI verte',
+  arret: 'Boucle toujours active',
+  pr: 'PR conforme',
+  protection: 'Protection stricte de la branche',
+  isolation: 'Isolation des agents',
+  github: 'Opération GitHub',
+  preuve: 'Bloc de preuves',
+};
+
+function CompteARebours({ echeance }: { echeance: number }) {
+  const [maintenant, setMaintenant] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setMaintenant(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, []);
+  const secondes = Math.max(0, Math.ceil((echeance - maintenant) / 1000));
+  return (
+    <p role="timer">
+      Temps restant : {Math.floor(secondes / 60)} min {secondes % 60} s
+    </p>
+  );
+}
 
 export function Boucle({ sujetId }: { sujetId: string }) {
   const client = useAidClient();
@@ -100,6 +142,10 @@ export function Boucle({ sujetId }: { sujetId: string }) {
     void envoyer('/reponse', { reponse: reponse.trim() });
   }
 
+  const sousEtat = vue?.etapeCourante?.sousEtat;
+  const echeance = vue?.etapeCourante?.echeance;
+  const conditions = vue?.conditions?.length ? vue.conditions : vue?.escalade?.conditions;
+
   return (
     <section className="sujet-boucle" aria-label="Boucle">
       <p>{limitesBoucle}</p>
@@ -114,6 +160,38 @@ export function Boucle({ sujetId }: { sujetId: string }) {
           <h2 className="titre-panneau" data-testid="boucle-phase" aria-live="polite">
             {vue.phase ? LIBELLES[vue.phase] : 'Aucune boucle'}
           </h2>
+          {vue.phase && vue.livraison && <p>Livraison en mode {vue.livraison}</p>}
+          {vue.livraisonRepli === 'isolation_inactive' && (
+            <p>Isolation inactive au lancement de la boucle.</p>
+          )}
+          {sousEtat && <p data-testid="boucle-merge-sous-etat">{SOUS_ETATS[sousEtat]}</p>}
+          {sousEtat === 'attente' && echeance != null && <CompteARebours echeance={echeance} />}
+          {vue.phase === 'mergee' && (
+            <p>
+              {vue.shaMerge && (
+                <code style={{ display: 'block', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
+                  {vue.shaMerge}
+                </code>
+              )}
+              <Link
+                to={`/sujets/${encodeURIComponent(sujetId)}/livraison#preuves`}
+                data-node="boucle-preuves"
+              >
+                Voir les preuves
+              </Link>
+            </p>
+          )}
+          {vue.ecart === 'base_ecart' && <p role="alert">Écart de base après le merge.</p>}
+          {conditions?.length ? (
+            <ul aria-label="Conditions du merge">
+              {conditions.map(({ nom, vraie, raison }) => (
+                <li key={nom} data-testid={`boucle-condition-${nom}`}>
+                  {CONDITIONS[nom] ?? 'Condition du merge'} ·{' '}
+                  {raison === 'attendre' ? 'En attente' : vraie ? 'Vraie' : 'Fausse'}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           {(!vue.phase || vue.phase === 'arretee' || vue.phase === 'livraison_prete') && (
             <button
               type="button"
@@ -166,7 +244,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
             </form>
           )}
           {vue.escalade && !vue.escalade.question && <p>{vue.escalade.raison}</p>}
-          {vue.escalade?.constats?.length ? (
+          {vue.escalade?.raison !== 'merge_refuse' && vue.escalade?.constats?.length ? (
             <ul>
               {vue.escalade.constats.map((constat) => (
                 <li key={constat}>{constat}</li>

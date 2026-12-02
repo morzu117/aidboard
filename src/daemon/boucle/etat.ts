@@ -1,3 +1,4 @@
+import type { ConditionMerge } from './conditions-merge.js';
 import type { GroupeBoucle } from './groupes.js';
 import type { MesuresEtape } from './mesures.js';
 import type { ModeLivraison, ReglagesBoucle } from './reglages.js';
@@ -54,6 +55,7 @@ export interface Tentative {
   preuve?: { codeSortie?: number; comptes?: Record<string, number> } | PreuveMerge;
   modeleServi?: string;
   verdictsMerge?: string[];
+  conditionsMerge?: (ConditionMerge | ConditionRefusee)[];
   derniereCi?: number;
   erreurMerge?: string;
   tentativeMerge?: boolean;
@@ -394,7 +396,15 @@ export function transition(
       if (!tentative) return inchange;
       return escalader('cannot_evaluate', { ...etat, etapes: clore('cannot_evaluate') });
     },
-    arreter: () => modifier({ phase: 'arretee', etapes: clore('skipped') }, arreter()),
+    arreter: () =>
+      modifier(
+        {
+          phase: 'arretee',
+          ...(etat.phase === 'merge_en_cours' && { livraison: 'humain' }),
+          etapes: clore('skipped'),
+        },
+        arreter(),
+      ),
   };
 
   return terminal && evenement.type !== 'merge_demarre' ? inchange : transitions[evenement.type]();

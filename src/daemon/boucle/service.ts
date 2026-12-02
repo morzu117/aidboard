@@ -127,6 +127,22 @@ function empreintePlan(page?: MemoryPage) {
     page && !page.closed ? [page.revision, page.title, page.frontmatter, page.body] : null;
   return createHash('sha256').update(JSON.stringify(contenu)).digest('hex');
 }
+function conditionsPubliques(
+  etape: Tentative,
+): { nom: string; vraie: boolean; valeur: unknown; raison?: string }[] {
+  const preuve = etape.preuve;
+  return (
+    etape.conditionsMerge ??
+    (preuve && 'rows' in preuve
+      ? preuve.rows.map((nom, index) => ({
+          nom,
+          vraie: preuve.outcomes[index] === true,
+          valeur: null,
+        }))
+      : [])
+  );
+}
+
 function textePublic(texte: string) {
   const home = homedir();
   return home.length > 1 ? texte.replaceAll(home, '~') : texte;
@@ -345,10 +361,11 @@ export class ServiceBoucle {
     return {
       phase: etat?.phase ?? null,
       ...mode,
-      ...(etat?.livraisonRepli && { livraisonRepli: true as const }),
+      ...(etat?.livraisonRepli && { livraisonRepli: 'isolation_inactive' as const }),
       etapeCourante:
         courante?.issue === null && courante.type === typeCourant ? etapePublique(courante) : null,
       historique,
+      ...(courante?.type === 'merge' && { conditions: conditionsPubliques(courante) }),
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
       plan: plan === undefined ? null : textePublic(plan),
@@ -367,6 +384,36 @@ export class ServiceBoucle {
         ...mesures,
       },
     };
+  }
+
+  lirePreuves(sujetId: string) {
+    this.sujet(sujetId);
+    const etat = this.chercher(sujetId)?.etat;
+    const etape = etat?.etapes.findLast(({ type }) => type === 'merge');
+    if (!etape) throw new AidHttpError(404, 'Ce sujet ne possède aucune étape merge.');
+    const preuve = etape.preuve;
+    return {
+      conditions: conditionsPubliques(etape),
+      preuve: preuve && 'rows' in preuve ? preuve : null,
+      shaMerge: etat?.shaMerge ?? null,
+      ...(etat?.ecart && { ecart: etat.ecart }),
+    };
+  }
+
+  async horsPerimetre(sujetId: string, tete: string | null) {
+    const etat = this.chercher(sujetId)?.etat;
+    if (!tete || !etat?.perimetre || !etat.go || etat.livraison === 'preuves') return;
+    const sujet = this.sujet(sujetId);
+    const diff = await this.git(
+      sujet,
+      'diff',
+      '--name-status',
+      '--no-renames',
+      etat.go,
+      tete,
+      '--',
+    );
+    return couvrirDiff(diff, etat.perimetre, etat.optionsAcceptation?.chemins ?? []);
   }
 
   private async reglages(sujet: Sujet, tete: string) {
@@ -1334,6 +1381,8 @@ export class ServiceBoucle {
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
       };
       const conditions = conditionsMerge(faits);
+      etape.conditionsMerge = conditions;
+      this.sauver(boucle);
       const refus = conditions.flatMap((condition): ConditionRefusee[] =>
         condition.vraie || condition.raison === 'attendre' ? [] : [{ ...condition, vraie: false }],
       );
@@ -1348,7 +1397,7 @@ export class ServiceBoucle {
       if (etape.sousEtat === 'ci') {
         await avancer('attente');
         etape = boucle.etat.etapes.at(-1)!;
-        if (etape.echeance !== maintenant) return;
+        if (etape.echeance === null || etape.echeance > this.maintenant()) return;
       }
       await avancer('merger');
       etape = boucle.etat.etapes.at(-1)!;
@@ -1391,9 +1440,17 @@ export class ServiceBoucle {
         const distante = await lire(() => lireRefDistante(depot, `refs/heads/${base}`));
         if (distante && distante !== preuve.base) nomErreur = 'base';
       }
+      const condition = { nom: nomErreur, vraie: false as const, valeur: null };
+      const courante = boucle.etat.etapes.at(-1);
+      if (courante) {
+        courante.conditionsMerge = [
+          ...(courante.conditionsMerge ?? []).filter(({ nom }) => nom !== nomErreur),
+          condition,
+        ];
+      }
       await this.appliquer(boucle, sujet, {
         type: 'merge_refuse',
-        conditions: [{ nom: nomErreur, vraie: false, valeur: null }],
+        conditions: [condition],
       });
       boucle.etat.constats = [message];
       this.sauver(boucle);
