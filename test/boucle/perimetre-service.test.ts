@@ -130,7 +130,7 @@ test('sans isolation, un plan sans périmètre passe le GO après le repli de pr
   expect(boucle.lire(sujet)).toMatchObject({
     phase: 'attente_go',
     livraison: 'humain',
-    livraisonRepli: true,
+    livraisonRepli: 'isolation_inactive',
   });
 
   await boucle.go(sujet);
@@ -138,7 +138,7 @@ test('sans isolation, un plan sans périmètre passe le GO après le repli de pr
   expect(boucle.lire(sujet)).toMatchObject({
     phase: 'dev',
     livraison: 'humain',
-    livraisonRepli: true,
+    livraisonRepli: 'isolation_inactive',
   });
 });
 

@@ -33,9 +33,13 @@ test('explique le repli en mode humain en l’absence d’isolation', async () =
     livraison: 'humain',
     livraisonRepli: 'isolation_inactive',
   });
-  expect(screen.getByText(/livraison.*humain/i)).toBeTruthy();
+  const mode = screen.getByText(/livraison.*humain/i);
+  const repli = mode.nextElementSibling;
+  expect(repli).toBeInstanceOf(HTMLElement);
   expect(
-    screen.getByText(/(?:sans isolation|isolation.*(?:inactive|désactivée|indisponible|absente))/i),
+    within(repli as HTMLElement).getByText(
+      /(?:sans isolation|isolation.*(?:inactive|désactivée|indisponible|absente))/i,
+    ),
   ).toBeTruthy();
 });
 
