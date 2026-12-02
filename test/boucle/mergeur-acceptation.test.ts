@@ -675,8 +675,8 @@ test('ouvre la PR après une poussée avec bail, cadence les lectures et merge s
   const creations = montage.appelsGh('create');
   expect(creations).toHaveLength(1);
   const creation = creations[0]!;
-  expect(creation[creation.indexOf('--title') + 1]).toBe(titre);
-  expect(creation[creation.indexOf('--body') + 1]).toContain(resume);
+  expect(creation).toContain(`--title=${titre}`);
+  expect(creation.find((argument) => argument.startsWith('--body='))).toContain(resume);
   const indexCreation = journal.findIndex(
     ({ outil, args }) => outil === 'gh' && args[0] === 'pr' && args[1] === 'create',
   );
