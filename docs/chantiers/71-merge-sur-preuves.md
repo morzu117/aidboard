@@ -175,6 +175,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
   - un refus par condition clé : CI rouge, base avancée, diff hors du périmètre, finding ouvert ;
   - Arrêter pendant le délai ;
   - la confirmation par la porte armée.
+- _Acceptation._ Couvert par `test/web/boucle-merge.test.tsx`, `test/web/livraison-merge.test.tsx`, `test/boucle/preuves-cli.test.ts` et `e2e/boucle-merge.spec.ts` (53caabe, 17 cas et 2 scénarios), écrits par le testeur depuis DM82, DM86 et DM87. Interface : `GET /api/topics/:id/boucle` expose `livraison`, `livraisonRepli: 'isolation_inactive'` (le repli faute d'isolation), `etapeCourante.sousEtat` et `etapeCourante.echeance` (en millisecondes), `conditions` à la racine, `escalade.conditions`, `historique[].preuve`, `shaMerge` (le commit produit) et `ecart`. `GET /api/topics/:id/git/livraison` expose `horsPerimetre`. `GET /api/topics/:id/boucle/preuves` rend `{ conditions, preuve, shaMerge, ecart? }`, ou 404 sans étape `merge`. La CLI `--json` relaie cette réponse telle quelle. Les e2e règlent `boucle.delais.merge` à 0 minute pour le merge et à 1 minute pour Arrêter.
 
 ## 5. Réponses de Julien (2 décembre)
 
