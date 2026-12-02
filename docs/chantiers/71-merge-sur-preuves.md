@@ -155,6 +155,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - `boucle.livraison`, `boucle.strategie_merge`, `boucle.delais.merge` et `boucle.delais.ci` dans les réglages, avec leurs défauts.
 - La fonction pure `conditionsMerge`.
 - Les phases `merge_en_cours` et `mergee`, l'étape `merge` et sa migration. Les transitions sont testées sans réseau.
+- _Acceptation._ Couvert par `test/boucle/merge-reglages.test.ts`, `merge-conditions.test.ts`, `merge-etat.test.ts`, `merge-isolation.test.ts` et `merge-migration.test.ts` (e30393f, 52 cas), écrits par le testeur depuis DM81, DM82, DM87 et DM88. Interface : `reglages.ts` expose `livraison`, `strategieMerge`, `delais.merge` et `delais.ci`, et `rebase` fait rejeter la lecture. `conditions-merge.ts` exporte `conditionsMerge(faits)`. Les faits sont groupés par condition, et un groupe `null` est illisible. Le résultat est une liste `{ nom, vraie, valeur, raison? }` dans l'ordre de DM82. Une CI en cours rend `raison: 'attendre'`. `EtatBoucle.livraison` porte le mode, et `Tentative.sousEtat` la progression. Les événements sont `merge_demarre`, `merge_avance`, `merge_termine` et `merge_refuse { conditions }`. `ServiceBoucle.lire` expose le mode effectif.
 
 ### 71.4 Le mergeur (DM83, DM84, DM86, DM87)
 
