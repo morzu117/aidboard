@@ -181,6 +181,19 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - _Acceptation._ Couvert par `test/web/boucle-merge.test.tsx`, `test/web/livraison-merge.test.tsx`, `test/boucle/preuves-cli.test.ts` et `e2e/boucle-merge.spec.ts` (53caabe, 17 cas et 2 scénarios), écrits par le testeur depuis DM82, DM86 et DM87. Interface : `GET /api/topics/:id/boucle` expose `livraison`, `livraisonRepli: 'isolation_inactive'` (le repli faute d'isolation), `etapeCourante.sousEtat` et `etapeCourante.echeance` (en millisecondes), `conditions` à la racine, `escalade.conditions`, `historique[].preuve`, `shaMerge` (le commit produit) et `ecart`. `GET /api/topics/:id/git/livraison` expose `horsPerimetre`. `GET /api/topics/:id/boucle/preuves` rend `{ conditions, preuve, shaMerge, ecart? }`, ou 404 sans étape `merge`. La CLI `--json` relaie cette réponse telle quelle. Les e2e règlent `boucle.delais.merge` à 0 minute pour le merge et à 1 minute pour Arrêter.
 - _Révision._ Le code (a2167ec) suit la section Acceptation du 71.5. Les e2e ont fait corriger deux défauts du 71.4 et du 71.3. Avec un délai nul, la transition comparait deux horloges par égalité, et le merge attendait le contrôle CI suivant. Arrêter pendant le merge laissait le mode à `preuves`, alors que DM86 veut une livraison humaine après l'annulation. Deux contournements ont été refusés. Le dev avait réécrit le texte des limites de la boucle pour éviter un doublon dans un test : le testeur a ciblé la recherche, et le texte d'origine est rétabli. Les tests du 71.2 attendaient `livraisonRepli: true`, alors que le contrat du 71.5 fixe `'isolation_inactive'` : le testeur les a alignés (73652be). Le job e2e installe bubblewrap, car le mode `preuves` exige la vraie isolation. Captures relues aux deux formats, sans chemin ni nom d'hôte. Gate vert : 5 567 tests. e2e Boucle et Livraison : 17 sur 17.
 
+### 71.6 Le durcissement après la relecture du lab (DM 113905)
+
+Le lab a relu la porte, le mergeur, les conditions et les réglages à la tête 2732529, sans trouver de bloquant. Ses remarques sont reprises ici.
+
+- La stratégie est revérifiée (`merge` ou `squash`) dans `executerMergeDaemon`, juste avant de construire `--${strategie}`. Elle ne dépend plus du seul contrôle des réglages.
+- `gh pr create` reçoit `--title=<titre>` et `--body=<corps>`. Un titre qui commence par « - » n'est jamais lu comme une option.
+- Un garde vérifie que chaque appel à la porte, dans les routes et le serveur, passe la requête. Seul le `ServiceBoucle` appelle la porte sans requête, avec l'acteur `daemon`.
+- Les statuts de commit classiques (`StatusContext`) sont lus : `SUCCESS` est vert, `PENDING` et `EXPECTED` font attendre, `FAILURE` et `ERROR` sont rouges. La lecture existait déjà, et un test la fixe.
+- Limite voulue de la condition 5 : seuls les modèles `claude-*` et `codex-*` ou `gpt-N` sont reconnus. Tout autre modèle rend la condition illisible, donc fausse, et le merge sur preuves refuse.
+- La relecture du premier parent et de l'arbre après le merge se trouve dans `service.ts`, et le lab ne l'a pas lue. Elle est couverte par les scénarios du 71.4.
+- _Acceptation._ Couvert par `test/boucle/merge-durcissement.test.ts` et `test/porte-requete-http.test.ts` (d8493b0), écrits par le testeur depuis la relecture du lab. L'alignement de `mergeur-acceptation.test.ts` vérifie la forme `--title=`.
+- _Révision._ Le code (9796d96) touche seulement `mergeur.ts`, avec 7 lignes existantes modifiées.
+
 ## 5. Réponses de Julien (2 décembre)
 
 - **La porte décide (DM87).** Si elle est armée et exige le merge, Julien confirme sur le téléphone. Sinon, le daemon merge seul.
