@@ -7,6 +7,20 @@ export interface AttachmentInfo {
   size: number;
 }
 
+export interface UsageTour {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadInputTokens: number | null;
+  cacheWriteInputTokens: number | null;
+}
+
+export function mesureNumerique(valeur: unknown): number | null {
+  if (valeur == null) return null;
+  if (typeof valeur === 'number' && Number.isFinite(valeur) && valeur >= 0) return valeur;
+  console.warn('Conversation : mesure numérique invalide');
+  return null;
+}
+
 /** Flux d'événements normalisés D59 : format A-I-D, jamais celui d'une CLI d'agent donnée. */
 export type ConversationEvent =
   | { type: 'session'; sessionId: string; modele?: string }
@@ -19,11 +33,19 @@ export type ConversationEvent =
       type: 'turn_end';
       ok: boolean;
       texteFinal?: string;
-      costUsd?: number;
-      durationMs?: number;
+      costUsd?: number | null;
+      durationMs?: number | null;
+      /** Absent dans les événements enregistrés avant le chantier 70. */
+      usage?: UsageTour | null;
       error?: string;
       /** Tâches de fond encore en cours à la fin du tour (claude : `Bash` en arrière-plan, sous-agent…) ; l'agent reprendra seul. */
       background?: number;
+    }
+  | {
+      type: 'quota';
+      statut: 'allowed_warning' | 'rejected';
+      kind: string | null;
+      resetsAt: number | null;
     }
   | { type: 'exit'; code: number | null; signal: NodeJS.Signals | null; message?: string }
   // Chantier 17 (D75) : le lien avec un agent distant ; l'agent, lui, continue sur le serveur.

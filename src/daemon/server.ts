@@ -294,6 +294,9 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     const boucle = deps.boucle;
     const chemin = '/api/topics/:id/boucle';
     app.get<{ Params: { id: string } }>(chemin, async (req) => boucle.lire(req.params.id));
+    app.get<{ Params: { id: string } }>(`${chemin}/mesures`, async (req) =>
+      boucle.lireMesures(req.params.id),
+    );
     for (const [suffixe, commande] of [
       ['', 'lancer'],
       ['/go', 'go'],

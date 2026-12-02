@@ -65,6 +65,17 @@ dépôt git (qui doit avoir un remote `origin`).
 Au premier lancement de `claude` ou de `codex` dans un worktree neuf, l'agent affiche **son propre** dialogue de
 confiance : c'est normal, A-I-D n'y touche pas.
 
+## Mesures d'un sujet
+
+Dans l'onglet **Boucle** d'un sujet, l'historique affiche les mesures de chaque étape.
+Le bloc **Ce sujet** cumule les boucles du sujet. Une valeur inconnue s'affiche « — ».
+Un total partiel indique la somme connue et le nombre de valeurs manquantes, par exemple
+« ≥ 306 (1 inconnue) ». Le coût en USD correspond à un équivalent API indicatif.
+
+Depuis le terminal, utilisez `aid boucle mesures <sujet>` avec l'identifiant du sujet.
+La commande affiche le cumul et le détail par boucle et par étape. Avec `--json`, elle
+rend la réponse de l'API.
+
 ## Ce qu'A-I-D fait et ne fait pas
 
 - Il écoute **uniquement sur `127.0.0.1`** et refuse de démarrer ailleurs. Le lien d'ouverture porte un token aléatoire

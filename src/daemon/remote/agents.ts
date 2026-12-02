@@ -942,6 +942,7 @@ export class RemoteAgentManager {
   }
 
   private onEvent(live: LiveRemote, ev: ConversationEvent): void {
+    if (ev.type === 'quota') return this.record(live, ev);
     if (live.retry) {
       // S.5 : refus au démarrage, avant tout mot de l'agent — retenté une fois, la fin n'entre pas au fil
       if (ev.type === 'exit' && ev.code !== 0 && !live.stopReason) {

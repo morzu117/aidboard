@@ -22,6 +22,7 @@ const HELP = `aidboard ${readVersion()} : cockpit local des agents de code
   aid kernel install [--check]   matérialise le noyau multi-agents dans ~/.agent-kernel
   aid avis "<question>"   recueille des avis et affiche leur accord
   aid acceptation <verifier|preuve|couverture> --base <ref> [--plan <fichier>] [--json]   contrôle les tests d’acceptation
+  aid boucle mesures <sujet> [--json]   affiche les mesures du sujet et de ses étapes
   aid mem …       la mémoire des agents : get, put, search, list, rm, export, import, reindex
   aid mcp         serveur MCP « aid » (stdio) : mémoire et index structurel pour un agent
   aid server      status | install [version] | use <version> : l'installation AID Server (~/.aid/server)
@@ -51,6 +52,10 @@ async function main(): Promise<number> {
     const { resolvePaths } = await import('../daemon/paths.js');
     const { runAvis } = await import('./commands/avis.js');
     return runAvis(process.argv.slice(3), resolvePaths());
+  }
+  if (first === 'boucle') {
+    const { runBoucle } = await import('./commands/boucle.js');
+    return runBoucle(process.argv.slice(3));
   }
   if (first === 'mem') {
     const { resolvePaths } = await import('../daemon/paths.js');

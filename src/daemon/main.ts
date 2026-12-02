@@ -356,7 +356,7 @@ export async function startDaemon(
                   : reponse;
               texteFinal = undefined;
               void boucle
-                .traiterEvenementAgent(agent.id, { type: 'turn_end', texteFinal: texte })
+                .traiterEvenementAgent(agent.id, evenement, { texteFinal: texte })
                 .catch(journalBoucle);
               return;
             }
@@ -367,6 +367,7 @@ export async function startDaemon(
             if (
               normalise.type === 'needs_input' ||
               normalise.type === 'turn_end' ||
+              normalise.type === 'quota' ||
               normalise.type === 'exit' ||
               normalise.type === 'session'
             ) {

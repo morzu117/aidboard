@@ -1,3 +1,5 @@
+import type { MesuresSujet } from '../../../src/daemon/boucle/mesures-sujet.js';
+import { lignesEtape, lignesSujet } from '../../../src/shared/affichage-mesures-boucle.js';
 import { limitesBoucle } from '../../../src/shared/limites-boucle.js';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { ServiceBoucle } from '../../../src/daemon/boucle/service.js';
@@ -22,6 +24,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
   const client = useAidClient();
   const chemin = `/api/topics/${encodeURIComponent(sujetId)}/boucle`;
   const [vue, setVue] = useState<VueBoucle>();
+  const [mesures, setMesures] = useState<{ chemin: string; sujet: MesuresSujet }>();
   const [erreur, setErreur] = useState('');
   const [enCours, setEnCours] = useState(false);
   const [reponse, setReponse] = useState('');
@@ -46,11 +49,27 @@ export function Boucle({ sujetId }: { sujetId: string }) {
         lecture = false;
       }
     }
+    let lectureMesures = false;
+    async function lireMesures() {
+      if (lectureMesures) return;
+      lectureMesures = true;
+      try {
+        const sujet = await client.request<MesuresSujet>('GET', chemin + '/mesures');
+        if (monte) setMesures(sujet?.cumul && sujet.etats ? { chemin, sujet } : undefined);
+      } catch {
+        if (monte) setMesures(undefined);
+      } finally {
+        lectureMesures = false;
+      }
+    }
+    void lireMesures();
+    const timerMesures = setInterval(() => void lireMesures(), 700);
     void lire();
     const timer = setInterval(() => void lire(), 700);
     return () => {
       monte = false;
       clearInterval(timer);
+      clearInterval(timerMesures);
     };
   }, [client, chemin]);
 
@@ -184,6 +203,14 @@ export function Boucle({ sujetId }: { sujetId: string }) {
                       {LIBELLES[etape.type]} · tentative {etape.tentative} · {etape.issue}{' '}
                       {etape.route && <>· {etape.route} </>}
                       {tete && <code title={tete}>{tete.slice(0, 12)}</code>}
+                      <dl className="sujet-boucle-mesures-etape">
+                        {lignesEtape(etape.mesures).map(([libelle, valeur]) => (
+                          <div key={libelle}>
+                            <dt>{libelle}</dt>
+                            <dd> {valeur} </dd>
+                          </div>
+                        ))}
+                      </dl>
                     </li>
                   );
                 })}
@@ -208,6 +235,19 @@ export function Boucle({ sujetId }: { sujetId: string }) {
             </div>
           )}
         </>
+      )}
+      {vue && mesures?.chemin === chemin && (
+        <section>
+          <h3 className="titre-panneau">Ce sujet</h3>
+          <dl className="sujet-boucle-cumul">
+            {lignesSujet(mesures.sujet).map(([libelle, valeur]) => (
+              <div key={libelle}>
+                <dt>{libelle}</dt>
+                <dd> {valeur} </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
       )}
     </section>
   );

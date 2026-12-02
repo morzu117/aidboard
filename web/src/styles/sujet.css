@@ -122,16 +122,40 @@
   max-width: 100%;
 }
 
+.sujet-boucle-cumul,
 .sujet-boucle-mesures {
   display: grid;
   grid-template-columns: auto auto;
   gap: var(--sp-1) var(--sp-3);
 }
 
+.sujet-boucle-cumul > div,
 .sujet-boucle-mesures > div {
   display: contents;
 }
 
+.sujet-boucle-cumul dd,
 .sujet-boucle-mesures dd {
   margin: 0;
+}
+
+.sujet-boucle-cumul {
+  row-gap: 0;
+}
+
+.sujet-boucle-mesures-etape {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  margin: var(--sp-1) 0 var(--sp-3);
+}
+
+.sujet-boucle-mesures-etape dt,
+.sujet-boucle-mesures-etape dd {
+  display: inline;
+  margin: 0;
+}
+
+.sujet-boucle-mesures-etape dd::before {
+  content: ' : ';
 }
