@@ -47,7 +47,13 @@ const test = base.extend<{
 }>({
   delaiMerge: [0, { option: true }],
   scenario: async ({ browser, delaiMerge }, utiliser) => {
-    const dossier = realpathSync(mkdtempSync(join(tmpdir(), 'aid-e2e-boucle-merge-')));
+    const racineTemporaire = realpathSync(tmpdir());
+    // bwrap masque /tmp, où les lanceurs et le faux agent deviendraient invisibles.
+    const racine =
+      racineTemporaire === '/tmp' || racineTemporaire.startsWith('/tmp/')
+        ? '/var/tmp'
+        : racineTemporaire;
+    const dossier = realpathSync(mkdtempSync(join(racine, 'aid-e2e-boucle-merge-')));
     const aidHome = join(dossier, 'daemon');
     const home = join(dossier, 'home');
     const cache = join(home, '.cache');
