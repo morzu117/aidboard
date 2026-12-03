@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 3 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§10.3, point 3), choisi par Julien le 3 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 115123). Ses quatre contraintes (DM 115124) sont reprises en DM93, DM94, DM95 et DM96. |
+| État | **Révision 1, 3 décembre 2026.** Relecture du lab (DM 115136) reprise en DM92, DM93 et DM94. Révision 0 : Sujet de la note d'idéation du 17 novembre (§10.3, point 3), choisi par Julien le 3 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 115123). Ses quatre contraintes (DM 115124) sont reprises en DM93, DM94, DM95 et DM96. |
 | Emplacement final | `docs/chantiers/72-boucle-jamais-oisive.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 71. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -54,15 +54,19 @@ Le gain visé est mesurable avec le 70 : l'étape plan du sujet suivant part d'u
 
 ### DM92. L'agent de préparation
 
-- Il a le rôle `plan`, avec le même fournisseur, le même mode `plan` et le même sandbox `read-only` que l'étape plan de la boucle. Il a aussi la même isolation : si les agents de boucle passent par bwrap, lui aussi.
+- Il a le rôle `plan`, avec le même fournisseur, le même mode `plan` et le même sandbox `read-only` que l'étape plan de la boucle.
+- **Il exige l'isolation bwrap** (lab, DM 115136). Si l'isolation est inactive, l'agent de préparation ne démarre pas, avec la raison `isolation_inactive`, et seul le travail mémoire de DM95 a lieu. Sans bac, rien ne peut cacher les fichiers de jeton (DM93).
 - Il lit une copie en lecture seule de la base du dépôt du sujet. Il ne crée ni worktree de sujet, ni branche, ni commit.
 - Le daemon enregistre le brouillon depuis la réponse finale de l'agent, comme pour l'étape plan. L'agent n'écrit rien lui-même.
+- Le brouillon est une sortie de modèle. L'étape plan le reçoit comme une donnée, dans un bloc délimité et annoncé comme tel, jamais comme des consignes. Le rôle plan du noyau le dit.
 - Le brouillon garde la tête de la base qu'il a lue. Si la base a avancé quand la boucle démarre, le brouillon est marqué « base ancienne », mais il sert quand même.
 - Il n'y a jamais deux agents de préparation à la fois.
 
 ### DM93. Ni mesh ni board (lab, DM 115124, contrainte 1)
 
 - L'environnement de l'agent ne porte ni `SWARPH_SELF`, ni `MESH_GATEWAY_URL`, ni aucune variable du mesh. Un test le vérifie sur l'argv et l'environnement réels du lancement.
+- Le bac de préparation masque, par un tmpfs ou un fichier vide, la configuration et l'état de swarph sous le HOME (dont `~/.config/swarph`) et tout fichier de jeton connu du daemon. Un test vérifie, dans le vrai lancement bwrap (job CI `isolation`), que ces chemins sont illisibles depuis l'agent.
+- Le réseau n'est pas coupé : l'agent doit joindre son fournisseur. Une coupure ciblée de la passerelle demanderait un espace réseau à part, hors de ce chantier. Sans jeton lisible ni variable du mesh, l'agent ne peut pas s'authentifier auprès de la passerelle.
 - La préparation n'écrit aucun DM, aucune carte, aucune ligne et aucun post. Ce qui doit sortir attend que la boucle reprenne avec un humain.
 
 ### DM94. Le budget (Julien, §5 ; lab, contrainte 2)
@@ -70,6 +74,7 @@ Le gain visé est mesurable avec le 70 : l'étape plan du sujet suivant part d'u
 - Un seul brouillon par désignation, avec 30 minutes d'agent au plus (la valeur de `boucle.delais.plan`). Le temps est cumulé entre les reprises.
 - Une préparation interrompue reprend à la prochaine attente avec le budget qui reste, en repartant de zéro, et au plus trois tentatives par désignation.
 - La préparation ne démarre pas, et s'arrête, si le dernier quota connu de l'abonnement du fournisseur (relevé du 70) dépasse `boucle.preparation.quota_max`, qui vaut 80 % par défaut. Un refus de quota pendant la préparation l'arrête aussi.
+- Un relevé trop ancien ne compte pas (lab, DM 115136). Sans relevé de moins d'une heure (`boucle.preparation.quota_age_max`, 60 minutes par défaut), la préparation ne démarre pas, avec la raison `quota_inconnu`.
 - Aucun repli : ni API payante, ni autre fournisseur. Le filtre `env.strip` existant retire `ANTHROPIC_API_KEY` et `ANTHROPIC_AUTH_TOKEN`, et la préparation refuse de démarrer si une clé d'API d'un fournisseur reste dans l'environnement de lancement.
 - Les mesures du 70 (durée, tours, jetons, coût, quotas) sont relevées pour chaque tentative, et rangées à part des mesures de la boucle.
 
@@ -104,7 +109,8 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 ### 72.3 L'ordonnanceur et l'agent de préparation (DM91, DM92, DM93, DM94, DM96)
 
-- La détection des attentes sur le `tic`, le lancement de l'agent isolé, le budget, la préemption mesurée et l'enregistrement du brouillon.
+- La détection des attentes sur le `tic`, le lancement de l'agent isolé, le budget, l'âge du relevé de quota, la préemption mesurée et l'enregistrement du brouillon.
+- Le masquage des chemins de swarph et des jetons dans le bac, avec son test sous le vrai bwrap.
 
 ### 72.4 La mémoire pendant les attentes (DM95, DM96)
 
@@ -112,7 +118,8 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 ### 72.5 La reprise du brouillon, la vue, la CLI et les e2e (DM90, DM92, DM96)
 
-- L'étape plan reçoit le brouillon, marqué comme brouillon à vérifier, avec la mention « base ancienne » s'il y a lieu.
+- L'étape plan reçoit le brouillon comme une donnée délimitée, marquée comme brouillon à vérifier, avec la mention « base ancienne » s'il y a lieu.
+- L'écran du GO montre ce que le plan final change par rapport au brouillon (lab, DM 115136), pour que Julien voie ce qui vient de la préparation.
 - La vue Boucle montre la préparation en cours, le brouillon, ses mesures et la dernière préemption. `aid boucle preparation [--json]` affiche la même chose.
 - Les e2e : désigner un sujet, lancer une boucle, voir le brouillon s'écrire pendant l'attente du GO, cliquer GO et voir la préparation s'arrêter en moins de 5 secondes, puis lancer la boucle du sujet suivant et voir son plan partir du brouillon.
 
@@ -127,7 +134,8 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - **Ne jamais laisser l'agent de préparation et un agent de boucle tourner en même temps.** La préemption se fait avant le lancement, dans le même verrou.
 - **Ne jamais réécrire la mémoire sans GO.** Une consolidation qui remplace efface ce qu'on voudrait comparer.
 - **Un brouillon n'est pas un plan approuvé.** Il n'entre jamais dans l'empreinte du GO.
-- **Pas de fuite vers le mesh.** L'environnement du lancement est vérifié, pas seulement la consigne.
+- **Pas de fuite vers le mesh.** L'environnement et les montages du lancement sont vérifiés, pas seulement la consigne.
+- **Un brouillon n'est pas une consigne.** L'étape plan le lit comme une donnée.
 
 ## 7. Fini quand
 
