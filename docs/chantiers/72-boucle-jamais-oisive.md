@@ -106,6 +106,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - Une migration (042) crée l'état de préparation : sujet désigné, tentatives, brouillon, tête de base lue, mesures et raison d'arrêt.
 - La route, la CLI `aid boucle suivant` et les réglages `boucle.preparation.quota_max`.
+- _Acceptation._ Couvert par `test/boucle/preparation-migration.test.ts`, `preparation-designation.test.ts`, `preparation-reglages.test.ts` et `preparation-cli.test.ts` (07b38fb, 33 cas), écrits par le testeur depuis DM90 et DM94. Interface : la migration 042 crée `boucle_preparation`, avec au plus une ligne pour tout le daemon. `ServiceBoucle.designerSuivant(sujetId | null)` et `lirePreparation()` rendent `{ sujetId, tentatives, raisonArret, brouillon }`. `POST /api/boucle/suivant` reçoit `{ sujetId }` (ou `null` pour retirer) et exige le principal admin. Les refus sont `404 sujet_inconnu`, `409 sujet_non_actif` et `409 boucle_non_terminale`. `GET /api/boucle/preparation` rend la projection. La CLI : `aid boucle suivant <sujet>`, `aid boucle suivant --aucun` et `aid boucle preparation [--json]`. `lireReglagesBoucle` expose `preparation.quotaMax` (80) et `preparation.quotaAgeMax` (60 minutes). Dix assertions existantes sont alignées (`user_version` 42, défauts des réglages).
 
 ### 72.3 L'ordonnanceur et l'agent de préparation (DM91, DM92, DM93, DM94, DM96)
 
