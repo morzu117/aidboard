@@ -81,7 +81,8 @@ Le gain visé est mesurable avec le 70 : l'étape plan du sujet suivant part d'u
 ### DM95. La mémoire (lab, contrainte 3)
 
 - Pendant les attentes, le daemon enfile les rétros en retard (`RETRO_MANQUANTE`) et le job `maintain`, avec les plafonds de nuit existants (`maxPerNight` est partagé), hors de la fenêtre de 2 h à 6 h.
-- Ces jobs ajoutent ou proposent, sans jamais réécrire ni supprimer. Une rétro crée sa page `<ns>/retro/<slug>`. Le job `maintain` crée des propositions qui attendent un GO humain. Un test le vérifie : aucun job lancé pendant une attente ne modifie une page existante.
+- Ces jobs proposent, sans jamais écrire, réécrire ni supprimer une page. Une rétro produit la même proposition que la nuit (la rétro et ses leçons), et la page `<ns>/retro/<slug>` n'est créée qu'après le GO humain sur la proposition. Le job `maintain` crée des propositions qui attendent aussi un GO humain. Un test le vérifie : aucun job lancé pendant une attente ne crée ni ne modifie une page.
+- Le travail d'attente et la passe de nuit suivent donc exactement le même traitement. Seul le moment change.
 - Ils tournent avec le modèle local, sans agent de boucle ni abonnement.
 
 ### DM96. La préemption chiffrée (lab, contrainte 4)
