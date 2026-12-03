@@ -232,6 +232,10 @@ async function preparer({
     ajouterSujet,
     vieillir,
     verifierSansAgent,
+    async arreter() {
+      await d.stop();
+      daemon = undefined;
+    },
     libererModele,
     journal,
     spawn,
@@ -405,7 +409,7 @@ test.each(['pending', 'running'] as const)(
   },
 );
 
-test('les jobs exécutés pendant l’attente ajoutent une rétro et des propositions sans modifier les pages', async () => {
+test('les jobs exécutés pendant l’attente ouvrent deux propositions et laissent toutes les pages intactes', async () => {
   const t = await preparer({ executer: true });
   const avant = t.pages();
   t.poserEtat('attente_go');
@@ -413,21 +417,58 @@ test('les jobs exécutés pendant l’attente ajoutent une rétro et des proposi
   expect(t.cibles()).toEqual(ciblesAttendues);
   await expect.poll(() => t.file().map(({ state }) => state)).toEqual(['done', 'done']);
   expect(t.chat).toHaveBeenCalledTimes(2);
-  const apres = t.pages();
-  expect(apres.filter(({ slug }) => slug !== retro)).toEqual(avant);
-  expect(apres.find(({ slug }) => slug === retro)).toMatchObject({
-    body: 'La vérification a réussi.',
-    revision: 1,
-  });
-  expect(new MemoryProposals(t.db).list()).toEqual([
-    expect.objectContaining({
-      kind: 'tags',
-      slug: lecon,
-      state: 'open',
-      payload: { tags: ['validation'] },
-    }),
-  ]);
+  expect(t.pages()).toEqual(avant);
+  const propositions = new MemoryProposals(t.db).list('open');
+  expect(propositions).toHaveLength(2);
+  expect(propositions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        kind: 'retro',
+        slug: retro,
+        payload: expect.objectContaining({
+          topicId: cycle,
+          retro: { slug: retro, text: expect.stringContaining('La vérification a réussi.') },
+          lecons: [
+            {
+              slug: 'lesson/memoire/temoin',
+              text: expect.stringContaining('Une observation de test.'),
+            },
+          ],
+        }),
+      }),
+      expect.objectContaining({
+        kind: 'tags',
+        slug: lecon,
+        state: 'open',
+        payload: { tags: ['validation'] },
+      }),
+    ]),
+  );
   await t.verifierSansAgent();
+});
+
+test('la proposition de rétro a la même forme pendant l’attente que pendant la nuit', async () => {
+  const nuit = await preparer({ heure: 3, executer: true });
+  for (let i = 0; i < periodeNuit / 1000; i++) await nuit.tic();
+  await expect.poll(() => nuit.file().map(({ state }) => state)).toEqual(['done', 'done']);
+  const propositionNuit = new MemoryProposals(nuit.db)
+    .list('open')
+    .find(({ kind }) => kind === 'retro');
+  expect(propositionNuit).toBeDefined();
+  await nuit.arreter();
+
+  const attente = await preparer({ executer: true });
+  attente.poserEtat('attente_go');
+  await attente.tic();
+  await expect.poll(() => attente.file().map(({ state }) => state)).toEqual(['done', 'done']);
+  const propositionAttente = new MemoryProposals(attente.db)
+    .list('open')
+    .find(({ kind }) => kind === 'retro');
+  expect(propositionAttente).toEqual({
+    ...propositionNuit,
+    id: expect.any(String),
+    createdAt: expect.any(String),
+  });
 });
 
 test.each(['GO', 'réponse', 'fin du délai de merge', 'Arrêter'] as const)(
@@ -504,7 +545,9 @@ test.each(['retro', 'maintain'] as const)(
 
     await expect.poll(() => t.jobs.get(job!.id)?.state).toBe('done');
     if (kind === 'retro') {
-      expect(t.pages()).toContainEqual(expect.objectContaining({ slug: retro, revision: 1 }));
+      expect(new MemoryProposals(t.db).list()).toContainEqual(
+        expect.objectContaining({ kind: 'retro', slug: retro, state: 'open' }),
+      );
     } else {
       expect(new MemoryProposals(t.db).list()).toContainEqual(
         expect.objectContaining({ kind: 'tags', slug: lecon, state: 'open' }),
