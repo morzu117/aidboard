@@ -25,6 +25,17 @@ const vide = { sujetId: null, tentatives: 0, raisonArret: null, brouillon: null 
 const premier = { ...vide, sujetId: 'tp_1' };
 const second = { ...vide, sujetId: 'tp_2' };
 
+const mesuresParDefaut = {
+  enCours: false,
+  tempsAgentMs: 0,
+  budgetAgentMs: 1_800_000,
+  mesures: [],
+  dernierePreemptionMs: null,
+};
+const projectionVide = { ...vide, ...mesuresParDefaut };
+const projectionPremier = { ...premier, ...mesuresParDefaut };
+const projectionSecond = { ...second, ...mesuresParDefaut };
+
 interface EtatPreparation {
   sujetId: string | null;
   tentatives: number;
@@ -167,23 +178,23 @@ function insererBoucle(phase: string) {
 it('désigne, remplace et retire le sujet suivant dans le service', async () => {
   expect(service.lirePreparation).toBeTypeOf('function');
   expect(service.designerSuivant).toBeTypeOf('function');
-  expect(service.lirePreparation()).toEqual(vide);
+  expect(service.lirePreparation()).toEqual(projectionVide);
   expect(await service.designerSuivant('tp_1')).toEqual(premier);
   expect(await service.designerSuivant('tp_2')).toEqual(second);
-  expect(service.lirePreparation()).toEqual(second);
+  expect(service.lirePreparation()).toEqual(projectionSecond);
   expect(await service.designerSuivant(null)).toEqual(vide);
-  expect(service.lirePreparation()).toEqual(vide);
+  expect(service.lirePreparation()).toEqual(projectionVide);
 });
 
 it('désigne, remplace et retire par HTTP même lorsque la porte est armée', async () => {
-  expect(await lire()).toEqual(vide);
+  expect(await lire()).toEqual(projectionVide);
   creerReglage(db).armer();
   expect(await designer('tp_1')).toEqual(premier);
-  expect(await lire()).toEqual(premier);
+  expect(await lire()).toEqual(projectionPremier);
   expect(await designer('tp_2')).toEqual(second);
-  expect(await lire()).toEqual(second);
+  expect(await lire()).toEqual(projectionSecond);
   expect(await designer(null)).toEqual(vide);
-  expect(await lire()).toEqual(vide);
+  expect(await lire()).toEqual(projectionVide);
 });
 
 it.each(['tp_2', null])(
@@ -195,7 +206,7 @@ it.each(['tp_2', null])(
     expect(lancement.statusCode).toBe(403);
     const refus = await requete('POST', routeSuivant, { sujetId }, jeton);
     expect(refus.statusCode).toBe(403);
-    expect(await lire()).toEqual(premier);
+    expect(await lire()).toEqual(projectionPremier);
   },
 );
 
@@ -213,7 +224,7 @@ it.each([
     const reponse = await requete('POST', routeSuivant, { sujetId });
     expect(reponse.statusCode).toBe(statut);
     expect(reponse.json()).toMatchObject({ error: raison });
-    expect(await lire()).toEqual(premier);
+    expect(await lire()).toEqual(projectionPremier);
   },
 );
 
@@ -230,7 +241,7 @@ it('retire la désignation au lancement de la boucle du sujet', async () => {
   const lancement = await requete('POST', routeLancement, {});
   expect(lancement.statusCode).toBe(200);
   expect(lancement.json()).toMatchObject({ phase: 'plan' });
-  expect(await lire()).toEqual(vide);
+  expect(await lire()).toEqual(projectionVide);
 });
 
 it('conserve la désignation au lancement de la boucle d’un autre sujet', async () => {
@@ -238,22 +249,22 @@ it('conserve la désignation au lancement de la boucle d’un autre sujet', asyn
   const lancement = await requete('POST', routeLancement, {});
   expect(lancement.statusCode).toBe(200);
   expect(lancement.json()).toMatchObject({ phase: 'plan' });
-  expect(await lire()).toEqual(second);
+  expect(await lire()).toEqual(projectionSecond);
 });
 
 it('retire la désignation au changement d’état du sujet, même s’il redevient actif', async () => {
   expect(await designer('tp_1')).toEqual(premier);
   changerEtat('tp_2', 'review');
-  expect(await lire()).toEqual(premier);
+  expect(await lire()).toEqual(projectionPremier);
   changerEtat('tp_1', 'review');
-  expect(await lire()).toEqual(vide);
+  expect(await lire()).toEqual(projectionVide);
   changerEtat('tp_1', 'active');
-  expect(await lire()).toEqual(vide);
+  expect(await lire()).toEqual(projectionVide);
 
   expect(await designer('tp_1')).toEqual(premier);
   changerEtat('tp_1', 'review');
   changerEtat('tp_1', 'active');
-  expect(await lire()).toEqual(vide);
+  expect(await lire()).toEqual(projectionVide);
 });
 
 it('relit le brouillon, la raison et le nombre de tentatives enregistrés', async () => {
@@ -267,12 +278,12 @@ it('relit le brouillon, la raison et le nombre de tentatives enregistrés', asyn
   `,
   ).run(2, brouillon, 'a'.repeat(40), 'quota_inconnu', 'tp_1');
   expect(await lire()).toEqual({
-    ...premier,
+    ...projectionPremier,
     tentatives: 2,
     brouillon,
     raisonArret: 'quota_inconnu',
   });
 
   expect(await designer('tp_2')).toEqual(second);
-  expect(await lire()).toEqual(second);
+  expect(await lire()).toEqual(projectionSecond);
 });
