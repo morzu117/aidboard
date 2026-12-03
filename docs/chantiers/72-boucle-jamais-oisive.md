@@ -1,0 +1,137 @@
+# Chantier 72 : la boucle jamais oisive, le daemon prépare pendant qu'il attend un humain
+
+| Champ | Valeur |
+|---|---|
+| État | **Révision 0, 3 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§10.3, point 3), choisi par Julien le 3 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 115123). Ses quatre contraintes (DM 115124) sont reprises en DM93, DM94, DM95 et DM96. |
+| Emplacement final | `docs/chantiers/72-boucle-jamais-oisive.md` sur `main` |
+| Base | `main` |
+| Organisation | Comme au 71. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
+| Dépend de | 69 (la boucle), 65 (l'isolation), 70 (la mesure), 61 (les rétros) et 71 (le merge sur preuves), tous mergés. |
+| Validation | Le gate à chaque point, puis des e2e de scénario avec le faux agent de la boucle. Pas de recette manuelle (Julien, 26 novembre). Merge sur le oui de Julien, CI verte, et relecture du lab, parce que le chantier lance des agents sans humain devant. |
+
+## 1. Pourquoi
+
+La note le dit : « L'orchestrateur ne doit jamais être oisif pendant ce temps : découverte du sujet suivant, consolidation mémoire, rattrapage des rétros. C'est du parallélisme de préparation, pas d'exécution, et il ne contredit pas le mono-sujet. »
+
+Aujourd'hui, quand la boucle attend (le GO, une escalade, la CI, le délai de merge), aucun agent ne tourne. Le relevé du code (3 décembre) montre :
+- aucune file de sujets : une boucle reçoit son sujet d'un humain, et `topics` n'a ni ordre ni priorité ;
+- les rétros et la consolidation (jobs `retro` et `maintain`) ne tournent que la nuit, entre 2 h et 6 h, par `scheduleMaintenance` ;
+- aucun crochet d'inactivité dans le daemon. La seule horloge de la boucle est le `tic` d'une seconde.
+
+Le gain visé est mesurable avec le 70 : l'étape plan du sujet suivant part d'un brouillon déjà écrit, et la mémoire est à jour sans attendre la nuit.
+
+## 2. Cible et hors-périmètre
+
+**Cible.**
+- Julien désigne un sujet « suivant ». Pendant qu'une boucle attend, un agent de préparation, isolé et en lecture seule, écrit un brouillon de plan pour ce sujet. Quand la boucle de ce sujet est lancée, son étape plan part du brouillon. Le GO reste humain.
+- Pendant les mêmes attentes, le daemon avance les rétros en retard et la consolidation de la mémoire, avec le modèle local, sans attendre la fenêtre de nuit.
+- Dès que la boucle repart, toute préparation s'arrête, et le délai d'arrêt est mesuré.
+- La vue Boucle et la CLI montrent ce qui se prépare, le brouillon et son coût.
+
+**Hors-périmètre.**
+- Un deuxième sujet en exécution. L'agent de préparation n'écrit pas de code et ne crée pas de branche.
+- Le choix du sujet suivant par le daemon (Julien, §5).
+- Une file de sujets ordonnée, au-delà du seul sujet « suivant ».
+- La préparation sans boucle en attente (Julien, §5) : la fenêtre de nuit reste la règle hors des attentes.
+- Les lots E et F de la mémoire (documentaliste, auditeur et oubli).
+
+## 3. Décisions
+
+### DM90. Le sujet suivant
+
+- Julien désigne au plus un sujet « suivant » à la fois, pour tout le daemon : `aid boucle suivant <sujet>`, ou le bouton « Préparer ensuite » d'un sujet. `aid boucle suivant --aucun` retire la désignation.
+- La désignation exige le même principal que le lancement d'une boucle. Elle ne passe pas par la porte des confirmations : elle ne merge rien et ne pousse rien.
+- Le sujet doit être `active`, sans boucle non terminale. Désigner un autre sujet remplace la désignation, et la préparation en cours s'arrête.
+- La désignation tombe quand la boucle de ce sujet est lancée, ou quand le sujet change d'état.
+
+### DM91. Les attentes qui déclenchent la préparation
+
+- Une boucle attend quand elle est en `attente_go`, en `escalade`, ou en `merge_en_cours` aux sous-états `ci` et `attente`.
+- La préparation tourne seulement si au moins une boucle attend et qu'aucune étape de boucle n'a d'agent ni de gate en cours, tous sujets confondus.
+- Elle s'arrête dès que l'une de ces deux conditions tombe : un GO, une réponse à l'escalade, la fin du délai de merge, Arrêter, ou le lancement d'une autre boucle.
+- `livraison_prete` en mode `humain` est terminale. Elle ne déclenche pas la préparation.
+- L'évaluation se fait sur le `tic` existant. Aucune nouvelle horloge.
+
+### DM92. L'agent de préparation
+
+- Il a le rôle `plan`, avec le même fournisseur, le même mode `plan` et le même sandbox `read-only` que l'étape plan de la boucle. Il a aussi la même isolation : si les agents de boucle passent par bwrap, lui aussi.
+- Il lit une copie en lecture seule de la base du dépôt du sujet. Il ne crée ni worktree de sujet, ni branche, ni commit.
+- Le daemon enregistre le brouillon depuis la réponse finale de l'agent, comme pour l'étape plan. L'agent n'écrit rien lui-même.
+- Le brouillon garde la tête de la base qu'il a lue. Si la base a avancé quand la boucle démarre, le brouillon est marqué « base ancienne », mais il sert quand même.
+- Il n'y a jamais deux agents de préparation à la fois.
+
+### DM93. Ni mesh ni board (lab, DM 115124, contrainte 1)
+
+- L'environnement de l'agent ne porte ni `SWARPH_SELF`, ni `MESH_GATEWAY_URL`, ni aucune variable du mesh. Un test le vérifie sur l'argv et l'environnement réels du lancement.
+- La préparation n'écrit aucun DM, aucune carte, aucune ligne et aucun post. Ce qui doit sortir attend que la boucle reprenne avec un humain.
+
+### DM94. Le budget (Julien, §5 ; lab, contrainte 2)
+
+- Un seul brouillon par désignation, avec 30 minutes d'agent au plus (la valeur de `boucle.delais.plan`). Le temps est cumulé entre les reprises.
+- Une préparation interrompue reprend à la prochaine attente avec le budget qui reste, en repartant de zéro, et au plus trois tentatives par désignation.
+- La préparation ne démarre pas, et s'arrête, si le dernier quota connu de l'abonnement du fournisseur (relevé du 70) dépasse `boucle.preparation.quota_max`, qui vaut 80 % par défaut. Un refus de quota pendant la préparation l'arrête aussi.
+- Aucun repli : ni API payante, ni autre fournisseur. Le filtre `env.strip` existant retire `ANTHROPIC_API_KEY` et `ANTHROPIC_AUTH_TOKEN`, et la préparation refuse de démarrer si une clé d'API d'un fournisseur reste dans l'environnement de lancement.
+- Les mesures du 70 (durée, tours, jetons, coût, quotas) sont relevées pour chaque tentative, et rangées à part des mesures de la boucle.
+
+### DM95. La mémoire (lab, contrainte 3)
+
+- Pendant les attentes, le daemon enfile les rétros en retard (`RETRO_MANQUANTE`) et le job `maintain`, avec les plafonds de nuit existants (`maxPerNight` est partagé), hors de la fenêtre de 2 h à 6 h.
+- Ces jobs ajoutent ou proposent, sans jamais réécrire ni supprimer. Une rétro crée sa page `<ns>/retro/<slug>`. Le job `maintain` crée des propositions qui attendent un GO humain. Un test le vérifie : aucun job lancé pendant une attente ne modifie une page existante.
+- Ils tournent avec le modèle local, sans agent de boucle ni abonnement.
+
+### DM96. La préemption chiffrée (lab, contrainte 4)
+
+- L'agent de préparation est arrêté dans le même verrou que la transition qui fait repartir la boucle, avant le lancement de l'agent de l'étape suivante. Il reçoit SIGTERM, puis SIGKILL après 3 secondes.
+- **Objectif : 5 secondes au plus** entre la réponse humaine (la requête GO ou réponse) et la sortie du processus de préparation. Le délai est mesuré à chaque préemption et enregistré (`preemptionMs`). Un test et un e2e le vérifient.
+- Pour la mémoire, aucun job n'est enfilé après la reprise, au plus une seconde plus tard (un `tic`). Un job déjà en cours finit : il ne touche ni au dépôt ni à la boucle. Sa durée est relevée.
+
+### DM97. Ce qui ne change pas
+
+- Sans sujet désigné, seul le travail mémoire s'ajoute pendant les attentes.
+- Le GO, la porte, le merge sur preuves et la règle « jamais deux boucles » sur un sujet ne changent pas.
+- L'étape plan de la boucle reste l'auteur du plan. Le brouillon n'est qu'une entrée, et le GO porte sur le plan.
+
+## 4. Points
+
+### 72.1 Le plan
+
+Ce document, et une ligne dans `docs/chantiers/README.md`.
+
+### 72.2 La désignation et l'état de la préparation (DM90, DM94)
+
+- Une migration (042) crée l'état de préparation : sujet désigné, tentatives, brouillon, tête de base lue, mesures et raison d'arrêt.
+- La route, la CLI `aid boucle suivant` et les réglages `boucle.preparation.quota_max`.
+
+### 72.3 L'ordonnanceur et l'agent de préparation (DM91, DM92, DM93, DM94, DM96)
+
+- La détection des attentes sur le `tic`, le lancement de l'agent isolé, le budget, la préemption mesurée et l'enregistrement du brouillon.
+
+### 72.4 La mémoire pendant les attentes (DM95, DM96)
+
+- L'enfilage des rétros en retard et du job `maintain` pendant les attentes, sous les plafonds existants, et l'arrêt à la reprise.
+
+### 72.5 La reprise du brouillon, la vue, la CLI et les e2e (DM90, DM92, DM96)
+
+- L'étape plan reçoit le brouillon, marqué comme brouillon à vérifier, avec la mention « base ancienne » s'il y a lieu.
+- La vue Boucle montre la préparation en cours, le brouillon, ses mesures et la dernière préemption. `aid boucle preparation [--json]` affiche la même chose.
+- Les e2e : désigner un sujet, lancer une boucle, voir le brouillon s'écrire pendant l'attente du GO, cliquer GO et voir la préparation s'arrêter en moins de 5 secondes, puis lancer la boucle du sujet suivant et voir son plan partir du brouillon.
+
+## 5. Réponses de Julien (3 décembre)
+
+- **Julien désigne le sujet suivant (DM90).** Le daemon ne choisit pas.
+- **Toutes les attentes déclenchent la préparation (DM91)** : le GO, l'escalade, la CI et le délai de merge. Rien sans boucle en attente.
+- **Un brouillon par sujet, 30 minutes au plus (DM94)**, avec un arrêt sur le seuil de quota.
+
+## 6. Pièges
+
+- **Ne jamais laisser l'agent de préparation et un agent de boucle tourner en même temps.** La préemption se fait avant le lancement, dans le même verrou.
+- **Ne jamais réécrire la mémoire sans GO.** Une consolidation qui remplace efface ce qu'on voudrait comparer.
+- **Un brouillon n'est pas un plan approuvé.** Il n'entre jamais dans l'empreinte du GO.
+- **Pas de fuite vers le mesh.** L'environnement du lancement est vérifié, pas seulement la consigne.
+
+## 7. Fini quand
+
+- Sans désignation et sans mémoire configurée, le gate complet et les e2e existants passent sans changement.
+- Un e2e mène la séquence complète avec de vrais clics : désigner, lancer, attendre le GO, voir le brouillon, puis GO avec une préemption mesurée sous 5 secondes, et enfin la boucle suivante qui part du brouillon.
+- Chaque contrainte du lab a un test.
+- Le lab a relu le plan et la PR.
