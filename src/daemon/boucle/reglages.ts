@@ -19,6 +19,7 @@ export interface ReglagesBoucle {
   livraison: ModeLivraison;
   strategieMerge: StrategieMerge;
   delais: Delais;
+  preparation: { quotaMax: number; quotaAgeMax: number };
 }
 
 interface Manifeste {
@@ -26,7 +27,12 @@ interface Manifeste {
   gates?: { gate?: string };
   guardrails?: { redev_cap?: number };
   capabilities?: { dev_agent?: unknown; review_agent?: unknown };
-  boucle?: { livraison?: unknown; strategie_merge?: unknown; delais?: Partial<Delais> };
+  boucle?: {
+    livraison?: unknown;
+    strategie_merge?: unknown;
+    delais?: Partial<Delais>;
+    preparation?: { quota_max?: unknown; quota_age_max?: unknown };
+  };
 }
 
 function genre(capacite: string, valeur: unknown): GenreAgent {
@@ -50,7 +56,12 @@ export async function lireReglagesBoucle(
     phases: string[];
     guardrails: { redev_cap: number };
     capabilities: { dev_agent: string; review_agent: string };
-    boucle: { livraison: ModeLivraison; strategie_merge: StrategieMerge; delais: Delais };
+    boucle: {
+      livraison: ModeLivraison;
+      strategie_merge: StrategieMerge;
+      delais: Delais;
+      preparation: { quota_max: number; quota_age_max: number };
+    };
   };
   const capacites = { ...defauts.capabilities, ...projet.capabilities };
   const dev = genre('dev_agent', capacites.dev_agent);
@@ -59,7 +70,19 @@ export async function lireReglagesBoucle(
     throw new Error(`boucle.strategie_merge : stratégie refusée (${String(strategieMerge)})`);
   }
 
+  const { quota_max: quotaMax, quota_age_max: quotaAgeMax } = {
+    ...defauts.boucle.preparation,
+    ...projet.boucle?.preparation,
+  };
+  if (typeof quotaMax !== 'number' || !Number.isFinite(quotaMax) || quotaMax < 1 || quotaMax > 100)
+    throw new Error('boucle.preparation.quota_max : pourcentage attendu entre 1 et 100');
+  if (typeof quotaAgeMax !== 'number' || !Number.isSafeInteger(quotaAgeMax) || quotaAgeMax < 1)
+    throw new Error(
+      'boucle.preparation.quota_age_max : nombre entier de minutes attendu, au moins 1',
+    );
+
   return {
+    preparation: { quotaMax, quotaAgeMax },
     phases: projet.phases ?? defauts.phases,
     gate: projet.gates?.gate,
     redevCap: projet.guardrails?.redev_cap ?? defauts.guardrails.redev_cap,

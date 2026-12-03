@@ -120,6 +120,13 @@ interface EtatService extends EtatBoucle {
   shaMerge?: string;
 }
 type Boucle = NonNullable<ReturnType<typeof depotBoucle.lire>> & { etat: EtatService };
+type EtatPreparation = {
+  sujetId: string | null;
+  tentatives: number;
+  raisonArret: string | null;
+  brouillon: string | null;
+};
+
 const terminal = (phase: EtatBoucle['phase']) =>
   phase === 'arretee' || phase === 'livraison_prete' || phase === 'mergee';
 function empreintePlan(page?: MemoryPage) {
@@ -453,6 +460,46 @@ export class ServiceBoucle {
         .get(sujetId)
     )
       throw new AidHttpError(409, 'Une session est déjà active sur ce sujet');
+  }
+
+  lirePreparation(): EtatPreparation {
+    const ligne = this.deps.db
+      .prepare(
+        'SELECT sujet_id AS sujetId, tentatives, raison_arret AS raisonArret, brouillon FROM boucle_preparation',
+      )
+      .get() as EtatPreparation | undefined;
+    return ligne ?? { sujetId: null, tentatives: 0, raisonArret: null, brouillon: null };
+  }
+
+  async designerSuivant(sujetId: string | null): Promise<EtatPreparation> {
+    const { db } = this.deps;
+    return db
+      .transaction(() => {
+        if (sujetId !== null) {
+          const sujet = db.prepare('SELECT state FROM topics WHERE id = ?').get(sujetId) as
+            Pick<Sujet, 'state'> | undefined;
+          if (!sujet) throw new AidHttpError(404, 'sujet_inconnu');
+          if (sujet.state !== 'active') throw new AidHttpError(409, 'sujet_non_actif');
+          const boucle = db
+            .prepare(
+              "SELECT 1 FROM boucles WHERE sujet_id = ? AND phase NOT IN ('arretee', 'livraison_prete', 'mergee')",
+            )
+            .get(sujetId);
+          if (boucle) throw new AidHttpError(409, 'boucle_non_terminale');
+        }
+        const preparation = this.lirePreparation();
+        if (preparation.sujetId === sujetId) return preparation;
+
+        db.prepare('DELETE FROM boucle_preparation').run();
+        if (sujetId !== null) {
+          const maintenant = new Date(this.maintenant()).toISOString();
+          db.prepare(
+            'INSERT INTO boucle_preparation (sujet_id, designe_le, modifie_le) VALUES (?, ?, ?)',
+          ).run(sujetId, maintenant, maintenant);
+        }
+        return this.lirePreparation();
+      })
+      .immediate();
   }
 
   lancer(sujetId: string) {

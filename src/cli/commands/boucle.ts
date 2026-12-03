@@ -9,6 +9,10 @@ const AIDE = `Usage : aid boucle mesures <sujet> [--json]
 Affiche le cumul du sujet et le détail de ses boucles et étapes.
         aid boucle preuves <sujet> [--json]
 Affiche les conditions du merge et son bloc de preuves.
+        aid boucle suivant <sujet> | aid boucle suivant --aucun
+Désigne le sujet suivant ou retire la désignation.
+        aid boucle preparation [--json]
+Affiche la préparation du sujet suivant.
   --json      affiche la réponse de l'API en JSON
   -h, --help  affiche cette aide`;
 
@@ -17,13 +21,53 @@ export async function runBoucle(args: string[]): Promise<number> {
     const { values, positionals } = parseArgs({
       args,
       allowPositionals: true,
-      options: { json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+      options: {
+        json: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        aucun: { type: 'boolean' },
+      },
     });
     if (values.help) {
       console.log(AIDE);
       return 0;
     }
     const [commande, sujet] = positionals;
+    if (commande === 'suivant' || commande === 'preparation') {
+      const mutation = commande === 'suivant';
+      const nombreAttendu = mutation && !values.aucun ? 2 : 1;
+      if (positionals.length !== nombreAttendu || (!mutation && values.aucun)) {
+        console.error(AIDE);
+        return 1;
+      }
+      const { status, json } = await callDaemon(
+        resolveTarget(resolvePaths()),
+        mutation ? 'POST' : 'GET',
+        `/api/boucle/${commande}`,
+        mutation ? { sujetId: values.aucun ? null : sujet } : undefined,
+      );
+      if (status !== 200) {
+        console.error(json.error ?? `Commande ${commande} impossible (HTTP ${status})`);
+        return 1;
+      }
+      if (values.json) {
+        console.log(JSON.stringify(json, null, 2));
+        return 0;
+      }
+      const etat = json as ReturnType<ServiceBoucle['lirePreparation']>;
+      console.log(
+        etat.sujetId === null ? 'Aucun sujet désigné.' : `Sujet suivant : ${etat.sujetId}`,
+      );
+      if (!mutation && etat.sujetId !== null) {
+        console.log(`Tentatives : ${etat.tentatives}`);
+        if (etat.raisonArret !== null) console.log(`Raison d’arrêt : ${etat.raisonArret}`);
+        if (etat.brouillon !== null) console.log(etat.brouillon);
+      }
+      return 0;
+    }
+    if (values.aucun) {
+      console.error(AIDE);
+      return 1;
+    }
     if ((commande !== 'mesures' && commande !== 'preuves') || !sujet || positionals.length !== 2) {
       console.error(AIDE);
       return 1;

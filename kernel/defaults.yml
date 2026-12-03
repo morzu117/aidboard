@@ -38,6 +38,9 @@ phases: [plan, dev, review, triage, retro]
 boucle:
   livraison: humain
   strategie_merge: merge
+  preparation:
+    quota_max: 80 # pourcentage
+    quota_age_max: 60 # minutes
   delais: # minutes
     plan: 30
     acceptation: 60

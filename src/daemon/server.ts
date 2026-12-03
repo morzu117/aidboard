@@ -293,6 +293,14 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
   if (deps.boucle) {
     const boucle = deps.boucle;
     boucle.brancherPorte(porte, deps.store);
+    app.get('/api/boucle/preparation', async () => boucle.lirePreparation());
+    app.post<{ Body: { sujetId?: unknown } }>('/api/boucle/suivant', async (req) => {
+      if (req.principal?.kind !== 'admin') throw new AidHttpError(403, 'admin seulement');
+      const sujetId = req.body?.sujetId;
+      if (sujetId !== null && (typeof sujetId !== 'string' || !sujetId.trim()))
+        throw new AidHttpError(400, 'sujet_invalide');
+      return boucle.designerSuivant(sujetId);
+    });
     const chemin = '/api/topics/:id/boucle';
     app.get<{ Params: { id: string } }>(chemin, async (req) => boucle.lire(req.params.id));
     app.get<{ Params: { id: string } }>(`${chemin}/mesures`, async (req) =>
