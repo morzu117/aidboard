@@ -113,6 +113,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - La détection des attentes sur le `tic`, le lancement de l'agent isolé, le budget, l'âge du relevé de quota, la préemption mesurée et l'enregistrement du brouillon.
 - Le masquage des chemins de swarph et des jetons dans le bac, avec son test sous le vrai bwrap.
+- _Acceptation._ Couvert par `test/boucle/preparation-ordonnanceur.test.ts`, `preparation-budget.test.ts`, `preparation-preemption.test.ts` (avec le témoin `test/boucle/temoin-preparation.ts`) et `test/isolation-preparation-boucle.test.ts` (42e54c3, 28 cas), écrits par le testeur depuis DM91 à DM96. Interface : aucune route nouvelle. `ServiceBoucle.tic()` arbitre tous les sujets et ne lance jamais deux agents de préparation. Un refus pose `raisonArret` (`isolation_inactive`, `quota_depasse`, `quota_inconnu`, `cle_api`, `budget_epuise`) sans ouvrir de session ni consommer de tentative. Le quota vient du dernier relevé `account/rateLimits/updated` du fournisseur du plan, daté à la réception. Le seuil admet l'égalité, et l'âge doit être strictement inférieur au maximum. `boucle_preparation.mesures` est un tableau d'objets `MesuresEtape`, un par tentative, avec `preemptionMs` quand elle est interrompue. Les refs, objets et worktrees des dépôts restent identiques. Le cas sous le vrai bwrap tourne seulement avec `AID_BWRAP_REQUIS=1`, dans le job CI `isolation`.
 
 ### 72.4 La mémoire pendant les attentes (DM95, DM96)
 
