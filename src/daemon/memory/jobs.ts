@@ -12,17 +12,30 @@ export interface MemoryJob {
   attempts: number;
 }
 
+// L'origine reste disponible si un job est repris après un redémarrage.
+const prefixeJobAttente = 'job_attente_';
+
+export function jobEnfilePendantAttente(job: MemoryJob): boolean {
+  return job.id.startsWith(prefixeJobAttente);
+}
+
 // File persistante des tâches hors chemin de requête (DM4) : embed, entretien.
 export class MemoryJobs {
   constructor(private readonly db: Db) {}
 
   // Un job en attente par (kind, slug) suffit : la page sera relue au moment de l'exécution.
-  enqueue(kind: JobKind, slug: string | null, reprendreÉchec = false): string | null {
+  enqueue(
+    kind: JobKind,
+    slug: string | null,
+    reprendreÉchec = false,
+    pendantAttente = false,
+  ): string | null {
+    // Un travail d’attente peut encore tourner à l’ouverture de la fenêtre de nuit.
     const pending = this.db
       .prepare(
-        "SELECT id FROM memory_jobs WHERE kind = ? AND slug IS ? AND state = 'pending' LIMIT 1",
+        "SELECT id FROM memory_jobs WHERE kind = ? AND slug IS ? AND (state = 'pending' OR (state = 'running' AND (? OR id GLOB ?))) LIMIT 1",
       )
-      .get(kind, slug);
+      .get(kind, slug, Number(pendantAttente), `${prefixeJobAttente}*`);
     if (pending) return null;
     if (kind === 'embed') {
       const failed = this.db
@@ -41,7 +54,7 @@ export class MemoryJobs {
         return failed.id;
       }
     }
-    const id = `job_${ulid()}`;
+    const id = `${pendantAttente ? prefixeJobAttente : 'job_'}${ulid()}`;
     const now = new Date().toISOString();
     this.db
       .prepare(

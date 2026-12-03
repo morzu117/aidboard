@@ -237,6 +237,7 @@ export class ServiceBoucle {
       evenements?: EventStore;
       agents: Agents;
       maintenant?: () => number;
+      planifierMemoireEnAttente?: () => void;
       preparation?: {
         refus: () => 'isolation_inactive' | 'cle_api' | null;
         lancer: (
@@ -1795,6 +1796,7 @@ export class ServiceBoucle {
   async tic() {
     if (this.fermeture) return;
     const preparationAuDebut = this.preparation;
+    let repriseMerge = false;
     for (const id of this.gates.keys()) {
       const boucle = this.chercher(id);
       if (!boucle) continue;
@@ -1817,8 +1819,10 @@ export class ServiceBoucle {
               ['livraison_prete', 'merge_en_cours'].includes(boucle.etat.phase)
             ) {
               const echeance = boucle.etat.etapes.at(-1)?.echeance;
-              if (echeance != null && this.maintenant() >= echeance)
+              if (echeance != null && this.maintenant() >= echeance) {
+                repriseMerge = true;
                 await this.preempterPreparation(performance.now());
+              }
               await this.piloterMerge(boucle, this.sujet(id));
               return;
             }
@@ -1837,6 +1841,16 @@ export class ServiceBoucle {
           }),
         ),
     );
+    // Un merge qui reprend peut ouvrir une nouvelle escalade dans le même tic.
+    if (
+      this.deps.planifierMemoireEnAttente &&
+      !this.fermeture &&
+      !repriseMerge &&
+      ![...this.verrous.keys()].some((cle) => cle !== verrouPreparation) &&
+      this.fenetrePreparation()
+    ) {
+      this.deps.planifierMemoireEnAttente();
+    }
     await this.ticPreparation(preparationAuDebut);
   }
 

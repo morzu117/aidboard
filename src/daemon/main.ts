@@ -264,6 +264,26 @@ export async function startDaemon(
     await memory.synchronizeMirror(async () => {});
     let maintenanceTimer: NodeJS.Timeout | null = null;
     let maintenanceTick: Promise<void> | null = null;
+    const planifierMaintenance = (pendantAttente = false) => {
+      if (!worker) return;
+      const n = scheduleMaintenance(
+        new Date(),
+        {
+          db: opened,
+          vectors: vectors ?? undefined,
+          store: memStore,
+          jobs,
+          proposals,
+          enabled: !!chatModel && maintCfg.enabled,
+          window: maintCfg.window,
+          maxPerNight: maintCfg.maxPerNight,
+          duplicateDistance: maintCfg.duplicateDistance,
+          splitLines: maintCfg.splitLines,
+        },
+        pendantAttente,
+      );
+      if (n > 0) worker.notify();
+    };
     if (worker) {
       const tick = (): Promise<void> => {
         // DM16 : un seul sondage en vol, partagé avec la disponibilité du worker.
@@ -281,19 +301,7 @@ export async function startDaemon(
             }
             availabilityChecked = true;
           }
-          const n = scheduleMaintenance(new Date(), {
-            db: opened,
-            vectors: vectors ?? undefined,
-            store: memStore,
-            jobs,
-            proposals,
-            enabled: !!chatModel && maintCfg.enabled,
-            window: maintCfg.window,
-            maxPerNight: maintCfg.maxPerNight,
-            duplicateDistance: maintCfg.duplicateDistance,
-            splitLines: maintCfg.splitLines,
-          });
-          if (n > 0) worker.notify();
+          planifierMaintenance();
         })()
           .catch((err: unknown) => {
             log(`mémoire : planificateur : ${String(err)}`);
@@ -328,6 +336,13 @@ export async function startDaemon(
       isolationGate: (sujetId, agentId) => agents.isolationGate(sujetId, agentId),
       db: opened,
       memory,
+      planifierMemoireEnAttente: () => {
+        try {
+          planifierMaintenance(true);
+        } catch (err) {
+          log(`mémoire : planificateur : ${String(err)}`);
+        }
+      },
       preparation: {
         refus: () => agents.refusPreparation(),
         lancer(sujetId, genre, depot, copie) {
