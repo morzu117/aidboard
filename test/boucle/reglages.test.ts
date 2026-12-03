@@ -81,7 +81,9 @@ boucle:
       gate: undefined,
       redevCap: 2,
       genres: { plan: 'claude', acceptation: 'claude', dev: 'claude', review: 'claude' },
-      delais: { plan: 30, acceptation: 60, dev: 90, gate: 30, revue: 30 },
+      delais: { plan: 30, acceptation: 60, dev: 90, gate: 30, revue: 30, merge: 10, ci: 60 },
+      livraison: 'humain',
+      strategieMerge: 'merge',
     });
   });
 

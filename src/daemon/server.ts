@@ -292,10 +292,14 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
   });
   if (deps.boucle) {
     const boucle = deps.boucle;
+    boucle.brancherPorte(porte, deps.store);
     const chemin = '/api/topics/:id/boucle';
     app.get<{ Params: { id: string } }>(chemin, async (req) => boucle.lire(req.params.id));
     app.get<{ Params: { id: string } }>(`${chemin}/mesures`, async (req) =>
       boucle.lireMesures(req.params.id),
+    );
+    app.get<{ Params: { id: string } }>(`${chemin}/preuves`, async (req) =>
+      boucle.lirePreuves(req.params.id),
     );
     for (const [suffixe, commande] of [
       ['', 'lancer'],
@@ -393,6 +397,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     actions: actionsConfirmation,
     porte,
     indexer,
+    boucle: deps.boucle,
   });
   registerStructuralRoutes(app, { db: deps.db, engine: structural, store: deps.store, indexer });
   registerEventRoutes(app, deps.db, deps.store);

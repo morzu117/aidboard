@@ -44,6 +44,7 @@ test('GET boucle rend la projection vide pour un sujet connu', async () => {
   });
   expect(resultat.status).toBe(200);
   expect(await resultat.json()).toEqual({
+    livraison: 'humain',
     phase: null,
     etapeCourante: null,
     historique: [],

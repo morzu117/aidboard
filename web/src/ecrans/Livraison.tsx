@@ -1,5 +1,7 @@
+import type { PreuveMerge } from '../../../src/daemon/boucle/etat.js';
+import type { ServiceBoucle } from '../../../src/daemon/boucle/service.js';
 import { type ReactNode, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import type { LivraisonGit } from '../../../src/shared/git.js';
 import type { MemoryPage } from '../../../src/shared/memory.js';
 import type { Agent, Topic } from '../../../src/shared/model.js';
@@ -9,7 +11,7 @@ import { AidApiError } from '../data/api.js';
 import { useActionSuivie, useLivraison } from '../data/livraison.js';
 import { memorySlug } from '../data/memory.js';
 import { usePlacement } from '../data/placement.js';
-import { useAid } from '../data/useAidState.js';
+import { useAid, useAidClient } from '../data/useAidState.js';
 import { Bandeau } from '../ui/Bandeau.js';
 import { Layout } from '../ui/Layout.js';
 import {
@@ -216,6 +218,19 @@ function Ecran({ topic }: { topic: Topic }) {
       )}
       {!fusionne && <BandeauTete topicId={topic.id} pr={l.pr} git={l.git} onPousse={l.relire} />}
 
+      {fusionne && <PreuvesDaemon key={topic.id} sujetId={topic.id} />}
+      {l.git?.horsPerimetre?.length ? (
+        <div data-testid="livraison-hors-perimetre">
+          <Bandeau ton="ambre" constat="Fichiers hors du périmètre" node="livraison.hors-perimetre">
+            <ul>
+              {l.git.horsPerimetre.map((chemin) => (
+                <li key={chemin}>{chemin}</li>
+              ))}
+            </ul>
+          </Bandeau>
+        </div>
+      ) : null}
+
       <div className="livraison-tuiles">
         <TuileControles compte={compte} tete={tete} />
         <TuileRevue
@@ -262,6 +277,42 @@ function Ecran({ topic }: { topic: Topic }) {
         </aside>
       </div>
     </main>
+  );
+}
+
+function PreuvesDaemon({ sujetId }: { sujetId: string }) {
+  const client = useAidClient();
+  const { hash } = useLocation();
+  const [preuve, setPreuve] = useState<PreuveMerge>();
+  useEffect(() => {
+    let monte = true;
+    void client
+      .request<ReturnType<ServiceBoucle['lire']>>(
+        'GET',
+        `/api/topics/${encodeURIComponent(sujetId)}/boucle`,
+      )
+      .then((vue) => {
+        if (!monte || vue.phase !== 'mergee') return;
+        const bloc = vue.historique.findLast(({ type }) => type === 'merge')?.preuve;
+        if (bloc && 'rows' in bloc) setPreuve(bloc);
+      })
+      .catch(() => {});
+    return () => {
+      monte = false;
+    };
+  }, [client, sujetId]);
+  useEffect(() => {
+    if (preuve && hash === '#preuves') document.getElementById('preuves')?.scrollIntoView?.();
+  }, [hash, preuve]);
+  if (!preuve) return null;
+  return (
+    <section id="preuves">
+      <h2 className="titre-panneau">Mergé par le daemon</h2>
+      <pre style={{ fontSize: '0.8125rem', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+        aid-preuve/1{'\n'}
+        {JSON.stringify(preuve, null, 2)}
+      </pre>
+    </section>
   );
 }
 

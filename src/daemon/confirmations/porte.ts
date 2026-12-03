@@ -1,3 +1,4 @@
+import { executerMergeDaemon, preparerMergeDaemon } from '../boucle/mergeur.js';
 import type { AidConfig } from '../config.js';
 import type { MeshRegistry } from '../mesh/registre.js';
 import { nomMeshEcriture, signatureMesh } from '../mesh/ecriture.js';
@@ -31,6 +32,7 @@ export type ActionPorte =
   | 'host.option'
   | 'desarmement';
 export interface EntreeAction {
+  acteur?: { type: 'daemon'; boucleId: string; tete: string };
   commande?: ParametresActions['boucle']['commande'];
   reponse?: string | null;
   mesh?: string;
@@ -139,8 +141,15 @@ export function creerPorte(deps: {
         return () => {};
       }
     },
-    async demander<A extends ActionPorte>(action: A, entree: EntreeAction, req: FastifyRequest) {
-      if (req.principal?.kind !== 'admin') throw new AidHttpError(403, 'admin seulement');
+    async demander<A extends ActionPorte>(
+      action: A,
+      entree: EntreeAction,
+      req?: FastifyRequest & { principal?: { kind: string } | null },
+    ) {
+      if (entree.acteur && (req || action !== 'merge'))
+        throw new AidHttpError(403, 'Acteur daemon réservé au merge interne');
+      if (!entree.acteur && req?.principal?.kind !== 'admin')
+        throw new AidHttpError(403, 'admin seulement');
       const mesh = ACTIONS_MESH.has(action)
         ? signatureMesh(deps, nomMeshEcriture(entree))
         : undefined;
@@ -149,12 +158,16 @@ export function creerPorte(deps: {
       const confirmation = arme && reglage.exige(action);
       if (ACTIONS_MESH.has(action) && !confirmation)
         throw new AidHttpError(409, 'confirmation_requise');
-      const params = await deps.actions[action].preparer(entree, {
-        confirmation,
-        entree,
-        mesh: mesh?.nom,
-      });
-      if (!confirmation) return { direct: params };
+      const paramsDaemon = entree.acteur
+        ? await preparerMergeDaemon(deps.db, entree.topicId, entree.acteur)
+        : undefined;
+      const params = paramsDaemon
+        ? (paramsDaemon as ParametresActions[A])
+        : await deps.actions[action].preparer(entree, { confirmation, entree, mesh: mesh?.nom });
+      if (!confirmation) {
+        if (paramsDaemon) await executerMergeDaemon(deps.db, paramsDaemon);
+        return { direct: params };
+      }
       const file = deps.file();
       if (
         !file?.disponible() ||
@@ -223,19 +236,31 @@ export function creerPorte(deps: {
           if (ligne.echeance <= Date.now()) throw new Error('perime');
         }
         if (!validerParamsAction(action, params)) throw new Error('schema');
-        const relus = await definition.preparer(reconstruire(action, params), {
-          confirmation: true,
-          etatAvantNettoyage: ligne.etatAvantNettoyage,
-          mesh: nom,
-        });
-        if (jsonCanonique(relus) !== jsonCanonique(params)) throw new Error('perime');
+        const merge = action === 'merge' ? (params as ParametresActions['merge']) : undefined;
+        if (merge?.daemon) {
+          const relus = await preparerMergeDaemon(deps.db, merge.topicId, {
+            type: 'daemon',
+            boucleId: merge.daemon.boucleId,
+            tete: merge.tete,
+          });
+          if (jsonCanonique(relus) !== jsonCanonique(merge)) throw new Error('perime');
+        } else {
+          const relus = await definition.preparer(reconstruire(action, params), {
+            confirmation: true,
+            etatAvantNettoyage: ligne.etatAvantNettoyage,
+            mesh: nom,
+          });
+          if (jsonCanonique(relus) !== jsonCanonique(params)) throw new Error('perime');
+        }
       } catch {
         terminer(ligne.id, 'perimee', 'perime');
         return;
       }
       try {
         const ctx: ContexteAction = { confirmation: true, mesh: nom };
-        await definition.executer(params, ctx);
+        const merge = action === 'merge' ? (params as ParametresActions['merge']) : undefined;
+        if (merge?.daemon) await executerMergeDaemon(deps.db, merge);
+        else await definition.executer(params, ctx);
         if (ctx.envoi) {
           deps.db
             .prepare('UPDATE pda_demandes SET envoi = ? WHERE id = ?')

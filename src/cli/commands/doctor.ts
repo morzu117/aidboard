@@ -689,10 +689,21 @@ function mcpServerNames(path: string): string[] {
 
 const MARK: Record<Level, string> = { ok: '✓', warn: '⚠', ko: '✗' };
 
-async function verifierLanceursAcceptation(): Promise<Check[]> {
+async function verifierManifeste(): Promise<Check[]> {
   const cwd = process.cwd();
   const depot = await racineDepot(cwd).catch(() => cwd);
   const manifeste = await lireManifesteAcceptation(depot).catch(() => null);
+  const livraison = manifeste?.boucle?.livraison;
+  const alertesLivraison: Check[] =
+    livraison !== undefined && livraison !== 'humain' && livraison !== 'preuves'
+      ? [{ level: 'warn', label: 'boucle.livraison inconnue dans agent.yml (mode humain)' }]
+      : [];
+  return [...alertesLivraison, ...verifierLanceursAcceptation(manifeste)];
+}
+
+function verifierLanceursAcceptation(
+  manifeste: Awaited<ReturnType<typeof lireManifesteAcceptation>>,
+): Check[] {
   if (!Array.isArray(manifeste?.phases) || !manifeste.phases.includes('acceptation')) return [];
 
   const lancer = manifeste.acceptation?.lancer;
@@ -738,7 +749,7 @@ export async function runDoctor(
       checks.push({ level: 'warn', label: ssh, detail: 'OpenSSH 9.6 ou plus recommandé' });
     }
   }
-  checks.push(...(await verifierLanceursAcceptation()));
+  checks.push(...(await verifierManifeste()));
   for (const k of checks) out(`  ${MARK[k.level]} ${k.label}${k.detail ? ` : ${k.detail}` : ''}`);
   out(`  Boucle — ${limitesBoucle}`);
   return checks.some((k) => k.level === 'ko') ? 1 : 0;

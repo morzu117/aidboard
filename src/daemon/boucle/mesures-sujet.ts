@@ -36,7 +36,7 @@ function sommerQuotas(etapes: (MesuresEtape | undefined)[]) {
 export function lireMesuresSujet(enregistrements: ReturnType<typeof lirePourSujet>) {
   const etats = { livrees: 0, arretees: 0, escalades: 0 };
   const boucles = enregistrements.map(({ id, etat }) => {
-    if (etat.phase === 'livraison_prete') etats.livrees++;
+    if (etat.phase === 'livraison_prete' || etat.phase === 'mergee') etats.livrees++;
     if (etat.phase === 'arretee') etats.arretees++;
     if (etat.phase === 'escalade') etats.escalades++;
     return {

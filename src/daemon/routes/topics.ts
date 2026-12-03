@@ -1,3 +1,4 @@
+import type { ServiceBoucle } from '../boucle/service.js';
 import { verdictRevueBoucle } from '../boucle/depot.js';
 import { creerActionsConfirmation } from '../confirmations/actions.js';
 import {
@@ -95,6 +96,7 @@ export interface TopicRouteDeps {
   actions: ActionContext;
   indexer: Indexer;
   porte?: Porte;
+  boucle?: ServiceBoucle;
 }
 
 interface TopicRow {
@@ -364,7 +366,12 @@ export function registerTopicRoutes(app: FastifyInstance, deps: TopicRouteDeps):
     if (!existsSync(row.worktree)) throw new AidHttpError(409, 'worktree introuvable');
     const verdict = verdictRevueBoucle(deps.db, id);
     const livraison = await gitLivraison(row.worktree, row.base, verdict ? undefined : revue);
-    return verdict ? { ...livraison, revueBoucle: verdict } : livraison;
+    const horsPerimetre = await deps.boucle?.horsPerimetre(id, livraison.head);
+    return {
+      ...livraison,
+      ...(verdict && { revueBoucle: verdict }),
+      ...(horsPerimetre && { horsPerimetre }),
+    };
   });
 
   // Chantier 28 (D148) : la branche que Transférer confie à un autre agent. Lecture seule.

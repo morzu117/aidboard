@@ -16,6 +16,7 @@ export async function lireManifesteAcceptation(depot: string) {
   }
   return parse(contenu) as {
     phases?: unknown;
+    boucle?: { livraison?: unknown };
     acceptation?: { chemins?: unknown; lancer?: unknown };
   } | null;
 }

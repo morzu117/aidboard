@@ -55,6 +55,7 @@ export interface GitCommitDetail {
  */
 export interface LivraisonGit {
   revueBoucle?: VerdictRevueBoucle;
+  horsPerimetre?: string[];
   /** HEAD du worktree ; null dans un dépôt sans commit. */
   head: string | null;
   base: string;

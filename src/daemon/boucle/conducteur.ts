@@ -19,7 +19,9 @@ interface ContexteConduite {
   slug: string;
   teteDepart: string;
   sessionId?: string;
-  reglages: ReglagesBoucle;
+  reglages: Pick<ReglagesBoucle, 'phases' | 'gate' | 'genres'> & {
+    delais: Pick<ReglagesBoucle['delais'], 'gate'>;
+  };
   message: ContexteMessage;
   revue?: AttenduRevue & { namespace: string };
   gate?: {
@@ -210,6 +212,7 @@ export async function artefactPresent(
     case 'revue':
     case 'gate':
     case 'triage':
+    case 'merge':
       return false;
   }
 }
