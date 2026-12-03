@@ -22,7 +22,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { IPty } from 'node-pty';
 import { monotonicFactory } from 'ulid';
@@ -59,6 +59,8 @@ import { meshPaths } from '../mesh/paths.js';
 import { homedir } from 'node:os';
 import { poseUneQuestion } from '../../shared/question.js';
 import { REMOTE_CONTROL, type RemoteControlState } from '../../shared/agentSettings.js';
+
+type LancementPreparation = { depot: string; copie: string };
 
 const fsIsolation = { existsSync, lstatSync, statSync, readlinkSync, realpathSync };
 const ulid = monotonicFactory();
@@ -331,8 +333,11 @@ export class AgentManager {
   verifierAgentHorsBoucle(agentId: string): void {
     if (
       this.deps.db
-        .prepare("SELECT 1 FROM boucle_etapes WHERE json_extract(donnees, '$.agentId') = ? LIMIT 1")
-        .get(agentId)
+        .prepare(
+          `SELECT 1 FROM boucle_etapes WHERE json_extract(donnees, '$.agentId') = @agentId
+           UNION ALL SELECT 1 FROM agents WHERE id = @agentId AND role = 'plan' LIMIT 1`,
+        )
+        .get({ agentId })
     )
       throw new AidHttpError(409, 'Utilisez la vue Boucle pour cette session');
   }
@@ -557,6 +562,47 @@ export class AgentManager {
     };
   }
 
+  refusPreparation() {
+    if (this.deps.config.agents.isolation !== 'bwrap' || !this.deps.bwrapBin)
+      return 'isolation_inactive';
+    const env = agentEnv(process.env, this.deps.config.env.strip, {});
+    if (Object.keys(env).some((nom) => /(?:^|_)API_KEY$|^ANTHROPIC_AUTH_TOKEN$/.test(nom)))
+      return 'cle_api';
+    return null;
+  }
+
+  lancerPreparation(sujetId: string, kind: 'claude' | 'codex', preparation: LancementPreparation) {
+    const refus = this.refusPreparation();
+    if (refus) throw new Error(refus);
+    return this.spawnStream({ topicId: sujetId, kind, roleBoucle: 'plan', preparation });
+  }
+
+  async arreterPreparation(agentId: string) {
+    const groupe = this.groupesBoucle.get(agentId);
+    if (!groupe) return;
+    const stream = this.streams.get(agentId);
+    if (stream) stream.stopReason = 'user';
+    const signaler = (signal: NodeJS.Signals) => {
+      try {
+        process.kill(-groupe.pid, signal);
+      } catch (erreur) {
+        if ((erreur as NodeJS.ErrnoException).code !== 'ESRCH') throw erreur;
+      }
+    };
+    signaler('SIGTERM');
+    const minuterie = setTimeout(() => signaler('SIGKILL'), 3000);
+    try {
+      await groupe.sortie;
+      // Élimine aussi les éventuels descendants qui ont ignoré SIGTERM.
+      signaler('SIGKILL');
+    } finally {
+      clearTimeout(minuterie);
+      this.groupesBoucle.delete(agentId);
+    }
+  }
+
+  releverQuotaCompte?: (genre: 'claude' | 'codex', pourcentage: number) => void;
+
   /** Construction partagée du pilote (D59-D62) : `spawnStream` et la relance (A.6) en ont besoin à l'identique. */
   private createStream(o: {
     agentId: string;
@@ -567,6 +613,7 @@ export class AgentManager {
     resume: boolean;
     seq: number;
     settings: AgentSettings;
+    preparation?: LancementPreparation;
     roleBoucle?: RoleEtape;
     consignerGroupe?: ConsignerGroupe;
   }): { stream: LiveStream; command: string[] } {
@@ -574,25 +621,49 @@ export class AgentManager {
     const file = resolveOnPath(o.kind, process.env.PATH ?? '');
     if (!file) throw new AidHttpError(422, `${o.kind} introuvable dans le PATH du daemon`);
     // pas de hookEnv() (D62) : le pilote est la seule source de statut pour un agent `stream`.
-    const env = agentEnv(process.env, config.env.strip, {
-      AID_URL: `http://127.0.0.1:${this.deps.port()}`,
-      AID_TOKEN: issueRunToken(auth, o.runId),
-      AID_TOPIC: o.topic.id,
-      AID_RUN: o.runId,
-      AID_AGENT: o.agentId,
-      AID_SPOOL: paths.spool,
-    });
-    const isolation = this.isolationPour(o.kind, o.topic, o.agentId);
+    const env = agentEnv(
+      process.env,
+      config.env.strip,
+      o.preparation
+        ? {}
+        : {
+            AID_URL: `http://127.0.0.1:${this.deps.port()}`,
+            AID_TOKEN: issueRunToken(auth, o.runId),
+            AID_TOPIC: o.topic.id,
+            AID_RUN: o.runId,
+            AID_AGENT: o.agentId,
+            AID_SPOOL: paths.spool,
+          },
+    );
+    const isolation = this.isolationPour(
+      o.kind,
+      o.preparation ? { ...o.topic, worktree: o.preparation.depot } : o.topic,
+      o.agentId,
+    );
+    if (o.preparation && !isolation) throw new Error('isolation_inactive');
+    let masquesPreparation: string[] | undefined;
+    if (o.preparation && isolation) {
+      const { home } = isolation.profil;
+      isolation.profil = { ...isolation.profil, worktree: o.preparation.copie };
+      masquesPreparation = [join(home, '.config', 'swarph'), join(home, 'swarph_state')];
+      for (const mesh of Object.values(config.meshes)) {
+        const { tokenFile, stateRoot } = meshPaths(mesh, home);
+        masquesPreparation.push(dirname(tokenFile), tokenFile, stateRoot);
+      }
+      for (const nom of Object.keys(env)) {
+        if (/^(SWARPH_|MESH_|AID_)/.test(nom)) delete env[nom];
+      }
+    }
     // D70 : le dossier existe avant le lancement, `--add-dir` le désigne à claude
-    const attachmentsDir = join(paths.attachments, o.agentId);
-    mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
+    const attachmentsDir = o.preparation?.copie ?? join(paths.attachments, o.agentId);
+    if (!o.preparation) mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
     const spawnGroupe = o.roleBoucle
       ? (((bin, args, opts) => {
           const enfant = spawnProcess(bin, args, { ...opts, detached: true });
           const pid = enfant.pid;
           if (pid) {
             const sortie = new Promise<void>((resoudre) => {
-              enfant.once('exit', () => resoudre());
+              enfant.once(o.preparation ? 'close' : 'exit', () => resoudre());
             });
             this.groupesBoucle.set(o.agentId, { pid, sortie });
             try {
@@ -620,6 +691,7 @@ export class AgentManager {
         extraArgs: o.kind === 'claude' ? ['--strict-mcp-config'] : [],
         sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
       }),
+      releverQuotaCompte: (pourcentage: number) => this.releverQuotaCompte?.(o.kind, pourcentage),
       bin: file,
       cwd: o.topic.worktree,
       env,
@@ -628,7 +700,13 @@ export class AgentManager {
       settings: o.settings,
       attachmentsDir,
       spawnChild: isolation
-        ? spawnChildIsole(isolation.bwrapBin, isolation.profil, fsIsolation, spawnGroupe)
+        ? spawnChildIsole(
+            isolation.bwrapBin,
+            isolation.profil,
+            fsIsolation,
+            spawnGroupe,
+            masquesPreparation,
+          )
         : spawnGroupe,
     };
     const driver: ConversationDriver =
@@ -691,14 +769,16 @@ export class AgentManager {
 
   private spawnStream(o: {
     topicId: string;
+    preparation?: LancementPreparation;
     kind: 'claude' | 'codex';
     roleBoucle?: RoleEtape;
     consignerGroupe?: ConsignerGroupe;
   }): Agent {
     const { db, store } = this.deps;
-    const topic = db.prepare('SELECT * FROM topics WHERE id = ?').get(o.topicId) as
+    const sujet = db.prepare('SELECT * FROM topics WHERE id = ?').get(o.topicId) as
       TopicRow | undefined;
-    if (!topic) throw new AidHttpError(404, 'sujet inconnu');
+    if (!sujet) throw new AidHttpError(404, 'sujet inconnu');
+    const topic = o.preparation ? { ...sujet, worktree: o.preparation.copie } : sujet;
     if (topic.state !== 'active')
       throw new AidHttpError(409, `le sujet est « ${topic.state} », pas actif`);
     if (!existsSync(topic.worktree)) throw new AidHttpError(409, 'worktree introuvable');
@@ -721,6 +801,7 @@ export class AgentManager {
       resume: false,
       seq: 0,
       settings,
+      preparation: o.preparation,
       roleBoucle: o.roleBoucle,
       consignerGroupe: o.consignerGroupe,
     });

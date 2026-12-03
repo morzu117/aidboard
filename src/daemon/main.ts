@@ -328,6 +328,36 @@ export async function startDaemon(
       isolationGate: (sujetId, agentId) => agents.isolationGate(sujetId, agentId),
       db: opened,
       memory,
+      preparation: {
+        refus: () => agents.refusPreparation(),
+        lancer(sujetId, genre, depot, copie) {
+          const agent = agents.lancerPreparation(sujetId, genre, { depot, copie });
+          agents.observerBoucle(agent.id, (evenement) => {
+            if (evenement.type === 'turn_end') {
+              const texte = evenement.texteFinal;
+              void boucle
+                .traiterEvenementAgent(agent.id, evenement, {
+                  texteFinal:
+                    evenement.ok && texte && Buffer.byteLength(texte) <= TAILLE_MAX_REPONSE_BOUCLE
+                      ? texte
+                      : null,
+                })
+                .catch(journalBoucle);
+            } else if (evenement.type === 'quota' || evenement.type === 'exit') {
+              void boucle.traiterEvenementAgent(agent.id, evenement).catch(journalBoucle);
+            } else if (evenement.type === 'request') {
+              void boucle
+                .traiterEvenementAgent(agent.id, {
+                  type: 'needs_input',
+                  question: evenement.request.question,
+                })
+                .catch(journalBoucle);
+            }
+          });
+          return agent.id;
+        },
+        arreter: (agentId) => agents.arreterPreparation(agentId),
+      },
       agents: {
         disponible: (genre) => Boolean(resolveOnPath(genre, process.env.PATH ?? '')),
         async lancer({ sujetId, genre, role, consignerGroupe }) {
@@ -384,6 +414,8 @@ export async function startDaemon(
         },
       },
     });
+    agents.releverQuotaCompte = (genre, pourcentage) =>
+      boucle.releverQuotaPreparation(genre, pourcentage);
     await boucle.reprendre();
     const devOrigin = process.env.AID_DEV_ORIGIN;
     if (devOrigin) console.error(`AID_DEV_ORIGIN actif : ${devOrigin} accepté comme origine`);

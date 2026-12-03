@@ -321,9 +321,17 @@ export function spawnChildIsole(
   profil: ProfilIsolation,
   fs: FsIsolation,
   spawnChild: SpawnChild = spawn,
+  masquesPreparation?: string[],
 ): SpawnChild {
   return (bin, args, options) => {
-    const lancement = envelopper(bwrapBin, profil, { pty: false }, fs, bin, args);
+    const lancement = envelopper(
+      bwrapBin,
+      profil,
+      { pty: false, masquesPreparation },
+      fs,
+      bin,
+      args,
+    );
     try {
       const enfant = spawnChild(lancement.file, lancement.args, {
         ...options,

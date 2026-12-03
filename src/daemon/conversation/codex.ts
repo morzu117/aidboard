@@ -433,7 +433,8 @@ export class CodexDriver implements ConversationDriver {
     const limites = params?.rateLimits as
       | {
           rateLimitReachedType?: unknown;
-          primary?: { resetsAt?: unknown };
+          primary?: { resetsAt?: unknown; usedPercent?: unknown };
+          secondary?: { usedPercent?: unknown };
         }
       | null
       | undefined;
@@ -441,6 +442,11 @@ export class CodexDriver implements ConversationDriver {
       console.warn('Codex : relevé de quota invalide');
       return;
     }
+    const pourcentages = [limites.primary?.usedPercent, limites.secondary?.usedPercent].filter(
+      (valeur): valeur is number =>
+        typeof valeur === 'number' && Number.isFinite(valeur) && valeur >= 0,
+    );
+    if (pourcentages.length) this.opts.releverQuotaCompte?.(Math.max(...pourcentages));
     const kind = limites.rateLimitReachedType;
     if (typeof kind !== 'string' || !TYPES_QUOTA.has(kind)) return;
     this.emit({

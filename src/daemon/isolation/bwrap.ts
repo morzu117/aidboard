@@ -46,7 +46,13 @@ export function argvBwrap(
     pty,
     sourcePreuve,
     masquerIdentifiants,
-  }: { pty: boolean; sourcePreuve?: string; masquerIdentifiants?: boolean },
+    masquesPreparation,
+  }: {
+    pty: boolean;
+    sourcePreuve?: string;
+    masquerIdentifiants?: boolean;
+    masquesPreparation?: string[];
+  },
   fs: FsIsolation,
 ): string[] {
   for (const [nom, chemin] of Object.entries(profil)) {
@@ -113,8 +119,12 @@ export function argvBwrap(
     validerChemin('sourcePreuve', sourcePreuve);
     argv.push('--ro-bind', sourcePreuve, sourcePreuve);
   }
-  for (const chemin of [worktree, gitCommun, spool, piecesJointes]) {
-    argv.push('--bind', chemin, chemin);
+  if (masquesPreparation) {
+    argv.push('--ro-bind', worktree, worktree, '--ro-bind', gitCommun, gitCommun);
+  } else {
+    for (const chemin of [worktree, gitCommun, spool, piecesJointes]) {
+      argv.push('--bind', chemin, chemin);
+    }
   }
   if (profil.tmp) argv.push('--bind', profil.tmp, profil.tmp);
   for (const [relatif, dossier] of POINTS_PROJET) {
@@ -201,6 +211,22 @@ export function argvBwrap(
   ];
   for (const chemin of recouvrements) {
     if (fs.existsSync(chemin)) argv.push('--ro-bind', chemin, chemin);
+  }
+  const ciblesMasque = new Set<string>();
+  for (const chemin of masquesPreparation ?? []) {
+    validerChemin('masque de préparation', chemin);
+    const cible = fs.existsSync(chemin) ? (fs.realpathSync?.(chemin) ?? chemin) : undefined;
+    if (cible) ciblesMasque.add(cible);
+  }
+  const dossiersMasques: string[] = [];
+  for (const cible of [...ciblesMasque].sort()) {
+    if (dossiersMasques.some((dossier) => cible.startsWith(dossier + '/'))) continue;
+    const statut = fs.statSync(cible);
+    if (statut.isDirectory()) {
+      argv.push('--tmpfs', cible);
+      dossiersMasques.push(cible);
+    } else if (statut.isFile()) monterFichierVide(cible);
+    else throw new Error('Isolation bwrap : chemin swarph de type inattendu');
   }
   return argv;
 }
