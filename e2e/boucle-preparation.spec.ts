@@ -30,6 +30,7 @@ type Preparation = {
   sujetId: string | null;
   enCours: boolean;
   tentatives: number;
+  tempsAgentMs: number;
   brouillon: string | null;
   dernierePreemptionMs: number | null;
 };
@@ -239,11 +240,13 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     await expect.poll(() => boucle(sujetA)).toMatchObject({ phase: 'dev' });
     await expect.poll(preparation).toMatchObject({
       enCours: false,
-      tentatives: 1,
+      tentatives: 0,
       brouillon: null,
       dernierePreemptionMs: expect.any(Number),
     });
-    const preemption = (await preparation()).dernierePreemptionMs!;
+    const { dernierePreemptionMs, tempsAgentMs } = await preparation();
+    const preemption = dernierePreemptionMs!;
+    expect(tempsAgentMs).toBeGreaterThan(0);
     expect(preemption).toBeGreaterThanOrEqual(0);
     expect(preemption).toBeLessThan(5_000);
     await expect(vuePreparation).toContainText(/dernière préemption.*\d+\s*ms/i);
@@ -253,12 +256,12 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     await expect(phase).toHaveText('Arrêtée');
     await cliquer(lancer);
     await expect(phase).toHaveText('En attente du GO');
-    await expect.poll(preparation).toMatchObject({ enCours: true, tentatives: 2 });
+    await expect.poll(preparation).toMatchObject({ enCours: true, tentatives: 1 });
     writeFileSync(join(bin, 'fin-preparation'), '');
     await expect.poll(preparation).toMatchObject({
       sujetId: sujetB,
       enCours: false,
-      tentatives: 2,
+      tentatives: 1,
       brouillon,
       dernierePreemptionMs: preemption,
     });
