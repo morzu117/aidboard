@@ -31,6 +31,7 @@ import {
   IsolationPreparationInactive,
   POINTS_PROJET,
   type ProfilIsolation,
+  type FournisseurPreparation,
 } from './bwrap.js';
 
 type FsIsolation = Parameters<typeof argvBwrap>[2];
@@ -354,16 +355,42 @@ function interpreteurNode(agent: string): string | undefined {
   }
 }
 
+function estSous(racine: string, chemin: string): boolean {
+  const relatif = relative(racine, chemin);
+  return relatif !== '..' && !relatif.startsWith('..' + sep) && !isAbsolute(relatif);
+}
+
+function racinePaquet(executable: string, home: string): string | undefined {
+  for (let dossier = dirname(executable); !estSous(dossier, home); dossier = dirname(dossier)) {
+    if (lstatSync(join(dossier, 'package.json'), { throwIfNoEntry: false })?.isFile())
+      return dossier;
+  }
+}
+
+function verifierArbreAgent(dossier: string, sensibles: string[]): void {
+  for (const chemin of sensibles) {
+    const canonique = lstatSync(chemin, { throwIfNoEntry: false }) && realpathSync(chemin);
+    if (
+      estSous(chemin, dossier) ||
+      estSous(dossier, chemin) ||
+      (canonique && (estSous(canonique, dossier) || estSous(dossier, canonique)))
+    )
+      throw new IsolationPreparationInactive();
+  }
+}
+
 export function spawnChildIsole(
   bwrapBin: string,
   profil: ProfilIsolation,
   fs: FsIsolation,
   spawnChild: SpawnChild = spawn,
   masquesPreparation?: string[],
+  genrePreparation?: FournisseurPreparation,
 ): SpawnChild {
   return (bin, args, options) => {
     const executablesPreparation: string[] = [];
     let commande = bin;
+    const nom = basename(bin);
     if (masquesPreparation) {
       try {
         const agent = resolveOnPath(bin, options.env?.PATH ?? '');
@@ -371,10 +398,27 @@ export function spawnChildIsole(
           const reel = realpathSync(agent);
           if (isAbsolute(bin)) commande = reel;
           else if (agent !== reel) executablesPreparation.push(agent);
-          const paquet = reel.match(/^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//)?.[1];
+          const home = realpathSync(profil.home);
+          const sousHome = estSous(home, reel);
           const dossier = dirname(reel);
-          const scriptAvecModules = /\.[cm]?js$/.test(reel) && dossier !== profil.home;
-          executablesPreparation.push(paquet ?? (scriptAvecModules ? dossier : reel));
+          const paquet = racinePaquet(reel, home);
+          const script = /\.[cm]?js$/.test(reel);
+          const nomsSensibles = ['.claude', '.codex', '.ssh', '.config/swarph'];
+          const sensibles = [...masquesPreparation, ...nomsSensibles.map((nom) => join(home, nom))];
+          if (agent !== reel) verifierArbreAgent(agent, sensibles);
+          const dossierVerifie = paquet ?? (script && dossier !== home ? dossier : undefined);
+          if (
+            dossierVerifie &&
+            nomsSensibles.some((nom) =>
+              lstatSync(join(dossierVerifie, nom), { throwIfNoEntry: false }),
+            )
+          )
+            throw new IsolationPreparationInactive();
+          verifierArbreAgent(dossierVerifie ?? reel, sensibles);
+          // Hors HOME, les installations autonomes peuvent livrer un script et ses fichiers voisins.
+          const arbre = paquet ?? (!sousHome && script ? dossier : undefined);
+          if (arbre) executablesPreparation.push(arbre);
+          executablesPreparation.push(reel);
           const node = interpreteurNode(reel) ?? resolveOnPath('node', options.env?.PATH ?? '');
           if (node) executablesPreparation.push(realpathSync(node), node);
         }
@@ -385,7 +429,13 @@ export function spawnChildIsole(
     const lancement = envelopper(
       bwrapBin,
       profil,
-      { pty: false, masquesPreparation, executablesPreparation },
+      {
+        pty: false,
+        masquesPreparation,
+        executablesPreparation,
+        genrePreparation:
+          genrePreparation ?? (nom === 'claude' || nom === 'codex' ? nom : undefined),
+      },
       fs,
       bin,
       args,

@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { OPTIONS_GIT_SUJET } from '../git/exec.js';
@@ -26,6 +27,12 @@ export const FICHIERS_ABONNEMENT = {
   codex: '.codex/auth.json',
 } as const;
 
+export type FournisseurPreparation = keyof typeof FICHIERS_ABONNEMENT;
+
+export function homeIsolation(): string {
+  return process.env.HOME ?? homedir();
+}
+
 export class IsolationPreparationInactive extends Error {
   constructor() {
     super('isolation_inactive');
@@ -53,7 +60,7 @@ function validerChemin(nom: string, chemin: string): void {
 
 export function fichierAbonnement(
   home: string,
-  genre: keyof typeof FICHIERS_ABONNEMENT,
+  genre: FournisseurPreparation,
   fs: FsIsolation,
 ): string | undefined {
   const relatif = FICHIERS_ABONNEMENT[genre];
@@ -71,6 +78,7 @@ function contient(racine: string, chemin: string): boolean {
 function argvPreparation(
   profil: ProfilIsolation,
   masques: string[],
+  genre: FournisseurPreparation,
   executables: string[],
   fs: FsIsolation,
 ): string[] {
@@ -125,10 +133,8 @@ function argvPreparation(
   )
     throw new IsolationPreparationInactive();
   argv.push('--tmpfs', home);
-  const identifiants = (['claude', 'codex'] as const)
-    .map((genre) => fichierAbonnement(home, genre, fs))
-    .filter((chemin) => chemin !== undefined);
-  for (const chemin of identifiants) monter(chemin);
+  const identifiant = fichierAbonnement(home, genre, fs);
+  if (identifiant) monter(identifiant);
 
   const racines = [...new Set([...executables, worktree])];
   for (const chemin of racines) {
@@ -137,7 +143,7 @@ function argvPreparation(
     if (!contient('/usr', chemin)) monter(chemin);
   }
 
-  const proteges = [...racines, ...identifiants];
+  const proteges = identifiant ? [...racines, identifiant] : racines;
   const cibles = new Map<string, 'dossier' | 'fichier'>();
   for (const chemin of [aidHome, ...masques]) {
     validerChemin('masque de préparation', chemin);
@@ -173,12 +179,14 @@ export function argvBwrap(
     masquerIdentifiants,
     masquesPreparation,
     executablesPreparation,
+    genrePreparation,
   }: {
     pty: boolean;
     sourcePreuve?: string;
     masquerIdentifiants?: boolean;
     masquesPreparation?: string[];
     executablesPreparation?: string[];
+    genrePreparation?: FournisseurPreparation;
   },
   fs: FsIsolation,
 ): string[] {
@@ -187,8 +195,16 @@ export function argvBwrap(
     validerChemin(nom, chemin);
   }
 
-  if (masquesPreparation)
-    return argvPreparation(profil, masquesPreparation, executablesPreparation ?? [], fs);
+  if (masquesPreparation) {
+    if (!genrePreparation) throw new IsolationPreparationInactive();
+    return argvPreparation(
+      profil,
+      masquesPreparation,
+      genrePreparation,
+      executablesPreparation ?? [],
+      fs,
+    );
+  }
 
   const { worktree, gitCommun, gitDir, home, aidHome, spool, piecesJointes } = profil;
   const argv = [

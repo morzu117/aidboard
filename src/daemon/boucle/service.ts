@@ -18,7 +18,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { fichierAbonnement, IsolationPreparationInactive } from '../isolation/bwrap.js';
+import {
+  fichierAbonnement,
+  homeIsolation,
+  IsolationPreparationInactive,
+  type FournisseurPreparation,
+} from '../isolation/bwrap.js';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -137,8 +142,6 @@ type EtatPreparation = {
   brouillon: string | null;
 };
 
-type FournisseurPreparation = 'claude' | 'codex';
-
 interface DesignationPreparation {
   sujet_id: string;
   designe_le: string;
@@ -165,7 +168,7 @@ interface TentativePreparation {
 
 function lireIdentifiants(genre: FournisseurPreparation) {
   try {
-    const home = process.env.HOME ?? homedir();
+    const home = homeIsolation();
     const fichier = fichierAbonnement(home, genre, { existsSync, realpathSync, statSync });
     if (fichier) return JSON.parse(readFileSync(fichier, 'utf8'));
   } catch {
@@ -174,17 +177,17 @@ function lireIdentifiants(genre: FournisseurPreparation) {
 }
 
 function verifierAbonnement(genre: FournisseurPreparation, fin: number) {
-  const codex = lireIdentifiants('codex');
+  const identifiants = lireIdentifiants(genre);
   if (
-    codex?.auth_mode === 'apikey' ||
-    (typeof codex?.OPENAI_API_KEY === 'string' && codex.OPENAI_API_KEY.length > 0)
+    identifiants?.auth_mode === 'apikey' ||
+    (typeof identifiants?.OPENAI_API_KEY === 'string' && identifiants.OPENAI_API_KEY.length > 0)
   )
     return 'cle_api';
   let expiration: unknown;
   if (genre === 'claude') {
-    expiration = lireIdentifiants('claude')?.claudeAiOauth?.expiresAt;
-  } else if (typeof codex?.tokens?.access_token === 'string') {
-    const segments = codex.tokens.access_token.split('.');
+    expiration = identifiants?.claudeAiOauth?.expiresAt;
+  } else if (typeof identifiants?.tokens?.access_token === 'string') {
+    const segments = identifiants.tokens.access_token.split('.');
     if (segments.length === 3 && /^[A-Za-z0-9_-]+$/.test(segments[1])) {
       try {
         // Lecture de la date uniquement. Le fournisseur vérifie le jeton.
@@ -197,7 +200,14 @@ function verifierAbonnement(genre: FournisseurPreparation, fin: number) {
   }
   if (typeof expiration !== 'number' || !Number.isFinite(expiration))
     return 'jeton_expiration_inconnue';
-  return expiration < fin + 5 * 60_000 ? 'jeton_proche_expiration' : null;
+  let echeance = expiration;
+  if (genre === 'codex' && identifiants?.last_refresh !== undefined) {
+    const dernier = identifiants.last_refresh;
+    const rafraichissement = typeof dernier === 'string' ? Date.parse(dernier) : NaN;
+    if (!Number.isFinite(rafraichissement)) return 'jeton_expiration_inconnue';
+    echeance = Math.min(echeance, rafraichissement + 8 * 24 * 60 * 60_000);
+  }
+  return echeance <= fin + 60 * 60_000 ? 'jeton_proche_expiration' : null;
 }
 
 const verrouPreparation = ':preparation';
@@ -284,7 +294,7 @@ export class ServiceBoucle {
       maintenant?: () => number;
       planifierMemoireEnAttente?: () => void;
       preparation?: {
-        refus: () => 'isolation_inactive' | 'cle_api' | null;
+        refus: () => 'isolation_inactive' | 'cle_api' | 'preparation_non_recoltee' | null;
         lancer: (
           sujetId: string,
           genre: FournisseurPreparation,

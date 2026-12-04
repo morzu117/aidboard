@@ -1,5 +1,5 @@
 import { execFileSync, spawn as spawnProcess } from 'node:child_process';
-import { IsolationPreparationInactive } from '../isolation/bwrap.js';
+import { homeIsolation, IsolationPreparationInactive } from '../isolation/bwrap.js';
 import { GIT_ENV_DECOUVERTE } from '../git/exec.js';
 import {
   environnementIsole,
@@ -205,7 +205,10 @@ export class AgentManager {
   /** D71 : dernier catalogue annoncé par un pilote codex, gardé après sa sortie. */
   private codexCatalog: ModelOption[] = [];
   // à part de `LiveStream` (interface publique, D62) : `recordStreamEvent` et `inputStream` en ont besoin hors du closure de `spawnStream`.
-  private groupesBoucle = new Map<string, { pid: number; sortie: Promise<void> }>();
+  private groupesBoucle = new Map<
+    string,
+    { pid: number; sortie: Promise<void>; preparation?: boolean }
+  >();
   private streamSubscribers = new Map<string, Set<(ev: ConversationEvent) => void>>();
   private readonly ticker: NodeJS.Timeout;
 
@@ -307,7 +310,7 @@ export class AgentManager {
       const profil = profilPour(
         {
           worktree: topic.worktree,
-          home: process.env.HOME ?? homedir(),
+          home: homeIsolation(),
           paths,
           agentId,
           depot: depot.root,
@@ -571,6 +574,8 @@ export class AgentManager {
   }
 
   refusPreparation() {
+    if ([...this.groupesBoucle.values()].some((groupe) => groupe.preparation))
+      return 'preparation_non_recoltee';
     if (this.deps.config.agents.isolation !== 'bwrap' || !this.deps.bwrapBin)
       return 'isolation_inactive';
     const env = agentEnv(process.env, this.deps.config.env.strip, {});
@@ -618,7 +623,8 @@ export class AgentManager {
     } finally {
       clearTimeout(minuterie);
       clearTimeout(delaiSortie);
-      this.groupesBoucle.delete(agentId);
+      // Le groupe reste suivi jusqu'à close. Après SIGKILL, aucun nouveau signal
+      // n'est nécessaire : la préparation exige bwrap et --unshare-pid.
     }
   }
 
@@ -696,9 +702,12 @@ export class AgentManager {
           }
           if (pid) {
             const sortie = new Promise<void>((resoudre) => {
-              enfant.once(o.preparation ? 'close' : 'exit', () => resoudre());
+              enfant.once(o.preparation ? 'close' : 'exit', () => {
+                if (o.preparation) this.groupesBoucle.delete(o.agentId);
+                resoudre();
+              });
             });
-            this.groupesBoucle.set(o.agentId, { pid, sortie });
+            this.groupesBoucle.set(o.agentId, { pid, sortie, preparation: !!o.preparation });
             try {
               o.consignerGroupe?.(pid);
             } catch (erreur) {
@@ -739,6 +748,7 @@ export class AgentManager {
             fsIsolation,
             spawnGroupe,
             masquesPreparation,
+            o.preparation ? o.kind : undefined,
           )
         : spawnGroupe,
     };

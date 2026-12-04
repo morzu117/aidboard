@@ -11,7 +11,7 @@ import { RegistrePda } from './pda/registre.js';
 import { creerFournisseurClePda } from './pda/cle.js';
 import { creerDeclencheur } from './push/declencheur.js';
 import { livraisonPourAppareil } from './host/livraison.js';
-import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -71,6 +71,8 @@ import type { EtatArtefacts } from '../shared/artefacts.js';
 
 function nettoyerCopiesPreparation() {
   const temporaire = tmpdir();
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
   for (const entree of readdirSync(temporaire, { withFileTypes: true })) {
     if (
       !entree.isDirectory() ||
@@ -78,7 +80,7 @@ function nettoyerCopiesPreparation() {
     )
       continue;
     const proprietaire = /^aid-preparation-([1-9]\d*)-/.exec(entree.name);
-    if (proprietaire) {
+    if (proprietaire && Number(proprietaire[1]) !== process.pid) {
       try {
         process.kill(Number(proprietaire[1]), 0);
         continue;
@@ -87,6 +89,8 @@ function nettoyerCopiesPreparation() {
       }
     }
     const dossier = join(temporaire, entree.name);
+    const statut = lstatSync(dossier, { throwIfNoEntry: false });
+    if (!statut?.isDirectory() || statut.uid !== uid) continue;
     // Les anciennes copies partagent leur préfixe avec d'autres dossiers temporaires.
     if (
       !proprietaire &&
