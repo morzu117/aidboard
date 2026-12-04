@@ -361,7 +361,13 @@ function estSous(racine: string, chemin: string): boolean {
 }
 
 function racinePaquet(executable: string, home: string): string | undefined {
-  for (let dossier = dirname(executable); !estSous(dossier, home); dossier = dirname(dossier)) {
+  const parent = dirname(executable);
+  if (!parent.split(sep).includes('node_modules')) return;
+  for (
+    let dossier = parent;
+    basename(dossier) !== 'node_modules' && !estSous(dossier, home);
+    dossier = dirname(dossier)
+  ) {
     if (lstatSync(join(dossier, 'package.json'), { throwIfNoEntry: false })?.isFile())
       return dossier;
   }

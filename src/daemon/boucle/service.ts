@@ -200,14 +200,7 @@ function verifierAbonnement(genre: FournisseurPreparation, fin: number) {
   }
   if (typeof expiration !== 'number' || !Number.isFinite(expiration))
     return 'jeton_expiration_inconnue';
-  let echeance = expiration;
-  if (genre === 'codex' && identifiants?.last_refresh !== undefined) {
-    const dernier = identifiants.last_refresh;
-    const rafraichissement = typeof dernier === 'string' ? Date.parse(dernier) : NaN;
-    if (!Number.isFinite(rafraichissement)) return 'jeton_expiration_inconnue';
-    echeance = Math.min(echeance, rafraichissement + 8 * 24 * 60 * 60_000);
-  }
-  return echeance <= fin + 60 * 60_000 ? 'jeton_proche_expiration' : null;
+  return expiration <= fin + 60 * 60_000 ? 'jeton_proche_expiration' : null;
 }
 
 const verrouPreparation = ':preparation';
