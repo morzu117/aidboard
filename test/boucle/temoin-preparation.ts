@@ -177,6 +177,10 @@ export async function preparer(options: Options = {}) {
   });
   mkdirSync(dirname(auth), { recursive: true });
   writeFileSync(auth, authAbonnement);
+  if (options.quotaClaude && !options.dm98) {
+    mkdirSync(dirname(authClaude), { recursive: true });
+    writeFileSync(authClaude, identifiantsClaude);
+  }
   if (options.dm98) {
     for (const relatif of [
       '.aws',
