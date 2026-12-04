@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Fait, 4 décembre 2026 (points 72.2 à 72.7).** Révision 3, 4 décembre 2026 : relecture de la PR #219 par le lab (DM 115357), trois réponses de Julien (§5), DM98 à DM100, points 72.6 et 72.7.** Points 72.2 à 72.5 faits. Révision 2 : DM95 corrigé (cf3e468). Révision 1, 3 décembre 2026 : Relecture du lab (DM 115136) reprise en DM92, DM93 et DM94. Révision 0 : Sujet de la note d'idéation du 17 novembre (§10.3, point 3), choisi par Julien le 3 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 115123). Ses quatre contraintes (DM 115124) sont reprises en DM93, DM94, DM95 et DM96. |
+| État | **Révision 4, 4 décembre 2026 : seconde relecture de la PR par le lab (DM 115501), DM101, point 72.8.** Points 72.2 à 72.7 faits. Révision 3, 4 décembre 2026 : relecture de la PR #219 par le lab (DM 115357), trois réponses de Julien (§5), DM98 à DM100, points 72.6 et 72.7.** Points 72.2 à 72.5 faits. Révision 2 : DM95 corrigé (cf3e468). Révision 1, 3 décembre 2026 : Relecture du lab (DM 115136) reprise en DM92, DM93 et DM94. Révision 0 : Sujet de la note d'idéation du 17 novembre (§10.3, point 3), choisi par Julien le 3 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 115123). Ses quatre contraintes (DM 115124) sont reprises en DM93, DM94, DM95 et DM96. |
 | Emplacement final | `docs/chantiers/72-boucle-jamais-oisive.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 71. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -123,6 +123,14 @@ Le gain visé est mesurable avec le 70 : l'étape plan du sujet suivant part d'u
 - **Cadence de la mémoire.** Pendant les attentes, la planification mémoire s'exécute au plus toutes les 15 minutes, comme la nuit.
 - **Divers.** Pas de second SIGKILL après la récolte du processus. Les copies `aid-preparation-*` orphelines sont supprimées au démarrage du daemon.
 
+### DM101. Le bac de préparation, seconde relecture (lab, DM 115501)
+
+- **Un seul identifiant.** Le bac ne monte que le fichier d'abonnement du fournisseur de la préparation : `~/.claude/.credentials.json` pour Claude, `~/.codex/auth.json` pour Codex, jamais les deux. Le contrôle `cle_api` par fichier porte sur ce fichier-là. Le daemon lit l'expiration dans le même HOME que celui du montage.
+- **Marge de rafraîchissement.** La marge d'expiration n'est plus de 5 minutes. Elle vaut au moins le délai d'anticipation du rafraîchissement de chaque CLI, avec une valeur par défaut de 60 minutes. Pour Codex, le daemon vérifie aussi le champ qui déclenche vraiment le rafraîchissement, tel que le dit le code source de Codex (par exemple l'âge de `last_refresh`), avec la même marge. Il ne se contente pas de `exp`. Risque résiduel écrit : un 401 en cours de route peut provoquer un rafraîchissement réactif dans le bac.
+- **Arbre de l'agent.** Sous le HOME, le bac ne monte jamais un dossier entier quelconque. Il monte le fichier de l'agent et la racine de son paquet (le dossier qui contient son `package.json`, dans un `node_modules` ou non). Il refuse (`isolation_inactive`) une racine qui contient `.claude`, `.codex`, `.ssh`, `.config/swarph` ou un chemin du mesh. La recherche de secrets sous le vrai bwrap couvre aussi les arbres de l'agent sous le HOME.
+- **Copies orphelines.** Le daemon ne supprime une copie que si elle lui appartient (`lstat(...).uid` égal à son uid) et n'est pas un lien. Au démarrage, une copie au PID du daemon courant compte comme orpheline, puisqu'elle ne peut venir que d'un daemon précédent.
+- **Groupe non récolté.** Si la sortie n'arrive pas dans les 2 secondes après SIGKILL, le daemon garde le groupe comme non récolté. Aucune nouvelle préparation ne démarre tant qu'il n'a pas émis `close`. La raison affichée est `preparation_non_recoltee`, une condition et pas un arrêt. Un commentaire rappelle que l'absence de second SIGKILL n'est sûre que parce que la préparation exige bwrap et `--unshare-pid`.
+
 ## 4. Points
 
 ### 72.1 Le plan
@@ -172,6 +180,20 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 - Le dev écrit ensuite le code, sans toucher aux tests.
 - _Acceptation._ `test/boucle/preparation-quota-claude.test.ts` passe par le vrai flux du pilote Claude jusqu'à l'ordonnanceur. `test/boucle/preparation-copie.test.ts` couvre les échecs réels de `git archive`, de tar et de l'exécutable, les deux tics concurrents, le GO pendant la copie et les copies orphelines. Les tests de budget, de préemption, de réglages et de mémoire couvrent DM100 sur une horloge simulée. Dix-neuf assertions existantes ont été alignées (préemptions sans coût de tentative, plafonds, statut `allowed` publié). Sur la base, 30 cas échouent comme attendu.
 - _Révision._ Le code (e337193) suit DM99 et DM100. La copie s'abandonne par un `AbortSignal` passé à git. Les copies portent le PID du daemon dans leur nom : au démarrage, le daemon ne supprime que celles d'un daemon mort, et un ancien nom n'est supprimé que s'il contient une copie de base. Le quota est évalué avant l'abonnement. Un second passage du testeur a donné un abonnement factice aux scénarios Claude, qui s'arrêtaient sinon sur DM98. Lignes existantes modifiées : 78. Sous le vrai bwrap, les tests d'isolation passent 15 sur 15.
+
+### 72.8 La seconde relecture du bac (DM101)
+
+- Le testeur écrit d'abord les tests de DM101 :
+  - une préparation Claude ne voit pas `~/.codex/auth.json`, et l'inverse est vrai aussi ;
+  - un jeton qui expire dans moins de la marge par défaut bloque la préparation ;
+  - pour Codex, le champ de rafraîchissement trop ancien bloque aussi la préparation ;
+  - un agent `.js` posé dans un dossier sous le HOME qui contient `.ssh` donne `isolation_inactive` ;
+  - un agent sous le HOME avec un `package.json` ne monte que la racine du paquet ;
+  - une copie orpheline d'un autre uid, ou réduite à un lien, n'est pas supprimée ;
+  - une copie au PID courant est supprimée au démarrage ;
+  - un groupe non récolté bloque la préparation suivante.
+- Il lit dans le code source de Codex, public, ce qui déclenche le rafraîchissement et avec quelle anticipation. Il cite le fichier et la ligne dans son rapport.
+- Le dev écrit ensuite le code, sans toucher aux tests.
 
 ## 5. Réponses de Julien (3 décembre)
 
