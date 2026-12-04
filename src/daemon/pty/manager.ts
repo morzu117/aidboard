@@ -1,4 +1,5 @@
 import { execFileSync, spawn as spawnProcess } from 'node:child_process';
+import { IsolationPreparationInactive } from '../isolation/bwrap.js';
 import { GIT_ENV_DECOUVERTE } from '../git/exec.js';
 import {
   environnementIsole,
@@ -289,7 +290,12 @@ export class AgentManager {
     return this.isolationPour('codex', topic, agentId);
   }
 
-  private isolationPour(kind: SpawnKind, topic: TopicRow, agentId: string) {
+  private isolationPour(
+    kind: SpawnKind,
+    topic: TopicRow,
+    agentId: string,
+    copiePreparation?: string,
+  ) {
     const { config, paths, bwrapBin } = this.deps;
     if (config.agents.isolation !== 'bwrap' || (kind !== 'claude' && kind !== 'codex'))
       return undefined;
@@ -305,6 +311,7 @@ export class AgentManager {
           paths,
           agentId,
           depot: depot.root,
+          copiePreparation,
         },
         (bin, args) =>
           execFileSync(bin, args, {
@@ -316,6 +323,7 @@ export class AgentManager {
       );
       return { bwrapBin, profil };
     } catch (err) {
+      if (copiePreparation) throw new IsolationPreparationInactive();
       throw new AidHttpError(422, (err as Error).message);
     }
   }
@@ -639,20 +647,25 @@ export class AgentManager {
       o.kind,
       o.preparation ? { ...o.topic, worktree: o.preparation.depot } : o.topic,
       o.agentId,
+      o.preparation?.copie,
     );
-    if (o.preparation && !isolation) throw new Error('isolation_inactive');
+    if (o.preparation && !isolation) throw new IsolationPreparationInactive();
     let masquesPreparation: string[] | undefined;
     if (o.preparation && isolation) {
       const { home } = isolation.profil;
-      isolation.profil = { ...isolation.profil, worktree: o.preparation.copie };
       masquesPreparation = [join(home, '.config', 'swarph'), join(home, 'swarph_state')];
       for (const mesh of Object.values(config.meshes)) {
-        const { tokenFile, stateRoot } = meshPaths(mesh, home);
-        masquesPreparation.push(dirname(tokenFile), tokenFile, stateRoot);
+        const { tokenFile, stateRoot, inboxLog, cellFile } = meshPaths(mesh, home);
+        masquesPreparation.push(dirname(tokenFile), tokenFile, stateRoot, inboxLog, cellFile);
+        if (mesh.proxySocket) masquesPreparation.push(dirname(mesh.proxySocket));
       }
+      if (process.env.XDG_CONFIG_HOME)
+        masquesPreparation.push(join(process.env.XDG_CONFIG_HOME, 'swarph'));
+      if (process.env.SWARPH_STATE) masquesPreparation.push(process.env.SWARPH_STATE);
       for (const nom of Object.keys(env)) {
-        if (/^(SWARPH_|MESH_|AID_)/.test(nom)) delete env[nom];
+        if (/^(SWARPH_|MESH_|AID_)/.test(nom) || nom === 'TMPDIR') delete env[nom];
       }
+      env.HOME = home;
     }
     // D70 : le dossier existe avant le lancement, `--add-dir` le désigne à claude
     const attachmentsDir = o.preparation?.copie ?? join(paths.attachments, o.agentId);
@@ -735,7 +748,14 @@ export class AgentManager {
     this.streamSubscribers.set(o.agentId, subscribers);
     this.wireStream(stream);
     this.streams.set(o.agentId, stream);
-    driver.start();
+    try {
+      driver.start();
+    } catch (erreur) {
+      if (!o.preparation) throw erreur;
+      this.streamSubscribers.delete(o.agentId);
+      this.streams.delete(o.agentId);
+      throw new IsolationPreparationInactive();
+    }
     return { stream, command };
   }
 

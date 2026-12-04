@@ -6,6 +6,9 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
+  closeSync,
+  readSync,
   mkdtempSync,
   readlinkSync,
   realpathSync,
@@ -17,12 +20,18 @@ import {
   type Stats,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { SpawnChild } from '../conversation/driver.js';
 import { OPTIONS_GIT_SUJET } from '../git/exec.js';
 import type { AidPaths } from '../paths.js';
 import { resolveOnPath } from '../pty/spawn.js';
-import { argvBwrap, gitCommunDe, POINTS_PROJET, type ProfilIsolation } from './bwrap.js';
+import {
+  argvBwrap,
+  gitCommunDe,
+  IsolationPreparationInactive,
+  POINTS_PROJET,
+  type ProfilIsolation,
+} from './bwrap.js';
 
 type FsIsolation = Parameters<typeof argvBwrap>[2];
 
@@ -95,24 +104,31 @@ export function profilPour(
     paths,
     agentId,
     depot,
+    copiePreparation,
   }: {
     worktree: string;
     home: string;
     paths: AidPaths;
     agentId: string;
     depot?: string;
+    copiePreparation?: string;
   },
   exec: Parameters<typeof gitCommunDe>[1],
   fs: FsIsolation,
 ): ProfilIsolation {
   const profil: ProfilIsolation = {
     worktree,
-    gitCommun: gitCommunDe(worktree, exec),
+    gitCommun: copiePreparation ?? gitCommunDe(worktree, exec),
     home,
     aidHome: paths.home,
     spool: paths.spool,
     piecesJointes: join(paths.attachments, agentId),
   };
+  if (copiePreparation) {
+    profil.worktree = copiePreparation;
+    profil.fichierVide = preparerFichierVide(profil, depot);
+    return profil;
+  }
   const canonique = fs.realpathSync ?? ((chemin: string) => chemin);
   if (depot && canonique(gitCommunDe(depot, exec)) !== canonique(profil.gitCommun)) {
     throw new Error('GIT_COMMUN_INATTENDU : répertoire Git commun différent du dépôt du sujet');
@@ -263,7 +279,17 @@ export function envelopper(
   fs: FsIsolation,
   file: string,
   args: string[],
+  commandePreparation = file,
 ): { file: string; args: string[]; nettoyer?: () => void } {
+  if (options.masquesPreparation) {
+    try {
+      const argv = argvBwrap(profil, options, fs);
+      const cli = basename(file) === 'claude' ? optionsCliIsolee(file, args, profil.worktree) : [];
+      return { file: bwrapBin, args: [...argv, '--', commandePreparation, ...cli, ...args] };
+    } catch {
+      throw new IsolationPreparationInactive();
+    }
+  }
   const nettoyages: (() => void)[] = [];
   const nettoyer = () => {
     for (const action of nettoyages.splice(0)) action();
@@ -316,6 +342,18 @@ export function envelopperCommande(
   return { ...lancement, env: environnementIsole(env) };
 }
 
+function interpreteurNode(agent: string): string | undefined {
+  const fichier = openSync(agent, 'r');
+  try {
+    const tampon = Buffer.alloc(4096);
+    const taille = readSync(fichier, tampon, 0, tampon.length, 0);
+    const ligne = tampon.toString('utf8', 0, taille).split('\n', 1)[0]!;
+    return /^#![ \t]*(\/[^\r\n]*?\/node)(?:[ \t]|$)/.exec(ligne)?.[1];
+  } finally {
+    closeSync(fichier);
+  }
+}
+
 export function spawnChildIsole(
   bwrapBin: string,
   profil: ProfilIsolation,
@@ -324,13 +362,34 @@ export function spawnChildIsole(
   masquesPreparation?: string[],
 ): SpawnChild {
   return (bin, args, options) => {
+    const executablesPreparation: string[] = [];
+    let commande = bin;
+    if (masquesPreparation) {
+      try {
+        const agent = resolveOnPath(bin, options.env?.PATH ?? '');
+        if (agent) {
+          const reel = realpathSync(agent);
+          if (isAbsolute(bin)) commande = reel;
+          else if (agent !== reel) executablesPreparation.push(agent);
+          const paquet = reel.match(/^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//)?.[1];
+          const dossier = dirname(reel);
+          const scriptAvecModules = /\.[cm]?js$/.test(reel) && dossier !== profil.home;
+          executablesPreparation.push(paquet ?? (scriptAvecModules ? dossier : reel));
+          const node = interpreteurNode(reel) ?? resolveOnPath('node', options.env?.PATH ?? '');
+          if (node) executablesPreparation.push(realpathSync(node), node);
+        }
+      } catch {
+        throw new IsolationPreparationInactive();
+      }
+    }
     const lancement = envelopper(
       bwrapBin,
       profil,
-      { pty: false, masquesPreparation },
+      { pty: false, masquesPreparation, executablesPreparation },
       fs,
       bin,
       args,
+      commande,
     );
     try {
       const enfant = spawnChild(lancement.file, lancement.args, {

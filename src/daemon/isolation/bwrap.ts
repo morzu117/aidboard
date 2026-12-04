@@ -21,6 +21,17 @@ export const POINTS_PROJET = [
   ['.mcp.json', false],
 ] as const;
 
+export const FICHIERS_ABONNEMENT = {
+  claude: '.claude/.credentials.json',
+  codex: '.codex/auth.json',
+} as const;
+
+export class IsolationPreparationInactive extends Error {
+  constructor() {
+    super('isolation_inactive');
+  }
+}
+
 const IDENTIFIANTS_AGENTS = ['.claude/.credentials.json', '.claude.json', '.codex/auth.json'];
 
 interface FsIsolation {
@@ -40,6 +51,120 @@ function validerChemin(nom: string, chemin: string): void {
   }
 }
 
+export function fichierAbonnement(
+  home: string,
+  genre: keyof typeof FICHIERS_ABONNEMENT,
+  fs: FsIsolation,
+): string | undefined {
+  const relatif = FICHIERS_ABONNEMENT[genre];
+  const chemin = join(home, relatif);
+  if (!fs.existsSync(chemin) || !fs.statSync(chemin).isFile()) return undefined;
+  if (fs.realpathSync && fs.realpathSync(chemin) !== join(fs.realpathSync(home), relatif))
+    return undefined;
+  return chemin;
+}
+
+function contient(racine: string, chemin: string): boolean {
+  return racine === '/' || chemin === racine || chemin.startsWith(racine + '/');
+}
+
+function argvPreparation(
+  profil: ProfilIsolation,
+  masques: string[],
+  executables: string[],
+  fs: FsIsolation,
+): string[] {
+  const { home, worktree, aidHome, fichierVide } = profil;
+  const argv = [
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    '/run',
+    '--die-with-parent',
+    '--unshare-pid',
+    '--new-session',
+  ];
+  const monter = (chemin: string) => {
+    validerChemin('montage de préparation', chemin);
+    argv.push('--ro-bind', chemin, chemin);
+  };
+  monter('/usr');
+  for (const chemin of ['/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32']) {
+    if (!fs.existsSync(chemin)) continue;
+    const cible = fs.realpathSync?.(chemin);
+    if (cible && cible !== chemin && contient('/usr', cible)) argv.push('--symlink', cible, chemin);
+    else monter(chemin);
+  }
+  for (const relatif of [
+    'resolv.conf',
+    'hosts',
+    'host.conf',
+    'gai.conf',
+    'passwd',
+    'group',
+    'nsswitch.conf',
+    'localtime',
+    'ssl/certs',
+    'ssl/cert.pem',
+    'ca-certificates',
+    'pki/ca-trust',
+    'pki/tls/certs',
+  ]) {
+    const chemin = join('/etc', relatif);
+    if (fs.existsSync(chemin)) monter(chemin);
+  }
+
+  if (
+    ['/usr', '/etc', '/proc', '/dev', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32'].some(
+      (racine) => contient(home, racine) || contient(racine, home),
+    )
+  )
+    throw new IsolationPreparationInactive();
+  argv.push('--tmpfs', home);
+  const identifiants = (['claude', 'codex'] as const)
+    .map((genre) => fichierAbonnement(home, genre, fs))
+    .filter((chemin) => chemin !== undefined);
+  for (const chemin of identifiants) monter(chemin);
+
+  const racines = [...new Set([...executables, worktree])];
+  for (const chemin of racines) {
+    if (contient(chemin, home) || contient(aidHome, chemin))
+      throw new IsolationPreparationInactive();
+    if (!contient('/usr', chemin)) monter(chemin);
+  }
+
+  const proteges = [...racines, ...identifiants];
+  const cibles = new Map<string, 'dossier' | 'fichier'>();
+  for (const chemin of [aidHome, ...masques]) {
+    validerChemin('masque de préparation', chemin);
+    const existe = fs.lstatSync
+      ? fs.lstatSync(chemin, { throwIfNoEntry: false })
+      : fs.existsSync(chemin);
+    if (!existe) continue;
+    const cible = fs.realpathSync?.(chemin) ?? resolve(chemin);
+    const statut = fs.statSync(cible);
+    if (statut.isDirectory()) cibles.set(cible, 'dossier');
+    else if (statut.isFile() && fichierVide) cibles.set(cible, 'fichier');
+    else throw new IsolationPreparationInactive();
+  }
+  const dossiers: string[] = [];
+  for (const [cible, type] of [...cibles].sort(([a], [b]) => a.length - b.length)) {
+    if (dossiers.some((dossier) => contient(dossier, cible))) continue;
+    if (contient(cible, home) || proteges.some((racine) => contient(cible, racine)))
+      throw new IsolationPreparationInactive();
+    if (type === 'dossier') {
+      argv.push('--tmpfs', cible);
+      dossiers.push(cible);
+    } else argv.push('--ro-bind', fichierVide!, cible);
+  }
+  argv.push('--remount-ro', '/', '--chdir', worktree);
+  return argv;
+}
+
 export function argvBwrap(
   profil: ProfilIsolation,
   {
@@ -47,11 +172,13 @@ export function argvBwrap(
     sourcePreuve,
     masquerIdentifiants,
     masquesPreparation,
+    executablesPreparation,
   }: {
     pty: boolean;
     sourcePreuve?: string;
     masquerIdentifiants?: boolean;
     masquesPreparation?: string[];
+    executablesPreparation?: string[];
   },
   fs: FsIsolation,
 ): string[] {
@@ -59,6 +186,9 @@ export function argvBwrap(
     if (chemin === undefined) continue;
     validerChemin(nom, chemin);
   }
+
+  if (masquesPreparation)
+    return argvPreparation(profil, masquesPreparation, executablesPreparation ?? [], fs);
 
   const { worktree, gitCommun, gitDir, home, aidHome, spool, piecesJointes } = profil;
   const argv = [
@@ -119,12 +249,8 @@ export function argvBwrap(
     validerChemin('sourcePreuve', sourcePreuve);
     argv.push('--ro-bind', sourcePreuve, sourcePreuve);
   }
-  if (masquesPreparation) {
-    argv.push('--ro-bind', worktree, worktree, '--ro-bind', gitCommun, gitCommun);
-  } else {
-    for (const chemin of [worktree, gitCommun, spool, piecesJointes]) {
-      argv.push('--bind', chemin, chemin);
-    }
+  for (const chemin of [worktree, gitCommun, spool, piecesJointes]) {
+    argv.push('--bind', chemin, chemin);
   }
   if (profil.tmp) argv.push('--bind', profil.tmp, profil.tmp);
   for (const [relatif, dossier] of POINTS_PROJET) {
@@ -211,22 +337,6 @@ export function argvBwrap(
   ];
   for (const chemin of recouvrements) {
     if (fs.existsSync(chemin)) argv.push('--ro-bind', chemin, chemin);
-  }
-  const ciblesMasque = new Set<string>();
-  for (const chemin of masquesPreparation ?? []) {
-    validerChemin('masque de préparation', chemin);
-    const cible = fs.existsSync(chemin) ? (fs.realpathSync?.(chemin) ?? chemin) : undefined;
-    if (cible) ciblesMasque.add(cible);
-  }
-  const dossiersMasques: string[] = [];
-  for (const cible of [...ciblesMasque].sort()) {
-    if (dossiersMasques.some((dossier) => cible.startsWith(dossier + '/'))) continue;
-    const statut = fs.statSync(cible);
-    if (statut.isDirectory()) {
-      argv.push('--tmpfs', cible);
-      dossiersMasques.push(cible);
-    } else if (statut.isFile()) monterFichierVide(cible);
-    else throw new Error('Isolation bwrap : chemin swarph de type inattendu');
   }
   return argv;
 }

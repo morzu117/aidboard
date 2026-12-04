@@ -17,6 +17,8 @@ import { lireMesuresSujet } from './mesures-sujet.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { fichierAbonnement, IsolationPreparationInactive } from '../isolation/bwrap.js';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -89,7 +91,7 @@ type EvenementAgent =
       'usage' | 'durationMs' | 'costUsd'
     >)
   | Extract<ConversationEvent, { type: 'quota' }>
-  | { type: 'exit' }
+  | { type: 'exit'; message?: string }
   | { type: 'needs_input'; question: string }
   | { type: 'session'; sessionId: string; modele?: string };
 interface Sujet {
@@ -158,6 +160,43 @@ interface TentativePreparation {
   echeance: number;
   quotaMax: number;
   mesures: MesuresEtape;
+}
+
+function lireIdentifiants(genre: FournisseurPreparation) {
+  try {
+    const home = process.env.HOME ?? homedir();
+    const fichier = fichierAbonnement(home, genre, { existsSync, realpathSync, statSync });
+    if (fichier) return JSON.parse(readFileSync(fichier, 'utf8'));
+  } catch {
+    // Le fichier et les erreurs de décodage peuvent contenir des identifiants.
+  }
+}
+
+function verifierAbonnement(genre: FournisseurPreparation, fin: number) {
+  const codex = lireIdentifiants('codex');
+  if (
+    codex?.auth_mode === 'apikey' ||
+    (typeof codex?.OPENAI_API_KEY === 'string' && codex.OPENAI_API_KEY.length > 0)
+  )
+    return 'cle_api';
+  let expiration: unknown;
+  if (genre === 'claude') {
+    expiration = lireIdentifiants('claude')?.claudeAiOauth?.expiresAt;
+  } else if (typeof codex?.tokens?.access_token === 'string') {
+    const segments = codex.tokens.access_token.split('.');
+    if (segments.length === 3 && /^[A-Za-z0-9_-]+$/.test(segments[1])) {
+      try {
+        // Lecture de la date uniquement. Le fournisseur vérifie le jeton.
+        const { exp } = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'));
+        if (typeof exp === 'number') expiration = exp * 1000;
+      } catch {
+        // Le jeton est traité comme illisible.
+      }
+    }
+  }
+  if (typeof expiration !== 'number' || !Number.isFinite(expiration))
+    return 'jeton_expiration_inconnue';
+  return expiration < fin + 5 * 60_000 ? 'jeton_proche_expiration' : null;
 }
 
 const verrouPreparation = ':preparation';
@@ -697,6 +736,7 @@ export class ServiceBoucle {
         return;
       }
       if (preparationAuDebut || !ouverte || !designation || designation.brouillon !== null) return;
+      if (designation.raison_arret === 'isolation_inactive') return;
       if ([...this.verrous.keys()].some((cle) => cle !== verrouPreparation)) return;
       const historique = JSON.parse(designation.mesures) as MesuresEtape[];
       if (historique.at(-1)?.quotas?.rejected && designation.raison_arret === 'quota_depasse')
@@ -725,6 +765,8 @@ export class ServiceBoucle {
         return this.raisonPreparation(designation, 'budget_epuise');
       const quota = verifierQuota();
       if (quota) return this.raisonPreparation(designation, quota);
+      const abonnement = verifierAbonnement(genre, this.maintenant() + restant);
+      if (abonnement) return this.raisonPreparation(designation, abonnement);
       const dossier = await mkdtemp(join(tmpdir(), 'aid-preparation-'));
       let demarree = false;
       try {
@@ -737,6 +779,9 @@ export class ServiceBoucle {
           timeout: 10_000,
         });
         await rm(archive);
+        for (const relatif of ['.claude', '.codex', '.mcp.json']) {
+          await rm(join(copie, relatif), { recursive: true, force: true });
+        }
         if (
           this.fermeture ||
           !this.fenetrePreparation() ||
@@ -744,7 +789,10 @@ export class ServiceBoucle {
           this.lireDesignationPreparation()?.sujet_id !== designation.sujet_id
         )
           return;
-        const blocage = agents.refus() ?? verifierQuota();
+        const blocage =
+          agents.refus() ??
+          verifierQuota() ??
+          verifierAbonnement(genre, this.maintenant() + restant);
         if (blocage) return this.raisonPreparation(designation, blocage);
         const debut = this.maintenant();
         const agentId = agents.lancer(designation.sujet_id, genre, sujet.depot, copie);
@@ -771,6 +819,8 @@ export class ServiceBoucle {
         );
       } catch (erreur) {
         if (demarree) await this.terminerPreparation();
+        if (erreur instanceof IsolationPreparationInactive)
+          return this.raisonPreparation(designation, 'isolation_inactive');
         throw erreur;
       } finally {
         if (!demarree) await rm(dossier, { recursive: true, force: true });
@@ -1276,7 +1326,11 @@ export class ServiceBoucle {
           const texte = reponse ? reponse.texteFinal : evenement.texteFinal;
           await this.terminerPreparation(undefined, refus, !refus && texte?.trim() ? texte : null);
         } else {
-          await this.terminerPreparation();
+          const raison =
+            evenement.type === 'exit' && evenement.message?.startsWith('bwrap:')
+              ? 'isolation_inactive'
+              : null;
+          await this.terminerPreparation(undefined, raison);
         }
       });
       return;
