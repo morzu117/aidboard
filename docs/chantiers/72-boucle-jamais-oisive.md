@@ -201,6 +201,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - Le testeur aligne les tests de DM101 : plus aucune échéance `last_refresh` pour Codex (un `last_refresh` ancien ou illisible n'empêche rien si `exp` est lisible et lointain) ; sous le HOME, un agent dans un dossier dont un parent a un `package.json` hors de `node_modules` ne monte que son fichier ; dans un `node_modules`, la racine du paquet ; hors du HOME, un `package.json` parent hors de `node_modules` (par exemple sous `/opt`) n'élargit pas le montage.
 - Le dev écrit ensuite le code, sans toucher aux tests.
+- _Acceptation._ Les tests ont été alignés dans `test/isolation-preparation-dm98.test.ts`, `test/isolation-preparation-boucle.test.ts` et `test/boucle/temoin-preparation.ts` : 31 lignes existantes. Le cas « diffère Codex si `last_refresh` atteint huit jours » est retiré. À sa place, trois démarrages sont attendus avec un `exp` à 24 heures et un `last_refresh` ancien, absent ou illisible. Sous le vrai bwrap, un monorepo factice sous le HOME ne doit exposer ni module voisin ni secret factice. Sur la base, 4 cas ciblés et 1 cas du vrai bwrap échouent comme attendu.
 
 ## 5. Réponses de Julien (3 décembre)
 
