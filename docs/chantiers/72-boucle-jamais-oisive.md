@@ -194,6 +194,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
   - un groupe non récolté bloque la préparation suivante.
 - Il lit dans le code source de Codex, public, ce qui déclenche le rafraîchissement et avec quelle anticipation. Il cite le fichier et la ligne dans son rapport.
 - Le dev écrit ensuite le code, sans toucher aux tests.
+- _Acceptation._ Le testeur a lu le code source public de Codex, au commit 592e0c2 (`codex-rs/login/src/auth/manager.rs`, lignes 245–246 et 3740–3757). Codex rafraîchit son jeton quand `exp` est à 5 minutes ou moins. Faute d'`exp` exploitable, il le fait quand `last_refresh` a plus de 8 jours. Il peut aussi rafraîchir après un 401 (lignes 2052–2060 et 2188–2219). La marge de 60 minutes couvre donc l'anticipation de Codex. Les tests imposent aussi de contrôler l'échéance `last_refresh` + 8 jours. L'anticipation de Claude reste inconnue, son code n'étant pas public. Les tests couvrent DM101 dans `test/isolation-preparation-dm98.test.ts`, `test/isolation-preparation-boucle.test.ts` (sous le vrai bwrap, pour les deux fournisseurs), `test/boucle/preparation-copie.test.ts` et `test/boucle/preparation-preemption.test.ts`. Ils remplacent ou retirent 86 lignes existantes, dont le montage de `dirname(agentReel)` et la marge de 5 minutes. Sur la base, 16 cas échouent comme attendu.
 
 ## 5. Réponses de Julien (3 décembre)
 
