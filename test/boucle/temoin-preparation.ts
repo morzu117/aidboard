@@ -93,10 +93,11 @@ interface Options {
   isolation?: 'bwrap' | 'off';
   vraiBwrap?: string;
   dm98?: { sansIdentifiantsClaude?: boolean; masqueImpossible?: boolean };
+  quotaClaude?: 'allowed' | 'allowed_warning' | 'rejected';
   quota?: number | number[] | null;
   quotaMax?: number;
   quotaAgeMax?: number;
-  delaiPlan?: number;
+  delaiPlan?: number | string;
   preuves?: boolean;
   depotDistinct?: boolean;
   environnementFictif?: string[];
@@ -223,7 +224,7 @@ export async function preparer(options: Options = {}) {
   const commandeGate = `touch "${marqueurGate}"; until test -f "${liberationGate}"; do sleep 0.05; done`;
   const manifeste = `project: { namespace: aid }
 phases: [plan, dev, review]
-capabilities: { dev_agent: codex, review_agent: claude }
+${options.quotaClaude ? '' : 'capabilities: { dev_agent: codex, review_agent: claude }'}
 gates: { gate: '${commandeGate}' }
 boucle:
   livraison: ${options.preuves ? 'preuves' : 'humain'}
@@ -315,7 +316,21 @@ const repondre = (id, result) => envoyer({ id, result });
 const entree = require('node:readline').createInterface({ input: process.stdin });
 entree.on('close', () => { if (resiste) setTimeout(() => process.exit(2), 15000); });
 entree.on('line', (ligne) => {
-  const { id, method, params } = JSON.parse(ligne);
+  const { id, method, params, type } = JSON.parse(ligne);
+  if (genre === 'claude' && type === 'user') {
+    envoyer({ type: 'rate_limit_event', rate_limit_info: {
+      status: ${JSON.stringify(options.quotaClaude ?? 'allowed')}, rateLimitType: 'five_hour',
+    } });
+    noter('tour', { pid });
+    const attente = setInterval(() => {
+      const texte = lire(join(${JSON.stringify(racine)}, 'reponse-' + pid));
+      if (texte === null) return;
+      clearInterval(attente);
+      envoyer({ type: 'result', subtype: 'success', result: texte });
+    }, 10);
+    attente.unref();
+    return;
+  }
   if (method === 'thread/start') {
     noter('session', { pid, sandbox: params.sandbox, approvalPolicy: params.approvalPolicy });
     repondre(id, { thread: { id: threadId } });

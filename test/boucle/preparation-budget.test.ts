@@ -55,7 +55,7 @@ test('le temps consommé avant préemption réduit la durée maximale de la tent
   await t.attendreLancement(1);
   t.avancer(75_000);
   await t.service.arreter(courant);
-  expect(t.lire().tentatives).toBe(1);
+  expect.soft(t.lire().tentatives).toBe(0);
 
   // Le temps entre deux attentes ne consomme pas de budget d'agent.
   t.avancer(4 * minute);
@@ -70,7 +70,7 @@ test('le temps consommé avant préemption réduit la durée maximale de la tent
   await t.tic();
   await expect.poll(() => t.lire().raisonArret, { timeout: 1000 }).toBe('budget_epuise');
   expect(() => process.kill(reprise.pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
-  expect(t.lire().tentatives).toBe(2);
+  expect.soft(t.lire().tentatives).toBe(1);
   expect(t.mesures()).toEqual([
     expect.objectContaining({ dureeMs: 75_000 }),
     expect.objectContaining({ dureeMs: 45_000 }),
@@ -79,7 +79,7 @@ test('le temps consommé avant préemption réduit la durée maximale de la tent
   expect(t.lancements()).toHaveLength(3);
 }, 16_000);
 
-test('trois préemptions épuisent le nombre de tentatives même s’il reste du temps', async () => {
+test('trois préemptions laissent toutes les tentatives disponibles et cumulent le temps agent', async () => {
   const t = await preparer();
   await t.service.lancer(courant);
   await t.finirPlan();
@@ -91,13 +91,14 @@ test('trois préemptions épuisent le nombre de tentatives même s’il reste du
     await t.attendreTour(preparation.pid);
     t.avancer(1000);
     await t.service.arreter(courant);
-    expect(t.lire().tentatives).toBe(numero);
+    expect.soft(t.lire()).toMatchObject({ tentatives: 0, tempsAgentMs: numero * 1000 });
     t.poserEtat('attente_go', attente);
   }
   await t.tic();
-  expect(t.lire()).toMatchObject({ raisonArret: 'budget_epuise', tentatives: 3 });
+  expect(t.lire()).toMatchObject({ raisonArret: null, tempsAgentMs: 3000 });
+  await t.attendreLancement(4);
   expect(t.mesures()).toHaveLength(3);
-  expect(t.lancements()).toHaveLength(4);
+  expect(t.lancements()).toHaveLength(5);
 }, 22_000);
 
 test('un refus de quota pendant la tentative l’arrête et ses mesures restent séparées', async () => {
@@ -129,3 +130,22 @@ test('un refus de quota pendant la tentative l’arrête et ses mesures restent 
   await t.tic();
   expect(t.lancements()).toHaveLength(2);
 });
+
+test.each([45, 'invalide'])(
+  'delais.plan à %s donne 30 minutes de préparation',
+  async (delaiPlan) => {
+    const t = await preparer({ delaiPlan });
+    await t.service.lancer(courant);
+    await t.finirPlan();
+    await t.designer();
+    expect.soft(t.lire().budgetAgentMs).toBe(30 * minute);
+    await t.tic();
+    await t.attendreLancement(1);
+    t.avancer(30 * minute - 1);
+    await t.tic();
+    expect(t.lire().raisonArret).toBeNull();
+    t.avancer(1);
+    await t.tic();
+    expect(t.lire().raisonArret).toBe('budget_epuise');
+  },
+);

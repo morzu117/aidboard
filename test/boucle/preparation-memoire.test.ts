@@ -6,6 +6,7 @@ import * as depot from '../../src/daemon/boucle/depot.js';
 import type { EtatBoucle, Tentative } from '../../src/daemon/boucle/etat.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
+import * as maintenance from '../../src/daemon/memory/maintain.js';
 import { MemoryJobs } from '../../src/daemon/memory/jobs.js';
 import { MemoryProposals, RETRO_MAX_FAILED_NIGHTS } from '../../src/daemon/memory/maintain.js';
 import { AgentManager } from '../../src/daemon/pty/manager.js';
@@ -557,3 +558,22 @@ test.each(['retro', 'maintain'] as const)(
     await t.verifierSansAgent();
   },
 );
+
+test('les tics d’attente espacent les passes mémoire de quinze minutes', async () => {
+  const planifier = vi.spyOn(maintenance, 'scheduleMaintenance');
+  const t = await preparer();
+  t.poserEtat('attente_go');
+  const passesAttente = () =>
+    planifier.mock.calls.filter(([, , pendantAttente]) => pendantAttente).map(([date]) => +date);
+
+  await t.tic();
+  const premierePasse = Date.now();
+  expect(passesAttente()).toEqual([premierePasse]);
+
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 1000);
+  expect.soft(passesAttente()).toHaveLength(1);
+
+  await t.tic();
+  expect(passesAttente().slice(-1)).toEqual([premierePasse + 15 * 60_000]);
+  expect(passesAttente()).toHaveLength(2);
+});

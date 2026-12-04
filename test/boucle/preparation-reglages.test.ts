@@ -22,8 +22,9 @@ function enregistrer(reglages: string) {
 it.each([
   ['', 80, 60],
   ['quota_max: 1', 1, 60],
-  ['quota_max: 100, quota_age_max: 1', 100, 1],
-  ['quota_age_max: 120', 80, 120],
+  ['quota_max: 100, quota_age_max: 1', 80, 1],
+  ['quota_age_max: 600', 80, 60],
+  ['quota_max: invalide, quota_age_max: invalide', 80, 60],
 ])('lit les réglages de préparation et leurs défauts (%s)', async (yaml, quotaMax, quotaAgeMax) => {
   expect(await lireReglagesBoucle(depot, enregistrer(yaml))).toMatchObject({
     preparation: { quotaMax, quotaAgeMax },
@@ -47,8 +48,8 @@ it.each([
   ['quota_age_max', '-1'],
   ['quota_age_max', '1.5'],
   ['quota_age_max', '"60"'],
-])('rejette boucle.preparation.%s = %s', async (cle, valeur) => {
-  await expect(lireReglagesBoucle(depot, enregistrer(`${cle}: ${valeur}`))).rejects.toThrow(
-    `boucle.preparation.${cle}`,
-  );
+])('un réglage invalide boucle.preparation.%s = %s reprend le défaut', async (cle, valeur) => {
+  expect(await lireReglagesBoucle(depot, enregistrer(`${cle}: ${valeur}`))).toMatchObject({
+    preparation: { quotaMax: 80, quotaAgeMax: 60 },
+  });
 });

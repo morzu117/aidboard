@@ -57,7 +57,7 @@ test.each(['GO', 'Arrêter', 'autre boucle', 'réponse', 'délai de merge'] as c
       await t.tic();
     }
     verifierSortie();
-    expect(t.lire().tentatives).toBe(1);
+    expect.soft(t.lire().tentatives).toBe(action === 'délai de merge' ? 1 : 0);
     const preemptionMs = t.mesures()[0]?.preemptionMs;
     expect(typeof preemptionMs).toBe('number');
     expect(preemptionMs).toBeGreaterThanOrEqual(0);
@@ -89,10 +89,18 @@ test('le GO envoie SIGTERM puis SIGKILL après trois secondes à un agent récal
 
   const tempsReel = () => performance.timeOrigin + performance.now();
   const agentId = t.idAgent(preparation.pid);
+  const signaux = vi.spyOn(process, 'kill');
   const debut = tempsReel();
   await t.service.go(courant);
   const sortie = t.sorties.get(agentId);
   expect(sortie?.signal).toBe('SIGKILL');
+  expect
+    .soft(
+      signaux.mock.calls.filter(
+        ([pid, signal]) => pid === -preparation.pid && signal === 'SIGKILL',
+      ),
+    )
+    .toHaveLength(1);
   const dev = await t.attendreLancement(2);
   expect(dev.precedentsVivants).not.toContain(preparation.pid);
   const term = t.traces().find((trace) => trace.type === 'term' && trace.pid === preparation.pid);
@@ -109,5 +117,69 @@ test('le GO envoie SIGTERM puis SIGKILL après trois secondes à un agent récal
   expect(preemptionMs).toBeGreaterThanOrEqual(2900);
   expect(preemptionMs).toBeLessThan(5000);
   expect(Math.abs(Number(preemptionMs) - (sortie.instant - debut))).toBeLessThan(250);
-  expect(t.lire().tentatives).toBe(1);
+  expect(t.lire().tentatives).toBe(0);
+}, 12_000);
+
+test('sans close, le GO repart dans les deux secondes après SIGKILL et journalise l’écart', async () => {
+  const t = await preparer();
+  await t.service.lancer(courant);
+  await t.finirPlan();
+  t.resister();
+  await t.designer();
+  await t.tic();
+  const preparation = await t.attendreLancement(1);
+  await t.attendreTour(preparation.pid);
+  t.nePlusResister();
+
+  const tuer = process.kill.bind(process);
+  let instantKill: number | undefined;
+  const signaux = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (pid === -preparation.pid && signal === 'SIGKILL') {
+      instantKill ??= performance.now();
+      return true;
+    }
+    return tuer(pid, signal);
+  });
+  const journal = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const arreter = AgentManager.prototype.arreterPreparation;
+  let finArret: number | undefined;
+  vi.spyOn(AgentManager.prototype, 'arreterPreparation').mockImplementation(async function (
+    this: AgentManager,
+    id,
+  ) {
+    await arreter.call(this, id);
+    finArret = performance.now();
+  });
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let goTermine = false;
+  const go = t.service.go(courant).then(() => {
+    goTermine = true;
+  });
+  const resultat = Promise.allSettled([go]);
+  try {
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(instantKill).toBeDefined();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect.soft(finArret).toBeDefined();
+    if (finArret !== undefined) {
+      expect(finArret - instantKill!).toBeLessThanOrEqual(2000);
+      vi.useRealTimers();
+      await expect.poll(() => goTermine, { timeout: 2000 }).toBe(true);
+    }
+    expect(t.sorties.has(t.idAgent(preparation.pid))).toBe(false);
+    expect
+      .soft(journal.mock.calls.flat().map(String).join('\n'))
+      .toMatch(
+        /(?:préparation|SIGKILL).*(?:délai|close|sortie|2000)|(?:délai|close|sortie).*(?:préparation|SIGKILL)/i,
+      );
+  } finally {
+    vi.useRealTimers();
+    signaux.mockRestore();
+    // Le faux processus reste vivant jusqu’ici pour garder son flux ouvert.
+    tuer(-preparation.pid, 'SIGKILL');
+    await resultat;
+  }
+  expect(await resultat).toEqual([{ status: 'fulfilled', value: undefined }]);
+  await t.attendreLancement(2);
 }, 12_000);
