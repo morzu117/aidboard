@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -39,22 +40,34 @@ async function cliquer(bouton: Locator) {
   await bouton.click();
 }
 
-function installerFauxAgent(dossier: string) {
+function installerFauxAgent(dossier: string, bin: string) {
   const fichier = new URL('../test/fixtures/faux-agent-scenario-boucle.mjs', import.meta.url);
-  const source = readFileSync(fichier, 'utf8');
-  const agent = join(dossier, 'agent.mjs');
+  const source = `#!${process.execPath}\n${readFileSync(fichier, 'utf8')}`;
+  const agent = join(bin, 'agent.mjs');
   writeFileSync(
     agent,
     source
       .replace('process.env.HOME !== dossier', "process.env.HOME !== join(dossier, 'home')")
-      .replace("'processus-agents'", "'home/.cache/processus-agents'")
-      .replace("'agents.jsonl'", "'home/.cache/agents.jsonl'")
+      .replace(
+        'const [dossier, fournisseur, ...args] = process.argv.slice(2);',
+        `const dossier = ${JSON.stringify(dossier)};
+const fournisseur = process.argv[1].split('/').at(-1);
+const args = process.argv.slice(2);`,
+      )
+      .replace("readFileSync(join(dossier, 'scenario'), 'utf8')", "'nominal'")
+      .replace(
+        "appendFileSync(join(dossier, 'processus-agents')",
+        `const cache = join(process.env.HOME, '.cache');
+mkdirSync(cache, { recursive: true });
+appendFileSync(join(cache, 'processus-agents')`,
+      )
+      .replace("join(dossier, 'agents.jsonl')", "join(cache, 'agents.jsonl')")
       .replace(
         'async function jouer(texte) {',
         `async function jouer(texte) {
   if (texte.startsWith('Prépare un brouillon de plan')) {
-    appendFileSync(join(dossier, 'home/.cache/preparations'), 'tour\\n');
-    while (!existsSync(join(dossier, 'fin-preparation'))) await attendre(25);
+    appendFileSync(join(cache, 'preparations'), 'tour\\n');
+    while (!existsSync(join(${JSON.stringify(bin)}, 'fin-preparation'))) await attendre(25);
     return ${JSON.stringify(brouillon)};
   }
   if (/^Sujet : aid\\/sujet-b$/m.test(texte)) {
@@ -70,13 +83,10 @@ function installerFauxAgent(dossier: string) {
         rateLimits: { primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 2000000000 } },
       } });`,
       ),
+    { mode: 0o700 },
   );
   for (const fournisseur of ['codex', 'claude']) {
-    writeFileSync(
-      join(dossier, fournisseur),
-      `#!/bin/sh\nexec "${process.execPath}" "${agent}" "${dossier}" "${fournisseur}" "$@"\n`,
-      { mode: 0o700 },
-    );
+    symlinkSync(agent, join(bin, fournisseur));
   }
 }
 
@@ -112,6 +122,7 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
   const aidHome = join(dossier, 'daemon');
   const tmp = join(dossier, 'tmp');
   const cache = join(home, '.cache');
+  const bin = join(dossier, 'bin');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
@@ -119,7 +130,7 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     TMPDIR: tmp,
     XDG_CONFIG_HOME: home,
     XDG_CACHE_HOME: cache,
-    PATH: [dossier, process.env.PATH].join(delimiter),
+    PATH: [bin, process.env.PATH].join(delimiter),
     AID_NO_BROWSER: '1',
     SHELL: '/bin/sh',
   };
@@ -129,13 +140,20 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
   const contexte = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   let daemon: ReturnType<typeof spawn> | undefined;
   try {
-    for (const chemin of [home, aidHome, tmp, cache]) mkdirSync(chemin);
+    const codex = join(home, '.codex');
+    for (const chemin of [home, aidHome, tmp, cache, bin, codex]) mkdirSync(chemin);
+    const encoder = (valeur: object) => Buffer.from(JSON.stringify(valeur)).toString('base64url');
+    const exp = Math.floor(Date.now() / 1_000) + 86_400;
+    const jetonFictif = [encoder({ alg: 'none' }), encoder({ exp }), ''].join('.');
+    writeFileSync(
+      join(codex, 'auth.json'),
+      JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: jetonFictif } }),
+    );
     writeFileSync(
       join(aidHome, 'config.yaml'),
       `port: ${port}\nagents:\n  transport: stream\n  isolation: bwrap\nmemory:\n  embeddings:\n    provider: off\nstructural:\n  engine: off\n`,
     );
-    writeFileSync(join(dossier, 'scenario'), 'nominal');
-    installerFauxAgent(dossier);
+    installerFauxAgent(dossier, bin);
     const { clone: depot, origin } = makeOriginAndClone(dossier, { name: 'source-fictive' });
     sh(depot, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
     commitFile(
@@ -215,7 +233,7 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     await expect(phase).toHaveText('En attente du GO');
     await expect(vuePreparation).toContainText('Sujet B');
     await expect(vuePreparation).toContainText(/en cours/i);
-    await expect.poll(() => existsSync(tours) && readFileSync(tours, 'utf8')).toBe('tour\n');
+    expect(existsSync(tours)).toBe(false);
     await capturerBoutons(page, 'boucle-preparation-en-cours', vuePreparation);
     await cliquer(go);
     await expect.poll(() => boucle(sujetA)).toMatchObject({ phase: 'dev' });
@@ -235,8 +253,8 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     await expect(phase).toHaveText('Arrêtée');
     await cliquer(lancer);
     await expect(phase).toHaveText('En attente du GO');
-    await expect.poll(() => readFileSync(tours, 'utf8')).toBe('tour\ntour\n');
-    writeFileSync(join(dossier, 'fin-preparation'), '');
+    await expect.poll(preparation).toMatchObject({ enCours: true, tentatives: 2 });
+    writeFileSync(join(bin, 'fin-preparation'), '');
     await expect.poll(preparation).toMatchObject({
       sujetId: sujetB,
       enCours: false,
@@ -245,6 +263,7 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
       dernierePreemptionMs: preemption,
     });
     await expect(vuePreparation).toContainText(brouillon);
+    expect(existsSync(tours)).toBe(false);
     await expect(go).toBeEnabled();
     await capturerBoutons(page, 'boucle-preparation-brouillon', vuePreparation);
     await cliquer(go);

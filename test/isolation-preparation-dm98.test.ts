@@ -178,6 +178,8 @@ test.each([{ OPENAI_API_KEY: 'cle-fictive' }, { auth_mode: 'apikey' }])(
 
 test('diffère un jeton proche de l’expiration et reprend au tic suivant après rafraîchissement', async () => {
   const t = await ouvrirPreparation();
+  const invocationsBwrap = () => t.traces().filter(({ type }) => type === 'bwrap').length;
+  const avantPreparation = invocationsBwrap();
   // Sur les 30 minutes prévues, il reste 10 minutes d’agent et 5 minutes de marge.
   t.db.prepare('UPDATE boucle_preparation SET temps_agent_ms = ?').run(20 * minute);
   const ecrireExpiration = (delai: number) =>
@@ -185,7 +187,7 @@ test('diffère un jeton proche de l’expiration et reprend au tic suivant aprè
   ecrireExpiration(14);
   await t.tic();
   expect.soft(t.lire()).toMatchObject({ raisonArret: 'jeton_proche_expiration', tentatives: 0 });
-  expect.soft(t.traces().filter(({ type }) => type === 'bwrap')).toHaveLength(1);
+  expect.soft(invocationsBwrap() - avantPreparation).toBe(0);
 
   ecrireExpiration(16);
   await t.tic();
@@ -203,11 +205,13 @@ test.each([
   ],
 ])('diffère la préparation si l’expiration est inconnue (%s)', async (_cas, contenu) => {
   const t = await ouvrirPreparation();
+  const invocationsBwrap = () => t.traces().filter(({ type }) => type === 'bwrap').length;
+  const avantPreparation = invocationsBwrap();
   if (contenu === null) fs.rmSync(t.auth);
   else fs.writeFileSync(t.auth, contenu);
   await t.tic();
   expect.soft(t.lire()).toMatchObject({ raisonArret: 'jeton_expiration_inconnue', tentatives: 0 });
-  expect(t.traces().filter(({ type }) => type === 'bwrap')).toHaveLength(1);
+  expect(invocationsBwrap() - avantPreparation).toBe(0);
 });
 
 test('accepte auth.json en mode abonnement', async () => {
