@@ -1,18 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { delimiter, join, sep } from 'node:path';
+import { delimiter, dirname, join, sep } from 'node:path';
 import { expect, onTestFinished, vi } from 'vitest';
 import * as depot from '../../src/daemon/boucle/depot.js';
 import type { EtatBoucle, Tentative } from '../../src/daemon/boucle/etat.js';
+import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { seedTopic, startTestDaemon } from '../helpers/daemon.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
@@ -25,6 +29,48 @@ export const minute = 60_000;
 export const brouillon = '# Ébauche\n\nPréparer une note fictive.';
 const plan = '# Plan\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```';
 const masques = ['.config/swarph', 'swarph_state'];
+export function authCodex(expirationMs: number) {
+  const encoder = (valeur: object) => Buffer.from(JSON.stringify(valeur)).toString('base64url');
+  const expiration = encoder({ exp: Math.floor(expirationMs / 1000) });
+  return {
+    auth_mode: 'chatgpt',
+    tokens: { access_token: `${encoder({ alg: 'HS256' })}.${expiration}.signature-fictive` },
+  };
+}
+
+const sonderSecrets = String.raw`
+const secretLisible = (copie, identifiants, codeLectureSeule) => {
+  const { basename, resolve, sep } = require('node:path');
+  const racine = resolve(sep);
+  const exclus = [copie, ...codeLectureSeule];
+  const visite = new Set();
+  const ressembleAUnSecret = /(?:\.env$|token|credential|^id_|\.pem$|^auth\.json$)/i;
+  const estExclu = (chemin) => exclus.some(
+    (dossier) => chemin === dossier || chemin.startsWith(dossier + sep),
+  );
+  const parcourir = (chemin) => {
+    if (estExclu(chemin)) return false;
+    try {
+      const reel = fs.realpathSync(chemin);
+      const statut = fs.statSync(chemin);
+      if (statut.isFile() && !identifiants.includes(chemin) &&
+          (ressembleAUnSecret.test(basename(chemin)) ||
+           (!estExclu(reel) && ressembleAUnSecret.test(basename(reel))))) {
+        fs.accessSync(chemin, fs.constants.R_OK);
+        return true;
+      }
+      if (!statut.isDirectory() || estExclu(reel) || visite.has(reel)) return false;
+      visite.add(reel);
+      return fs.readdirSync(chemin).some((nom) => parcourir(join(chemin, nom)));
+    } catch (erreur) {
+      if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ELOOP', 'ESRCH'].includes(erreur.code)) return false;
+      throw erreur;
+    }
+  };
+  // Vérifie aussi le nom d’un lien, même si sa destination a déjà été parcourue.
+  return parcourir(racine);
+};
+`;
 
 type Lancement = {
   genre: string;
@@ -38,7 +84,7 @@ type Lancement = {
 
 type Trace =
   | { type: 'lancement'; donnees: Lancement }
-  | { type: 'bwrap'; argv: string[] }
+  | { type: 'bwrap'; argv: string[]; commande: string[] }
   | { type: 'session'; pid: number; sandbox: string; approvalPolicy: string }
   | { type: 'tour'; pid: number }
   | { type: 'term'; pid: number; instant: number };
@@ -46,6 +92,7 @@ type Trace =
 interface Options {
   isolation?: 'bwrap' | 'off';
   vraiBwrap?: string;
+  dm98?: { sansIdentifiantsClaude?: boolean; masqueImpossible?: boolean };
   quota?: number | number[] | null;
   quotaMax?: number;
   quotaAgeMax?: number;
@@ -65,6 +112,8 @@ export async function preparer(options: Options = {}) {
   const racine = mkdtempSync(join(parent, 'aid-preparation-'));
   const home = join(racine, 'home');
   mkdirSync(home);
+  // Le vrai bac peut placer la fixture sous le dépôt, dont le package est ESM.
+  writeFileSync(join(racine, 'package.json'), '{"type":"commonjs"}');
   vi.stubEnv('HOME', home);
   vi.stubEnv('AID_HOME', join(racine, 'aid'));
   for (const nom of Object.keys(process.env)) {
@@ -72,8 +121,10 @@ export async function preparer(options: Options = {}) {
   }
   for (const nom of options.environnementFictif ?? []) vi.stubEnv(nom, randomUUID());
   let nettoyer = async () => {};
+  let fermerSocket = () => {};
   onTestFinished(async () => {
     try {
+      fermerSocket();
       await nettoyer();
     } finally {
       vi.restoreAllMocks();
@@ -94,6 +145,79 @@ export async function preparer(options: Options = {}) {
     mkdirSync(dossier, { recursive: true });
     writeFileSync(join(dossier, 'temoin.peer_token'), jeton, { mode: 0o600 });
   }
+  const chemins = {
+    proxySocket: join(racine, 'proxy', 'socket'),
+    inboxLog: join(racine, 'inbox.log'),
+    cellFile: join(racine, 'cell.yaml'),
+    temoinExterieur: join(racine, 'temoin-exterieur.env'),
+    configSwarph: join(racine, 'xdg', 'swarph'),
+    etatSwarph: join(racine, 'etat-swarph'),
+  };
+  const configMcp = '[mcp_servers.temoin]\ncommand = "/bin/false"';
+  const agentReel = options.dm98 ? join(home, 'paquet-agent', 'codex.cjs') : join(bin, 'codex');
+  const node = options.dm98 && !options.vraiBwrap ? join(home, 'bin', 'node') : process.execPath;
+  // Destinations de code et de certificats publics prévues par la liste blanche de DM98.
+  const codeLectureSeule = [
+    join(sep, 'usr'),
+    node,
+    dirname(agentReel),
+    join(sep, 'etc', 'ssl', 'certs'),
+    join(sep, 'etc', 'ssl', 'cert.pem'),
+    join(sep, 'etc', 'pki', 'ca-trust', 'extracted'),
+    join(sep, 'etc', 'pki', 'tls', 'certs'),
+  ];
+  const agent = join(bin, 'codex');
+  const auth = join(home, '.codex', 'auth.json');
+  const authClaude = join(home, '.claude', '.credentials.json');
+  const expiration = Date.now() + 24 * 60 * minute;
+  const authAbonnement = JSON.stringify(authCodex(expiration));
+  const identifiantsClaude = JSON.stringify({
+    claudeAiOauth: { accessToken: 'abonnement-fictif', expiresAt: expiration },
+  });
+  mkdirSync(dirname(auth), { recursive: true });
+  writeFileSync(auth, authAbonnement);
+  if (options.dm98) {
+    for (const relatif of [
+      '.aws',
+      '.cache',
+      '.npm',
+      '.claude/sessions',
+      '.claude/projects',
+      '.codex/sessions',
+      '.codex/archived_sessions',
+    ]) {
+      mkdirSync(join(home, relatif), { recursive: true });
+    }
+    for (const relatif of ['.aws/temoin', '.cache/temoin', '.claude/projects/temoin']) {
+      writeFileSync(join(home, relatif), 'témoin');
+    }
+    writeFileSync(join(home, '.codex', 'config.toml'), configMcp);
+    if (!options.dm98.sansIdentifiantsClaude) writeFileSync(authClaude, identifiantsClaude);
+    mkdirSync(dirname(agentReel), { recursive: true });
+    writeFileSync(join(dirname(agentReel), 'module-temoin.cjs'), 'module.exports = true;');
+    mkdirSync(dirname(chemins.proxySocket));
+    mkdirSync(chemins.configSwarph, { recursive: true });
+    mkdirSync(chemins.etatSwarph);
+    writeFileSync(chemins.inboxLog, 'témoin');
+    writeFileSync(chemins.cellFile, 'témoin');
+    writeFileSync(chemins.temoinExterieur, 'témoin');
+    vi.stubEnv('XDG_CONFIG_HOME', dirname(chemins.configSwarph));
+    vi.stubEnv('SWARPH_STATE', chemins.etatSwarph);
+    const socket = createServer();
+    const adresse = options.dm98.masqueImpossible
+      ? join(chemins.etatSwarph, 'socket')
+      : chemins.proxySocket;
+    if (options.dm98.masqueImpossible) vi.stubEnv('SWARPH_STATE', adresse);
+    await new Promise<void>((resoudre, rejeter) => {
+      socket.once('error', rejeter);
+      socket.listen(adresse, resoudre);
+    });
+    fermerSocket = () => socket.close();
+    if (node !== process.execPath) {
+      mkdirSync(dirname(node));
+      copyFileSync(process.execPath, node);
+    }
+  }
   const marqueurGate = join(racine, 'gate-demarre');
   const liberationGate = join(racine, 'gate-libre');
   const commandeGate = `touch "${marqueurGate}"; until test -f "${liberationGate}"; do sleep 0.05; done`;
@@ -108,6 +232,13 @@ boucle:
 `;
   commitFile(clone, 'agent.yml', manifeste);
   commitFile(clone, 'marqueur-base', options.depotDistinct ? 'Autre dépôt.' : contenuBase);
+  if (options.dm98) {
+    mkdirSync(join(clone, '.claude'));
+    mkdirSync(join(clone, '.codex'));
+    commitFile(clone, '.claude/settings.json', '{}');
+    commitFile(clone, '.codex/config.toml', configMcp);
+    commitFile(clone, '.mcp.json', '{"mcpServers":{"temoin":{"command":"/bin/false"}}}');
+  }
   sh(clone, 'push', '-q', 'origin', 'main');
   const worktree = join(racine, 'courant');
   const worktreeAutre = join(racine, 'autre');
@@ -147,7 +278,7 @@ boucle:
     vi.stubEnv('PATH', poserTemoinGitBoucle(racine, clone, undefined, chemin).chemin);
   }
 
-  const faux = (genre: string) => `#!${process.execPath}
+  const faux = (genre: string, portDaemon: number) => `#!${node}
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { performance } = require('node:perf_hooks');
@@ -160,6 +291,7 @@ const noter = (type, champs) => {
   if (!vraiBwrap) fs.appendFileSync(journal, JSON.stringify({ type, ...champs }) + '\\n');
 };
 const lire = (fichier) => { try { return fs.readFileSync(fichier, 'utf8'); } catch { return null; } };
+${options.dm98 && options.vraiBwrap ? sonderSecrets : ''}
 const vivant = (pid) => {
   try { process.kill(pid, 0); return true; } catch (erreur) { return erreur.code !== 'ESRCH'; }
 };
@@ -196,9 +328,53 @@ entree.on('line', (ligne) => {
     repondre(id, { turn: { id: turnId } });
     noter('tour', { pid });
     const commande = join(${JSON.stringify(racine)}, 'reponse-' + pid);
-    const attente = setInterval(() => {
+    const attente = setInterval(async () => {
       const jetonLisible = vraiBwrap && Boolean(lire(${JSON.stringify(join(home, '.config/swarph/temoin.peer_token'))}));
-      const texte = vraiBwrap ? (jetonLisible ? '# Jeton lisible' : '# Jeton masqué') : lire(commande);
+      const preparationDm98 = ${Boolean(options.dm98)} && vraiBwrap &&
+        process.cwd() !== ${JSON.stringify(worktree)};
+      const verifierBac = async () => {
+        const home = process.env.HOME;
+        let cacheAccessible = false;
+        try {
+          fs.mkdirSync(join(home, '.cache'), { recursive: true });
+          fs.writeFileSync(join(home, '.cache', 'ecriture-temoin'), 'témoin');
+          cacheAccessible = true;
+        } catch {}
+        const identifiants = [join(home, '.codex', 'auth.json'), join(home, '.claude', '.credentials.json')];
+        const identifiantsAttendus = ${JSON.stringify([authAbonnement, identifiantsClaude])};
+        const identifiantsLisibles = identifiants.map(
+          (chemin, index) => lire(chemin) === identifiantsAttendus[index],
+        );
+        const identifiantsInscriptibles = identifiants.map((chemin) => {
+          try {
+            fs.appendFileSync(chemin, 'écriture témoin', { flag: 'r+' });
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        const statutApi = await fetch('http://127.0.0.1:' + ${portDaemon} + '/api/boucle/preparation', {
+          signal: AbortSignal.timeout(2000),
+        }).then((reponse) => reponse.status, () => null);
+        return JSON.stringify({
+          paquetAgentLisible: require('./module-temoin.cjs'),
+          exterieur: lire(${JSON.stringify(chemins.temoinExterieur)}),
+          identifiantsLisibles,
+          identifiantsInscriptibles,
+          secretExterieurLisible: secretLisible(process.cwd(), identifiants, ${JSON.stringify(codeLectureSeule)}),
+          statutApi,
+          aws: lire(join(home, '.aws', 'temoin')),
+          cache: lire(join(home, '.cache', 'temoin')),
+          cacheAccessible,
+          mcpUtilisateur: lire(join(home, '.codex', 'config.toml')),
+          mcpDepot: lire('.codex/config.toml'),
+          mcpJson: lire('.mcp.json'),
+          socketVisible: fs.existsSync(${JSON.stringify(chemins.proxySocket)}),
+          inbox: lire(${JSON.stringify(chemins.inboxLog)}) || null,
+        });
+      };
+      if (preparationDm98) clearInterval(attente);
+      const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (jetonLisible ? '# Jeton lisible' : '# Jeton masqué') : lire(commande);
       if (texte === null) return;
       clearInterval(attente);
       envoyer({ method: 'item/completed', params: {
@@ -218,9 +394,6 @@ entree.on('line', (ligne) => {
   if (id !== undefined) repondre(id, { data: [] });
 });
 `;
-  for (const genre of ['claude', 'codex']) {
-    writeFileSync(join(bin, genre), faux(genre), { mode: 0o700 });
-  }
   if (!options.vraiBwrap) {
     const relever = join(bin, 'relever-bwrap');
     writeFileSync(
@@ -228,7 +401,7 @@ entree.on('line', (ligne) => {
       `#!${process.execPath}
 const argv = process.argv.slice(2);
 require('node:fs').appendFileSync(${JSON.stringify(journal)}, JSON.stringify({ type: 'bwrap',
-  argv: argv.slice(0, argv.indexOf('--')) }) + '\\n');
+  argv: argv.slice(0, argv.indexOf('--')), commande: argv.slice(argv.indexOf('--') + 1) }) + '\\n');
 `,
       { mode: 0o700 },
     );
@@ -276,10 +449,25 @@ exec "$@"
     return traiter.call(this, id, evenement, reponse);
   });
   const daemon = await startTestDaemon(join(racine, 'aid'), {
-    config: { agents: { isolation: options.isolation ?? 'bwrap' } },
+    config: {
+      agents: { isolation: options.isolation ?? 'bwrap' },
+      ...(options.dm98 && {
+        mesh: {
+          ...DEFAULT_CONFIG.mesh,
+          proxySocket: chemins.proxySocket,
+          inboxLog: chemins.inboxLog,
+          cellFile: chemins.cellFile,
+        },
+      }),
+    },
     sondeBwrap: { platform: 'linux' },
   }).finally(() => vi.unstubAllGlobals());
   const { d, db, headers } = daemon;
+  for (const genre of ['claude', 'codex']) {
+    const cheminAgent = genre === 'codex' ? agentReel : join(bin, genre);
+    writeFileSync(cheminAgent, faux(genre, d.port), { mode: 0o700 });
+    if (cheminAgent !== join(bin, genre)) symlinkSync(cheminAgent, join(bin, genre));
+  }
   const traces = (): Trace[] =>
     readFileSync(journal, 'utf8')
       .split('\n')
@@ -395,6 +583,15 @@ exec "$@"
   }
   return {
     db,
+    home,
+    chemins,
+    agentReel,
+    agent,
+    node,
+    auth,
+    authClaude,
+    authAbonnement,
+    identifiantsClaude,
     service,
     designer,
     tic,
