@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import {
   existsSync,
   mkdirSync,
@@ -12,6 +13,11 @@ import { delimiter, dirname, join } from 'node:path';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { startTestDaemon } from '../helpers/daemon.js';
 import { courant, preparer } from './temoin-preparation.js';
+
+vi.mock('node:fs', async (importer) => {
+  const reel = await importer<typeof fs>();
+  return { ...reel, lstatSync: vi.fn(reel.lstatSync) };
+});
 
 async function ouvrirAttente() {
   const t = await preparer();
@@ -154,6 +160,48 @@ test('le démarrage du daemon supprime les copies de préparation orphelines', a
   try {
     expect(existsSync(orpheline)).toBe(false);
     expect(existsSync(voisine)).toBe(true);
+  } finally {
+    await d.stop();
+  }
+});
+
+test('le démarrage conserve un lien et une copie d’un autre uid, et retire une copie au PID courant', async () => {
+  const dossier = mkdtempSync(join(tmpdir(), 'aid-test-proprietaires-'));
+  onTestFinished(() => {
+    vi.mocked(fs.lstatSync).mockReset();
+    vi.unstubAllEnvs();
+    rmSync(dossier, { recursive: true, force: true });
+  });
+  const temporaire = join(dossier, 'temporaire');
+  mkdirSync(temporaire);
+  const cible = join(dossier, 'cible');
+  mkdirSync(cible);
+  const temoin = join(cible, 'base.tar');
+  writeFileSync(temoin, 'archive témoin');
+  const lien = join(temporaire, 'aid-preparation-abcdef');
+  symlinkSync(cible, lien);
+  const autreUid = mkdtempSync(join(temporaire, 'aid-preparation-'));
+  const archiveAutre = join(autreUid, 'base.tar');
+  writeFileSync(archiveAutre, 'archive d’un autre propriétaire');
+  const copieCourante = mkdtempSync(join(temporaire, `aid-preparation-${process.pid}-`));
+  mkdirSync(join(copieCourante, 'base'));
+  const { lstatSync: lstatReel } = await vi.importActual<typeof fs>('node:fs');
+  vi.mocked(fs.lstatSync).mockImplementation((...args: Parameters<typeof fs.lstatSync>) => {
+    const statut = lstatReel(...args);
+    if (args[0] === autreUid && statut) {
+      statut.uid = typeof statut.uid === 'bigint' ? statut.uid + 1n : statut.uid + 1;
+    }
+    return statut;
+  });
+  expect(fs.lstatSync(autreUid).uid).not.toBe(process.getuid!());
+  vi.stubEnv('TMPDIR', temporaire);
+
+  const { d } = await startTestDaemon(join(dossier, 'aid'));
+  try {
+    expect.soft(fs.lstatSync(lien).isSymbolicLink()).toBe(true);
+    expect.soft(readFileSync(temoin, 'utf8')).toBe('archive témoin');
+    expect.soft(existsSync(archiveAutre)).toBe(true);
+    expect(existsSync(copieCourante)).toBe(false);
   } finally {
     await d.stop();
   }

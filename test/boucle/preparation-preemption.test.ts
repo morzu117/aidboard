@@ -1,3 +1,4 @@
+import { ChildProcess } from 'node:child_process';
 import { expect, test, vi } from 'vitest';
 import * as depot from '../../src/daemon/boucle/depot.js';
 import { AgentManager } from '../../src/daemon/pty/manager.js';
@@ -183,3 +184,57 @@ test('sans close, le GO repart dans les deux secondes après SIGKILL et journali
   expect(await resultat).toEqual([{ status: 'fulfilled', value: undefined }]);
   await t.attendreLancement(2);
 }, 12_000);
+
+test('le tic suivant attend le close du groupe non récolté après SIGKILL', async () => {
+  const t = await preparer();
+  await t.service.lancer(courant);
+  await t.finirPlan();
+  t.resister();
+  await t.designer();
+  await t.tic();
+  const preparation = await t.attendreLancement(1);
+  await t.attendreTour(preparation.pid);
+  t.nePlusResister();
+
+  const emettre = ChildProcess.prototype.emit;
+  let livrerClose: (() => void) | undefined;
+  const differer = vi.spyOn(ChildProcess.prototype, 'emit').mockImplementation(function (
+    this: ChildProcess,
+    evenement: string | symbol,
+    ...args: unknown[]
+  ) {
+    if (this.pid === preparation.pid && evenement === 'close') {
+      livrerClose = () => {
+        Reflect.apply(emettre, this, [evenement, ...args]);
+      };
+      return true;
+    }
+    return Reflect.apply(emettre, this, [evenement, ...args]);
+  });
+  const signaux = vi.spyOn(process, 'kill');
+  const lancements = vi.spyOn(AgentManager.prototype, 'lancerPreparation');
+  try {
+    await t.designer(autre);
+    expect(livrerClose).toBeDefined();
+    expect(signaux).toHaveBeenCalledWith(-preparation.pid, 'SIGKILL');
+
+    await t.tic();
+    expect.soft(t.lire()).toMatchObject({ raisonArret: 'preparation_non_recoltee', tentatives: 0 });
+    expect.soft(lancements).not.toHaveBeenCalled();
+
+    livrerClose!();
+    livrerClose = undefined;
+    await t.tic();
+    await t.attendreLancement(2);
+    expect(lancements).toHaveBeenCalledTimes(1);
+    expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
+    expect(
+      signaux.mock.calls.filter(
+        ([pid, signal]) => pid === -preparation.pid && signal === 'SIGKILL',
+      ),
+    ).toHaveLength(1);
+  } finally {
+    differer.mockRestore();
+    livrerClose?.();
+  }
+}, 15_000);

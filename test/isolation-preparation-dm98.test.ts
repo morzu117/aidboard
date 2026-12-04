@@ -8,8 +8,11 @@ import { AgentManager } from '../src/daemon/pty/manager.js';
 import { authCodex, courant, minute, preparer } from './boucle/temoin-preparation.js';
 import { preparerSujet, utiliserBac } from './isolation-acceptation-temoins.js';
 
-async function ouvrirPreparation(dm98: NonNullable<Parameters<typeof preparer>[0]>['dm98'] = {}) {
-  const t = await preparer({ dm98 });
+async function ouvrirPreparation(
+  dm98: NonNullable<Parameters<typeof preparer>[0]>['dm98'] = {},
+  genre: 'codex' | 'claude' = 'codex',
+) {
+  const t = await preparer({ dm98, quotaClaude: genre === 'claude' ? 'allowed' : undefined });
   await t.service.lancer(courant);
   await t.finirPlan();
   await t.designer();
@@ -32,13 +35,19 @@ async function releverPreparation(t: Awaited<ReturnType<typeof ouvrirPreparation
   return { lancement, trace, montages };
 }
 
-test.each([true, false])(
-  'HOME tmpfs et identifiants en lecture seule (fichier Claude présent = %s)',
-  async (presents) => {
-    const t = await ouvrirPreparation({ sansIdentifiantsClaude: !presents });
+test.each([
+  ['codex', true],
+  ['codex', false],
+  ['claude', true],
+] as const)(
+  'HOME tmpfs et identifiant %s seul en lecture seule (fichier Claude présent = %s)',
+  async (genre, presents) => {
+    const t = await ouvrirPreparation({ sansIdentifiantsClaude: !presents }, genre);
+    const agentReel = genre === 'codex' ? t.agentReel : t.agentClaudeReel;
+    const paquet = dirname(agentReel);
     const { lancement, trace, montages } = await releverPreparation(t);
     const sousHome = (chemin: string) => chemin === t.home || chemin.startsWith(t.home + sep);
-    const attendus = presents ? [t.authClaude, t.auth] : [t.auth];
+    const attendus = [genre === 'codex' ? t.auth : t.authClaude];
     const indexHome = trace.argv.findIndex(
       (arg, index) => arg === '--tmpfs' && trace.argv[index + 1] === t.home,
     );
@@ -47,7 +56,8 @@ test.each([true, false])(
       ({ source, cible }) => sousHome(source) || sousHome(cible),
     );
     const supportAgent = (source: string, cible: string) =>
-      source === cible && [t.agentReel, dirname(t.agentReel), t.node, t.agent].includes(source);
+      source === cible &&
+      [agentReel, paquet, t.node, join(dirname(t.agent), genre)].includes(source);
     expect
       .soft(
         montagesHome
@@ -95,14 +105,14 @@ test.each([true, false])(
         dansArbre(lancement.cwd);
       expect.soft(autorise, `Montage hors liste blanche vers ${cible}`).toBe(true);
     }
-    for (const executable of [t.agentReel, t.node]) {
+    for (const executable of [agentReel, t.node]) {
       expect
         .soft(
           montages.some(
             ({ option, source, cible }) =>
               option === '--ro-bind' &&
               source === cible &&
-              (executable !== t.agentReel || source === dirname(executable)) &&
+              (executable !== agentReel || source === paquet) &&
               (source === executable || executable.startsWith(source + sep)) &&
               sousHome(source),
           ),
@@ -176,25 +186,39 @@ test.each([{ OPENAI_API_KEY: 'cle-fictive' }, { auth_mode: 'apikey' }])(
   },
 );
 
-test('diffère un jeton proche de l’expiration et reprend au tic suivant après rafraîchissement', async () => {
-  const t = await ouvrirPreparation();
-  const invocationsBwrap = () => t.traces().filter(({ type }) => type === 'bwrap').length;
-  const avantPreparation = invocationsBwrap();
-  // Sur les 30 minutes prévues, il reste 10 minutes d’agent et 5 minutes de marge.
-  t.db.prepare('UPDATE boucle_preparation SET temps_agent_ms = ?').run(20 * minute);
-  const ecrireExpiration = (delai: number) =>
-    fs.writeFileSync(t.auth, JSON.stringify(authCodex(t.heure() + delai * minute)));
-  ecrireExpiration(14);
-  await t.tic();
-  expect.soft(t.lire()).toMatchObject({ raisonArret: 'jeton_proche_expiration', tentatives: 0 });
-  expect.soft(invocationsBwrap() - avantPreparation).toBe(0);
+test.each(['codex', 'claude'] as const)(
+  'diffère un jeton %s proche de l’expiration et reprend après rafraîchissement',
+  async (genre) => {
+    const t = await ouvrirPreparation({}, genre);
+    const invocationsBwrap = () => t.traces().filter(({ type }) => type === 'bwrap').length;
+    const avantPreparation = invocationsBwrap();
+    // Sur les 30 minutes prévues, il reste 10 minutes d’agent et 60 minutes de marge.
+    t.db.prepare('UPDATE boucle_preparation SET temps_agent_ms = ?').run(20 * minute);
+    const ecrireExpiration = (delai: number) => {
+      const expiration = t.heure() + delai * minute;
+      if (genre === 'codex') {
+        fs.writeFileSync(t.auth, JSON.stringify(authCodex(expiration)));
+      } else {
+        fs.writeFileSync(
+          t.authClaude,
+          JSON.stringify({
+            claudeAiOauth: { accessToken: 'abonnement-fictif', expiresAt: expiration },
+          }),
+        );
+      }
+    };
+    ecrireExpiration(69);
+    await t.tic();
+    expect.soft(t.lire()).toMatchObject({ raisonArret: 'jeton_proche_expiration', tentatives: 0 });
+    expect.soft(invocationsBwrap() - avantPreparation).toBe(0);
 
-  ecrireExpiration(16);
-  await t.tic();
-  const agent = await t.attendreLancement(1);
-  await t.attendreTour(agent.pid);
-  expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
-});
+    ecrireExpiration(71);
+    await t.tic();
+    const agent = await t.attendreLancement(1);
+    await t.attendreTour(agent.pid);
+    expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
+  },
+);
 
 test.each([
   ['fichier absent', null],
@@ -218,11 +242,126 @@ test('accepte auth.json en mode abonnement', async () => {
   const t = await ouvrirPreparation();
   fs.writeFileSync(
     t.auth,
-    JSON.stringify({ ...authCodex(t.heure() + 60 * minute), OPENAI_API_KEY: '' }),
+    JSON.stringify({ ...authCodex(t.heure() + 120 * minute), OPENAI_API_KEY: '' }),
   );
   const { lancement } = await releverPreparation(t);
   await t.attendreTour(lancement.pid);
   expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
+});
+
+test.each(['claude', 'codex'] as const)(
+  'le mode clé du fichier de l’autre fournisseur ne bloque pas %s',
+  async (genre) => {
+    const t = await ouvrirPreparation({}, genre);
+    if (genre === 'claude') {
+      fs.writeFileSync(t.auth, JSON.stringify({ auth_mode: 'apikey' }));
+    } else {
+      fs.writeFileSync(t.authClaude, JSON.stringify({ auth_mode: 'apikey' }));
+    }
+    await t.tic();
+    expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
+    expect((await t.attendreLancement(1)).genre).toBe(genre);
+  },
+);
+
+test('diffère Codex si last_refresh atteint huit jours pendant le budget et sa marge', async () => {
+  const t = await ouvrirPreparation();
+  const plafond = 8 * 24 * 60 * minute;
+  const ecrireDernierRafraichissement = (minutesAvantLeSeuil: number) => {
+    fs.writeFileSync(
+      t.auth,
+      JSON.stringify({
+        ...authCodex(t.heure() + 24 * 60 * minute),
+        last_refresh: new Date(t.heure() - plafond + minutesAvantLeSeuil * minute).toISOString(),
+      }),
+    );
+  };
+  ecrireDernierRafraichissement(89);
+  await t.tic();
+  expect.soft(t.lire()).toMatchObject({ raisonArret: 'jeton_proche_expiration', tentatives: 0 });
+  expect.soft(t.lancements()).toHaveLength(1);
+
+  ecrireDernierRafraichissement(91);
+  await t.tic();
+  expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
+  await t.attendreLancement(1);
+});
+
+test('lit l’expiration dans le HOME monté pour la préparation', async () => {
+  const t = await ouvrirPreparation();
+  const homeMontage = join(dirname(t.home), 'home-preparation');
+  const authMontage = join(homeMontage, '.codex', 'auth.json');
+  fs.mkdirSync(dirname(authMontage), { recursive: true });
+  vi.stubEnv('HOME', homeMontage);
+  fs.writeFileSync(authMontage, JSON.stringify(authCodex(t.heure() + minute)));
+  await t.tic();
+  expect(t.lire()).toMatchObject({ raisonArret: 'jeton_proche_expiration', tentatives: 0 });
+  expect(t.lancements()).toHaveLength(1);
+
+  fs.writeFileSync(t.auth, JSON.stringify(authCodex(t.heure() + minute)));
+  fs.writeFileSync(authMontage, JSON.stringify(authCodex(t.heure() + 120 * minute)));
+  const { montages, trace } = await releverPreparation(t);
+  expect(
+    trace.argv.some((arg, index) => arg === '--tmpfs' && trace.argv[index + 1] === homeMontage),
+  ).toBe(true);
+  expect(montages).toContainEqual({ option: '--ro-bind', source: authMontage, cible: authMontage });
+  expect(montages.some(({ source, cible }) => source === t.auth || cible === t.auth)).toBe(false);
+});
+
+test.each([
+  ['.ssh', false],
+  ['.ssh', true],
+  ['.claude', true],
+  ['.codex', true],
+  ['.config/swarph', true],
+] as const)(
+  'refuse le dossier d’un agent JS sous HOME qui contient %s (paquet = %s)',
+  async (sensible, paquet) => {
+    const t = await ouvrirPreparation();
+    const dossier = join(t.home, 'installation-sensible');
+    const script = join(dossier, 'agent.js');
+    fs.mkdirSync(join(dossier, sensible), { recursive: true });
+    if (paquet) fs.writeFileSync(join(dossier, 'package.json'), '{"type":"commonjs"}');
+    fs.copyFileSync(t.agentReel, script);
+    fs.rmSync(t.agent);
+    fs.symlinkSync(script, t.agent);
+
+    await t.tic();
+    expect.soft(t.lire()).toMatchObject({ raisonArret: 'isolation_inactive', tentatives: 0 });
+    expect(t.lancements()).toHaveLength(1);
+  },
+);
+
+test('cherche package.json au-dessus du script et monte uniquement la racine du paquet', async () => {
+  const t = await ouvrirPreparation();
+  const installation = join(t.home, 'installation');
+  const paquet = join(installation, 'paquet');
+  const scripts = join(paquet, 'bin');
+  const script = join(scripts, 'codex.cjs');
+  fs.mkdirSync(scripts, { recursive: true });
+  fs.writeFileSync(join(paquet, 'package.json'), '{"type":"commonjs"}');
+  fs.copyFileSync(t.agentReel, script);
+  fs.rmSync(t.agent);
+  fs.symlinkSync(script, t.agent);
+
+  const { montages } = await releverPreparation(t);
+  const dansInstallation = (chemin: string) =>
+    chemin === installation || chemin.startsWith(installation + sep);
+  const montagesInstallation = montages.filter(
+    ({ source, cible }) => dansInstallation(source) || dansInstallation(cible),
+  );
+  expect.soft(montagesInstallation).toContainEqual({
+    option: '--ro-bind',
+    source: paquet,
+    cible: paquet,
+  });
+  // Le fichier d’entrée peut aussi être exposé explicitement en lecture seule.
+  expect(
+    montagesInstallation.every(
+      ({ option, source, cible }) =>
+        option === '--ro-bind' && source === cible && (source === paquet || source === script),
+    ),
+  ).toBe(true);
 });
 
 const bac = utiliserBac();

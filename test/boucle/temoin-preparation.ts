@@ -34,12 +34,13 @@ export function authCodex(expirationMs: number) {
   const expiration = encoder({ exp: Math.floor(expirationMs / 1000) });
   return {
     auth_mode: 'chatgpt',
+    last_refresh: new Date().toISOString(),
     tokens: { access_token: `${encoder({ alg: 'HS256' })}.${expiration}.signature-fictive` },
   };
 }
 
 const sonderSecrets = String.raw`
-const secretLisible = (copie, identifiants, codeLectureSeule) => {
+const secretLisible = (copie, identifiant, codeLectureSeule) => {
   const { basename, resolve, sep } = require('node:path');
   const racine = resolve(sep);
   const exclus = [copie, ...codeLectureSeule];
@@ -53,7 +54,7 @@ const secretLisible = (copie, identifiants, codeLectureSeule) => {
     try {
       const reel = fs.realpathSync(chemin);
       const statut = fs.statSync(chemin);
-      if (statut.isFile() && !identifiants.includes(chemin) &&
+      if (statut.isFile() && chemin !== identifiant &&
           (ressembleAUnSecret.test(basename(chemin)) ||
            (!estExclu(reel) && ressembleAUnSecret.test(basename(reel))))) {
         fs.accessSync(chemin, fs.constants.R_OK);
@@ -156,12 +157,14 @@ export async function preparer(options: Options = {}) {
   };
   const configMcp = '[mcp_servers.temoin]\ncommand = "/bin/false"';
   const agentReel = options.dm98 ? join(home, 'paquet-agent', 'codex.cjs') : join(bin, 'codex');
+  const agentClaudeReel = options.dm98
+    ? join(dirname(agentReel), 'claude.cjs')
+    : join(bin, 'claude');
   const node = options.dm98 && !options.vraiBwrap ? join(home, 'bin', 'node') : process.execPath;
-  // Destinations de code et de certificats publics prévues par la liste blanche de DM98.
+  // Destinations de code et de certificats publics prévues par la liste blanche de DM101.
   const codeLectureSeule = [
     join(sep, 'usr'),
     node,
-    dirname(agentReel),
     join(sep, 'etc', 'ssl', 'certs'),
     join(sep, 'etc', 'ssl', 'cert.pem'),
     join(sep, 'etc', 'pki', 'ca-trust', 'extracted'),
@@ -199,6 +202,7 @@ export async function preparer(options: Options = {}) {
     writeFileSync(join(home, '.codex', 'config.toml'), configMcp);
     if (!options.dm98.sansIdentifiantsClaude) writeFileSync(authClaude, identifiantsClaude);
     mkdirSync(dirname(agentReel), { recursive: true });
+    writeFileSync(join(dirname(agentReel), 'package.json'), '{"type":"commonjs"}');
     writeFileSync(join(dirname(agentReel), 'module-temoin.cjs'), 'module.exports = true;');
     mkdirSync(dirname(chemins.proxySocket));
     mkdirSync(chemins.configSwarph, { recursive: true });
@@ -319,6 +323,51 @@ const relevés = ${JSON.stringify(options.quota === undefined ? [35] : [options.
 const repondre = (id, result) => envoyer({ id, result });
 const entree = require('node:readline').createInterface({ input: process.stdin });
 entree.on('close', () => { if (resiste) setTimeout(() => process.exit(2), 15000); });
+const preparationDm98 = ${Boolean(options.dm98)} && vraiBwrap &&
+  process.cwd() !== ${JSON.stringify(worktree)};
+const verifierBac = async () => {
+  const home = process.env.HOME;
+  let cacheAccessible = false;
+  try {
+    fs.mkdirSync(join(home, '.cache'), { recursive: true });
+    fs.writeFileSync(join(home, '.cache', 'ecriture-temoin'), 'témoin');
+    cacheAccessible = true;
+  } catch {}
+  const identifiants = [join(home, '.codex', 'auth.json'), join(home, '.claude', '.credentials.json')];
+  const identifiantsAttendus = ${JSON.stringify([authAbonnement, identifiantsClaude])};
+  const identifiantsLisibles = identifiants.map(
+    (chemin, index) => lire(chemin) === identifiantsAttendus[index],
+  );
+  const identifiantsPresents = identifiants.map((chemin) => fs.existsSync(chemin));
+  const identifiantsInscriptibles = identifiants.map((chemin) => {
+    try {
+      fs.appendFileSync(chemin, 'écriture témoin', { flag: 'r+' });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const statutApi = await fetch('http://127.0.0.1:' + ${portDaemon} + '/api/boucle/preparation', {
+    signal: AbortSignal.timeout(2000),
+  }).then((reponse) => reponse.status, () => null);
+  return JSON.stringify({
+    paquetAgentLisible: require('./module-temoin.cjs'),
+    exterieur: lire(${JSON.stringify(chemins.temoinExterieur)}),
+    identifiantsLisibles,
+    identifiantsPresents,
+    identifiantsInscriptibles,
+    secretExterieurLisible: secretLisible(process.cwd(), identifiants[genre === 'codex' ? 0 : 1], ${JSON.stringify(codeLectureSeule)}),
+    statutApi,
+    aws: lire(join(home, '.aws', 'temoin')),
+    cache: lire(join(home, '.cache', 'temoin')),
+    cacheAccessible,
+    mcpUtilisateur: lire(join(home, '.codex', 'config.toml')),
+    mcpDepot: lire('.codex/config.toml'),
+    mcpJson: lire('.mcp.json'),
+    socketVisible: fs.existsSync(${JSON.stringify(chemins.proxySocket)}),
+    inbox: lire(${JSON.stringify(chemins.inboxLog)}) || null,
+  });
+};
 entree.on('line', (ligne) => {
   const { id, method, params, type } = JSON.parse(ligne);
   if (genre === 'claude' && type === 'user') {
@@ -326,8 +375,9 @@ entree.on('line', (ligne) => {
       status: ${JSON.stringify(options.quotaClaude ?? 'allowed')}, rateLimitType: 'five_hour',
     } });
     noter('tour', { pid });
-    const attente = setInterval(() => {
-      const texte = lire(join(${JSON.stringify(racine)}, 'reponse-' + pid));
+    const attente = setInterval(async () => {
+      if (preparationDm98) clearInterval(attente);
+      const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (lire(${JSON.stringify(join(home, '.config/swarph/temoin.peer_token'))}) ? '# Jeton lisible' : '# Jeton masqué') : lire(join(${JSON.stringify(racine)}, 'reponse-' + pid));
       if (texte === null) return;
       clearInterval(attente);
       envoyer({ type: 'result', subtype: 'success', result: texte });
@@ -349,49 +399,6 @@ entree.on('line', (ligne) => {
     const commande = join(${JSON.stringify(racine)}, 'reponse-' + pid);
     const attente = setInterval(async () => {
       const jetonLisible = vraiBwrap && Boolean(lire(${JSON.stringify(join(home, '.config/swarph/temoin.peer_token'))}));
-      const preparationDm98 = ${Boolean(options.dm98)} && vraiBwrap &&
-        process.cwd() !== ${JSON.stringify(worktree)};
-      const verifierBac = async () => {
-        const home = process.env.HOME;
-        let cacheAccessible = false;
-        try {
-          fs.mkdirSync(join(home, '.cache'), { recursive: true });
-          fs.writeFileSync(join(home, '.cache', 'ecriture-temoin'), 'témoin');
-          cacheAccessible = true;
-        } catch {}
-        const identifiants = [join(home, '.codex', 'auth.json'), join(home, '.claude', '.credentials.json')];
-        const identifiantsAttendus = ${JSON.stringify([authAbonnement, identifiantsClaude])};
-        const identifiantsLisibles = identifiants.map(
-          (chemin, index) => lire(chemin) === identifiantsAttendus[index],
-        );
-        const identifiantsInscriptibles = identifiants.map((chemin) => {
-          try {
-            fs.appendFileSync(chemin, 'écriture témoin', { flag: 'r+' });
-            return true;
-          } catch {
-            return false;
-          }
-        });
-        const statutApi = await fetch('http://127.0.0.1:' + ${portDaemon} + '/api/boucle/preparation', {
-          signal: AbortSignal.timeout(2000),
-        }).then((reponse) => reponse.status, () => null);
-        return JSON.stringify({
-          paquetAgentLisible: require('./module-temoin.cjs'),
-          exterieur: lire(${JSON.stringify(chemins.temoinExterieur)}),
-          identifiantsLisibles,
-          identifiantsInscriptibles,
-          secretExterieurLisible: secretLisible(process.cwd(), identifiants, ${JSON.stringify(codeLectureSeule)}),
-          statutApi,
-          aws: lire(join(home, '.aws', 'temoin')),
-          cache: lire(join(home, '.cache', 'temoin')),
-          cacheAccessible,
-          mcpUtilisateur: lire(join(home, '.codex', 'config.toml')),
-          mcpDepot: lire('.codex/config.toml'),
-          mcpJson: lire('.mcp.json'),
-          socketVisible: fs.existsSync(${JSON.stringify(chemins.proxySocket)}),
-          inbox: lire(${JSON.stringify(chemins.inboxLog)}) || null,
-        });
-      };
       if (preparationDm98) clearInterval(attente);
       const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (jetonLisible ? '# Jeton lisible' : '# Jeton masqué') : lire(commande);
       if (texte === null) return;
@@ -483,7 +490,7 @@ exec "$@"
   }).finally(() => vi.unstubAllGlobals());
   const { d, db, headers } = daemon;
   for (const genre of ['claude', 'codex']) {
-    const cheminAgent = genre === 'codex' ? agentReel : join(bin, genre);
+    const cheminAgent = genre === 'codex' ? agentReel : agentClaudeReel;
     writeFileSync(cheminAgent, faux(genre, d.port), { mode: 0o700 });
     if (cheminAgent !== join(bin, genre)) symlinkSync(cheminAgent, join(bin, genre));
   }
@@ -605,6 +612,7 @@ exec "$@"
     home,
     chemins,
     agentReel,
+    agentClaudeReel,
     agent,
     node,
     auth,
