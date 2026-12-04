@@ -5,6 +5,7 @@ import { limitesBoucle } from '../../../src/shared/limites-boucle.js';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { ServiceBoucle } from '../../../src/daemon/boucle/service.js';
 import { useAidClient } from '../data/useAidState.js';
+import { EcartBrouillon, PanneauPreparation, type VuePreparation } from './PreparationBoucle.js';
 import { useConfirmation } from '../ui/AttenteConfirmation.js';
 
 type VueBoucle = ReturnType<ServiceBoucle['lire']>;
@@ -67,6 +68,7 @@ function CompteARebours({ echeance }: { echeance: number }) {
 
 export function Boucle({ sujetId }: { sujetId: string }) {
   const client = useAidClient();
+  const [preparation, setPreparation] = useState<VuePreparation>();
   const chemin = `/api/topics/${encodeURIComponent(sujetId)}/boucle`;
   const [vue, setVue] = useState<VueBoucle>();
   const [mesures, setMesures] = useState<{ chemin: string; sujet: MesuresSujet }>();
@@ -107,6 +109,21 @@ export function Boucle({ sujetId }: { sujetId: string }) {
         lectureMesures = false;
       }
     }
+    let lecturePreparation = false;
+    async function lirePreparation() {
+      if (lecturePreparation) return;
+      lecturePreparation = true;
+      try {
+        const bilan = await client.request<VuePreparation>('GET', '/api/boucle/preparation');
+        if (monte) setPreparation(Array.isArray(bilan?.mesures) ? bilan : undefined);
+      } catch {
+        if (monte) setPreparation(undefined);
+      } finally {
+        lecturePreparation = false;
+      }
+    }
+    void lirePreparation();
+    const timerPreparation = setInterval(() => void lirePreparation(), 700);
     void lireMesures();
     const timerMesures = setInterval(() => void lireMesures(), 700);
     void lire();
@@ -115,6 +132,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
       monte = false;
       clearInterval(timer);
       clearInterval(timerMesures);
+      clearInterval(timerPreparation);
     };
   }, [client, chemin]);
 
@@ -155,6 +173,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
         </p>
       )}
       {confirmation.attente}
+      {preparation && <PanneauPreparation bilan={preparation} />}
       {vue && (
         <>
           <h2 className="titre-panneau" data-testid="boucle-phase" aria-live="polite">
@@ -205,6 +224,9 @@ export function Boucle({ sujetId }: { sujetId: string }) {
             </button>
           )}
           {vue.plan && <p className="sujet-boucle-plan">{vue.plan}</p>}
+          {vue.phase === 'attente_go' && vue.brouillonInitial != null && vue.plan != null && (
+            <EcartBrouillon brouillon={vue.brouillonInitial} plan={vue.plan} />
+          )}
           {vue.phase === 'attente_go' && (
             <button
               type="button"

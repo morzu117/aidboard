@@ -1,4 +1,5 @@
 import { Boucle } from './Boucle.js';
+import { BoutonPreparation } from './PreparationBoucle.js';
 import { libelleAid } from '../data/aid-board.js';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
@@ -488,6 +489,7 @@ function Contenu({
           </div>
           <div className="sujet-actions" data-node="1-3.actions">
             {onOuvrirBoucle && <BoutonBoucle onClick={onOuvrirBoucle} />}
+            {topic.state === 'active' && <BoutonPreparation key={topic.id} sujetId={topic.id} />}
             <button
               className="bouton"
               data-node="1-3.actions.editeur"

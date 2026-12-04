@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
 export function lireConfigGitGlobale() {
@@ -88,6 +88,24 @@ export function gitBoucle(depot: string, args: string[], entree?: string): Promi
     lectureLongue ? 60_000 : 10_000,
     entree,
   );
+}
+
+export function lireManifesteBase(depot: string, base: string): string | undefined {
+  try {
+    return execFileSync(
+      'git',
+      [...protectionsGit, 'show', '--end-of-options', `refs/heads/${base}:agent.yml`],
+      {
+        cwd: depot,
+        env: { ...environnementGate(), ...configGitGlobale(), GIT_OPTIONAL_LOCKS: '0' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1000,
+      },
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 const hote = '[a-zA-Z0-9.][a-zA-Z0-9.-]*';

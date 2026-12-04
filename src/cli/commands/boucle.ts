@@ -2,7 +2,12 @@ import { parseArgs } from 'node:util';
 import type { MesuresSujet } from '../../daemon/boucle/mesures-sujet.js';
 import type { ServiceBoucle } from '../../daemon/boucle/service.js';
 import { resolvePaths } from '../../daemon/paths.js';
-import { lignesCycle, lignesEtape, lignesSujet } from '../../shared/affichage-mesures-boucle.js';
+import {
+  afficherTempsAgent,
+  lignesCycle,
+  lignesEtape,
+  lignesSujet,
+} from '../../shared/affichage-mesures-boucle.js';
 import { callDaemon, resolveTarget } from '../client.js';
 
 const AIDE = `Usage : aid boucle mesures <sujet> [--json]
@@ -60,6 +65,18 @@ export async function runBoucle(args: string[]): Promise<number> {
       if (!mutation && etat.sujetId !== null) {
         console.log(`Tentatives : ${etat.tentatives}`);
         if (etat.raisonArret !== null) console.log(`Raison d’arrêt : ${etat.raisonArret}`);
+        if (etat.enCours) console.log('Préparation en cours.');
+        if (etat.tempsAgentMs !== undefined && etat.budgetAgentMs !== undefined)
+          console.log(
+            `Temps d’agent : ${afficherTempsAgent(etat.tempsAgentMs)} / ${afficherTempsAgent(etat.budgetAgentMs)}`,
+          );
+        if (etat.dernierePreemptionMs != null)
+          console.log(`Dernière préemption : ${Math.round(etat.dernierePreemptionMs)} ms`);
+        for (const [index, tentative] of (etat.mesures ?? []).entries()) {
+          console.log(`Tentative ${index + 1}`);
+          for (const [libelle, valeur] of lignesEtape(tentative))
+            console.log(`  ${libelle} : ${valeur}`);
+        }
         if (etat.brouillon !== null) console.log(etat.brouillon);
       }
       return 0;

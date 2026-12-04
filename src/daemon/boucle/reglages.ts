@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'yaml';
@@ -33,6 +34,25 @@ interface Manifeste {
     delais?: Partial<Delais>;
     preparation?: { quota_max?: unknown; quota_age_max?: unknown };
   };
+}
+
+let delaiPlanParDefaut: number | undefined;
+
+export function budgetPreparationMs(contenu?: string): number {
+  delaiPlanParDefaut ??= (
+    parse(readFileSync(join(packageRoot(), 'kernel/defaults.yml'), 'utf8')) as {
+      boucle: { delais: Delais };
+    }
+  ).boucle.delais.plan;
+  if (contenu) {
+    try {
+      const delai = (parse(contenu) as Manifeste | null)?.boucle?.delais?.plan;
+      if (typeof delai === 'number' && Number.isFinite(delai)) return delai * 60_000;
+    } catch {
+      // La lecture du bilan reste disponible si le manifeste est invalide.
+    }
+  }
+  return delaiPlanParDefaut * 60_000;
 }
 
 function genre(capacite: string, valeur: unknown): GenreAgent {

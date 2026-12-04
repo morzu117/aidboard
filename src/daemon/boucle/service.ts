@@ -50,9 +50,10 @@ import {
 } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
 import { lirePerimetre } from './perimetre.js';
-import { lireReglagesBoucle } from './reglages.js';
+import { budgetPreparationMs, lireReglagesBoucle } from './reglages.js';
 import {
   contexteConfigGitGlobale,
+  lireManifesteBase,
   environnementGate,
   gitBoucle,
   gitLivraison,
@@ -108,6 +109,7 @@ interface EtatService extends EtatBoucle {
   empreinteGo?: EmpreinteEnvironnement;
   metadonneesGit?: EmpreinteEnvironnement;
   plan?: string;
+  brouillonInitial?: { texte: string; baseAncienne: boolean };
   namespace?: string;
   interventions?: number;
   escalade?: {
@@ -141,6 +143,7 @@ interface DesignationPreparation {
   tentatives: number;
   brouillon: string | null;
   raison_arret: string | null;
+  tete_base: string | null;
   temps_agent_ms: number;
   mesures: string;
 }
@@ -434,6 +437,7 @@ export class ServiceBoucle {
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
       plan: plan === undefined ? null : textePublic(plan),
+      ...(etat?.brouillonInitial && { brouillonInitial: textePublic(etat.brouillonInitial.texte) }),
       escalade: escalade
         ? {
             raison: escalade.raison,
@@ -520,7 +524,32 @@ export class ServiceBoucle {
       throw new AidHttpError(409, 'Une session est déjà active sur ce sujet');
   }
 
-  lirePreparation(): EtatPreparation {
+  lirePreparation() {
+    const ligne = this.lireDesignationPreparation();
+    const mesures = JSON.parse(ligne?.mesures ?? '[]') as MesuresEtape[];
+    const enCours =
+      ligne !== undefined &&
+      this.preparation?.designation.sujet_id === ligne.sujet_id &&
+      this.preparation.designation.designe_le === ligne.designe_le;
+    const projet = ligne
+      ? (this.deps.db
+          .prepare(
+            'SELECT w.root, t.base FROM topics t JOIN workspaces w ON w.id = t.workspace_id WHERE t.id = ?',
+          )
+          .get(ligne.sujet_id) as { root: string; base: string } | undefined)
+      : undefined;
+    return {
+      ...this.lireEtatDesignation(),
+      enCours,
+      tempsAgentMs: ligne?.temps_agent_ms ?? 0,
+      budgetAgentMs: budgetPreparationMs(projet && lireManifesteBase(projet.root, projet.base)),
+      mesures,
+      dernierePreemptionMs:
+        mesures.findLast(({ preemptionMs }) => preemptionMs != null)?.preemptionMs ?? null,
+    };
+  }
+
+  private lireEtatDesignation(): EtatPreparation {
     const ligne = this.deps.db
       .prepare(
         'SELECT sujet_id AS sujetId, tentatives, raison_arret AS raisonArret, brouillon FROM boucle_preparation',
@@ -531,7 +560,7 @@ export class ServiceBoucle {
 
   async designerSuivant(sujetId: string | null): Promise<EtatPreparation> {
     return this.avecVerrou(verrouPreparation, async () => {
-      const avant = this.lirePreparation().sujetId;
+      const avant = this.lireEtatDesignation().sujetId;
       const resultat = this.enregistrerDesignation(sujetId);
       if (avant !== resultat.sujetId) await this.terminerPreparation(performance.now());
       return resultat;
@@ -554,7 +583,7 @@ export class ServiceBoucle {
             .get(sujetId);
           if (boucle) throw new AidHttpError(409, 'boucle_non_terminale');
         }
-        const preparation = this.lirePreparation();
+        const preparation = this.lireEtatDesignation();
         if (preparation.sujetId === sujetId) return preparation;
 
         db.prepare('DELETE FROM boucle_preparation').run();
@@ -564,7 +593,7 @@ export class ServiceBoucle {
             'INSERT INTO boucle_preparation (sujet_id, designe_le, modifie_le) VALUES (?, ?, ?)',
           ).run(sujetId, maintenant, maintenant);
         }
-        return this.lirePreparation();
+        return this.lireEtatDesignation();
       })
       .immediate();
   }
@@ -769,6 +798,7 @@ export class ServiceBoucle {
         '--verify',
         `refs/remotes/origin/${sujet.base}`,
       ]);
+      let teteBaseCourante: string | undefined;
       if (distante.ok) {
         const connue = await lireBaseDistante(sujet.worktree, sujet.base).catch(() => {
           throw new AidHttpError(409, 'Impossible de lire la base distante');
@@ -776,6 +806,7 @@ export class ServiceBoucle {
         const [teteBase] = connue.split('\t');
         if (!teteBase || !/^[a-f0-9]{40}$/.test(teteBase))
           throw new AidHttpError(409, 'La tête de la base est introuvable');
+        teteBaseCourante = teteBase;
         const aJour = await gitSujet(sujet.worktree, [
           'merge-base',
           '--is-ancestor',
@@ -828,6 +859,21 @@ export class ServiceBoucle {
         });
         this.actualiserChronologie(boucle, debut, monotone);
       });
+      const baseLocale =
+        this.lireDesignationPreparation()?.sujet_id === sujetId
+          ? await gitSujet(sujet.worktree, ['rev-parse', '--verify', `refs/heads/${sujet.base}`])
+          : undefined;
+      const designation = this.lireDesignationPreparation();
+      if (designation?.sujet_id === sujetId && designation.brouillon !== null) {
+        boucle.etat.brouillonInitial = {
+          texte: designation.brouillon,
+          baseAncienne:
+            designation.tete_base !== null &&
+            [baseLocale?.ok ? baseLocale.stdout : undefined, teteBaseCourante].some(
+              (base) => base !== undefined && base !== designation.tete_base,
+            ),
+        };
+      }
       depotBoucle.creer(this.deps.db, boucle);
       await this.conduire(boucle, sujet, { type: 'lancer_etape', etape: 'plan' });
     });
@@ -1016,6 +1062,7 @@ export class ServiceBoucle {
       revue,
       message: {
         plan: etat.plan ?? '',
+        brouillon: etat.brouillonInitial,
         empreintePlan: etat.empreintePlan ?? '',
         sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug },
         commitTests: etat.tests?.commits.join(', '),

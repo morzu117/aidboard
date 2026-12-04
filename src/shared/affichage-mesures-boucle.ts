@@ -76,3 +76,11 @@ export function lignesSujet({ cumul, etats }: MesuresSujet): [string, string][] 
   }
   return lignes;
 }
+
+export function afficherTempsAgent(ms: number): string {
+  const secondes = Math.floor(ms / 1000);
+  const minutes = Math.floor(secondes / 60);
+  if (!minutes) return `${secondes} s`;
+  const reste = secondes % 60;
+  return reste ? `${minutes} min ${reste} s` : `${minutes} min`;
+}
