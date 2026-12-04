@@ -1,4 +1,5 @@
 import { execFileSync, spawn as spawnProcess } from 'node:child_process';
+import { homeIsolation, IsolationPreparationInactive } from '../isolation/bwrap.js';
 import { GIT_ENV_DECOUVERTE } from '../git/exec.js';
 import {
   environnementIsole,
@@ -22,7 +23,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { IPty } from 'node-pty';
 import { monotonicFactory } from 'ulid';
@@ -59,6 +60,8 @@ import { meshPaths } from '../mesh/paths.js';
 import { homedir } from 'node:os';
 import { poseUneQuestion } from '../../shared/question.js';
 import { REMOTE_CONTROL, type RemoteControlState } from '../../shared/agentSettings.js';
+
+type LancementPreparation = { depot: string; copie: string };
 
 const fsIsolation = { existsSync, lstatSync, statSync, readlinkSync, realpathSync };
 const ulid = monotonicFactory();
@@ -202,7 +205,10 @@ export class AgentManager {
   /** D71 : dernier catalogue annoncé par un pilote codex, gardé après sa sortie. */
   private codexCatalog: ModelOption[] = [];
   // à part de `LiveStream` (interface publique, D62) : `recordStreamEvent` et `inputStream` en ont besoin hors du closure de `spawnStream`.
-  private groupesBoucle = new Map<string, { pid: number; sortie: Promise<void> }>();
+  private groupesBoucle = new Map<
+    string,
+    { pid: number; sortie: Promise<void>; preparation?: boolean }
+  >();
   private streamSubscribers = new Map<string, Set<(ev: ConversationEvent) => void>>();
   private readonly ticker: NodeJS.Timeout;
 
@@ -287,7 +293,12 @@ export class AgentManager {
     return this.isolationPour('codex', topic, agentId);
   }
 
-  private isolationPour(kind: SpawnKind, topic: TopicRow, agentId: string) {
+  private isolationPour(
+    kind: SpawnKind,
+    topic: TopicRow,
+    agentId: string,
+    copiePreparation?: string,
+  ) {
     const { config, paths, bwrapBin } = this.deps;
     if (config.agents.isolation !== 'bwrap' || (kind !== 'claude' && kind !== 'codex'))
       return undefined;
@@ -299,10 +310,11 @@ export class AgentManager {
       const profil = profilPour(
         {
           worktree: topic.worktree,
-          home: process.env.HOME ?? homedir(),
+          home: homeIsolation(),
           paths,
           agentId,
           depot: depot.root,
+          copiePreparation,
         },
         (bin, args) =>
           execFileSync(bin, args, {
@@ -314,6 +326,7 @@ export class AgentManager {
       );
       return { bwrapBin, profil };
     } catch (err) {
+      if (copiePreparation) throw err;
       throw new AidHttpError(422, (err as Error).message);
     }
   }
@@ -331,8 +344,11 @@ export class AgentManager {
   verifierAgentHorsBoucle(agentId: string): void {
     if (
       this.deps.db
-        .prepare("SELECT 1 FROM boucle_etapes WHERE json_extract(donnees, '$.agentId') = ? LIMIT 1")
-        .get(agentId)
+        .prepare(
+          `SELECT 1 FROM boucle_etapes WHERE json_extract(donnees, '$.agentId') = @agentId
+           UNION ALL SELECT 1 FROM agents WHERE id = @agentId AND role = 'plan' LIMIT 1`,
+        )
+        .get({ agentId })
     )
       throw new AidHttpError(409, 'Utilisez la vue Boucle pour cette session');
   }
@@ -557,6 +573,66 @@ export class AgentManager {
     };
   }
 
+  refusPreparation() {
+    if ([...this.groupesBoucle.values()].some((groupe) => groupe.preparation))
+      return 'preparation_non_recoltee';
+    if (this.deps.config.agents.isolation !== 'bwrap' || !this.deps.bwrapBin)
+      return 'isolation_inactive';
+    const env = agentEnv(process.env, this.deps.config.env.strip, {});
+    if (Object.keys(env).some((nom) => /(?:^|_)API_KEY$|^ANTHROPIC_AUTH_TOKEN$/.test(nom)))
+      return 'cle_api';
+    return null;
+  }
+
+  lancerPreparation(sujetId: string, kind: 'claude' | 'codex', preparation: LancementPreparation) {
+    const refus = this.refusPreparation();
+    if (refus) throw new Error(refus);
+    return this.spawnStream({ topicId: sujetId, kind, roleBoucle: 'plan', preparation });
+  }
+
+  async arreterPreparation(agentId: string) {
+    const groupe = this.groupesBoucle.get(agentId);
+    if (!groupe) return;
+    const stream = this.streams.get(agentId);
+    if (stream) stream.stopReason = 'user';
+    const signaler = (signal: NodeJS.Signals) => {
+      try {
+        process.kill(-groupe.pid, signal);
+      } catch (erreur) {
+        if ((erreur as NodeJS.ErrnoException).code !== 'ESRCH') throw erreur;
+      }
+    };
+    signaler('SIGTERM');
+    let delaiSortie: NodeJS.Timeout | undefined;
+    let minuterie: NodeJS.Timeout | undefined;
+    const limite = new Promise<void>((resoudre, rejeter) => {
+      minuterie = setTimeout(() => {
+        try {
+          signaler('SIGKILL');
+          delaiSortie = setTimeout(() => {
+            console.error('Préparation : sortie non confirmée 2000 ms après SIGKILL');
+            resoudre();
+          }, 2000);
+        } catch (erreur) {
+          rejeter(erreur);
+        }
+      }, 3000);
+    });
+    try {
+      await Promise.race([groupe.sortie, limite]);
+    } finally {
+      clearTimeout(minuterie);
+      clearTimeout(delaiSortie);
+      // Le groupe reste suivi jusqu'à close. Après SIGKILL, aucun nouveau signal
+      // n'est nécessaire : la préparation exige bwrap et --unshare-pid.
+    }
+  }
+
+  releverQuotaCompte?: (
+    genre: 'claude' | 'codex',
+    valeur: number | Extract<ConversationEvent, { type: 'quota' }>['statut'],
+  ) => void;
+
   /** Construction partagée du pilote (D59-D62) : `spawnStream` et la relance (A.6) en ont besoin à l'identique. */
   private createStream(o: {
     agentId: string;
@@ -567,6 +643,7 @@ export class AgentManager {
     resume: boolean;
     seq: number;
     settings: AgentSettings;
+    preparation?: LancementPreparation;
     roleBoucle?: RoleEtape;
     consignerGroupe?: ConsignerGroupe;
   }): { stream: LiveStream; command: string[] } {
@@ -574,27 +651,63 @@ export class AgentManager {
     const file = resolveOnPath(o.kind, process.env.PATH ?? '');
     if (!file) throw new AidHttpError(422, `${o.kind} introuvable dans le PATH du daemon`);
     // pas de hookEnv() (D62) : le pilote est la seule source de statut pour un agent `stream`.
-    const env = agentEnv(process.env, config.env.strip, {
-      AID_URL: `http://127.0.0.1:${this.deps.port()}`,
-      AID_TOKEN: issueRunToken(auth, o.runId),
-      AID_TOPIC: o.topic.id,
-      AID_RUN: o.runId,
-      AID_AGENT: o.agentId,
-      AID_SPOOL: paths.spool,
-    });
-    const isolation = this.isolationPour(o.kind, o.topic, o.agentId);
+    const env = agentEnv(
+      process.env,
+      config.env.strip,
+      o.preparation
+        ? {}
+        : {
+            AID_URL: `http://127.0.0.1:${this.deps.port()}`,
+            AID_TOKEN: issueRunToken(auth, o.runId),
+            AID_TOPIC: o.topic.id,
+            AID_RUN: o.runId,
+            AID_AGENT: o.agentId,
+            AID_SPOOL: paths.spool,
+          },
+    );
+    const isolation = this.isolationPour(
+      o.kind,
+      o.preparation ? { ...o.topic, worktree: o.preparation.depot } : o.topic,
+      o.agentId,
+      o.preparation?.copie,
+    );
+    if (o.preparation && !isolation) throw new IsolationPreparationInactive();
+    let masquesPreparation: string[] | undefined;
+    if (o.preparation && isolation) {
+      const { home } = isolation.profil;
+      masquesPreparation = [join(home, '.config', 'swarph'), join(home, 'swarph_state')];
+      for (const mesh of Object.values(config.meshes)) {
+        const { tokenFile, stateRoot, inboxLog, cellFile } = meshPaths(mesh, home);
+        masquesPreparation.push(dirname(tokenFile), tokenFile, stateRoot, inboxLog, cellFile);
+        if (mesh.proxySocket) masquesPreparation.push(dirname(mesh.proxySocket));
+      }
+      if (process.env.XDG_CONFIG_HOME)
+        masquesPreparation.push(join(process.env.XDG_CONFIG_HOME, 'swarph'));
+      if (process.env.SWARPH_STATE) masquesPreparation.push(process.env.SWARPH_STATE);
+      for (const nom of Object.keys(env)) {
+        if (/^(SWARPH_|MESH_|AID_)/.test(nom) || nom === 'TMPDIR') delete env[nom];
+      }
+      env.HOME = home;
+    }
     // D70 : le dossier existe avant le lancement, `--add-dir` le désigne à claude
-    const attachmentsDir = join(paths.attachments, o.agentId);
-    mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
+    const attachmentsDir = o.preparation?.copie ?? join(paths.attachments, o.agentId);
+    if (!o.preparation) mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
     const spawnGroupe = o.roleBoucle
       ? (((bin, args, opts) => {
           const enfant = spawnProcess(bin, args, { ...opts, detached: true });
           const pid = enfant.pid;
+          if (o.preparation && !pid) {
+            enfant.on('error', () => {});
+            throw new Error('Processus de préparation introuvable après le lancement');
+          }
           if (pid) {
             const sortie = new Promise<void>((resoudre) => {
-              enfant.once('exit', () => resoudre());
+              enfant.once(o.preparation ? 'close' : 'exit', () => {
+                if (o.preparation) this.groupesBoucle.delete(o.agentId);
+                resoudre();
+              });
             });
-            this.groupesBoucle.set(o.agentId, { pid, sortie });
+            this.groupesBoucle.set(o.agentId, { pid, sortie, preparation: !!o.preparation });
             try {
               o.consignerGroupe?.(pid);
             } catch (erreur) {
@@ -620,6 +733,7 @@ export class AgentManager {
         extraArgs: o.kind === 'claude' ? ['--strict-mcp-config'] : [],
         sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
       }),
+      releverQuotaCompte: (pourcentage: number) => this.releverQuotaCompte?.(o.kind, pourcentage),
       bin: file,
       cwd: o.topic.worktree,
       env,
@@ -628,7 +742,14 @@ export class AgentManager {
       settings: o.settings,
       attachmentsDir,
       spawnChild: isolation
-        ? spawnChildIsole(isolation.bwrapBin, isolation.profil, fsIsolation, spawnGroupe)
+        ? spawnChildIsole(
+            isolation.bwrapBin,
+            isolation.profil,
+            fsIsolation,
+            spawnGroupe,
+            masquesPreparation,
+            o.preparation ? o.kind : undefined,
+          )
         : spawnGroupe,
     };
     const driver: ConversationDriver =
@@ -657,7 +778,14 @@ export class AgentManager {
     this.streamSubscribers.set(o.agentId, subscribers);
     this.wireStream(stream);
     this.streams.set(o.agentId, stream);
-    driver.start();
+    try {
+      driver.start();
+    } catch (erreur) {
+      if (!o.preparation) throw erreur;
+      this.streamSubscribers.delete(o.agentId);
+      this.streams.delete(o.agentId);
+      throw erreur;
+    }
     return { stream, command };
   }
 
@@ -691,14 +819,16 @@ export class AgentManager {
 
   private spawnStream(o: {
     topicId: string;
+    preparation?: LancementPreparation;
     kind: 'claude' | 'codex';
     roleBoucle?: RoleEtape;
     consignerGroupe?: ConsignerGroupe;
   }): Agent {
     const { db, store } = this.deps;
-    const topic = db.prepare('SELECT * FROM topics WHERE id = ?').get(o.topicId) as
+    const sujet = db.prepare('SELECT * FROM topics WHERE id = ?').get(o.topicId) as
       TopicRow | undefined;
-    if (!topic) throw new AidHttpError(404, 'sujet inconnu');
+    if (!sujet) throw new AidHttpError(404, 'sujet inconnu');
+    const topic = o.preparation ? { ...sujet, worktree: o.preparation.copie } : sujet;
     if (topic.state !== 'active')
       throw new AidHttpError(409, `le sujet est « ${topic.state} », pas actif`);
     if (!existsSync(topic.worktree)) throw new AidHttpError(409, 'worktree introuvable');
@@ -721,6 +851,7 @@ export class AgentManager {
       resume: false,
       seq: 0,
       settings,
+      preparation: o.preparation,
       roleBoucle: o.roleBoucle,
       consignerGroupe: o.consignerGroupe,
     });
@@ -873,6 +1004,10 @@ export class AgentManager {
     stream.driver.onEvent((ev) => {
       // pilote remplacé par une relance sous le même agentId (A.6) : l'ancien n'écrit plus rien (review A.6)
       if (this.streams.get(stream.id) !== stream) return;
+      if (ev.type === 'quota' && stream.kind === 'claude') {
+        this.releverQuotaCompte?.('claude', ev.statut);
+        if (ev.statut === 'allowed') return;
+      }
       if (ev.type !== 'thinking') this.recordStreamEvent(stream, ev);
       // claude reprend seul à la notification d'une tâche de fond : un tour sans message envoyé, l'agent travaille
       if (

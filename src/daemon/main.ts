@@ -11,10 +11,10 @@ import { RegistrePda } from './pda/registre.js';
 import { creerFournisseurClePda } from './pda/cle.js';
 import { creerDeclencheur } from './push/declencheur.js';
 import { livraisonPourAppareil } from './host/livraison.js';
-import { rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, lstatSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { type AidConfig, loadConfig, writeDefaultConfigIfAbsent } from './config.js';
@@ -68,6 +68,39 @@ import { ModeHost } from './host/controleur.js';
 import { buildSnapshot } from './state/snapshot.js';
 import type { TailscaleExec } from './mesh/tailscale.js';
 import type { EtatArtefacts } from '../shared/artefacts.js';
+
+function nettoyerCopiesPreparation() {
+  const temporaire = tmpdir();
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  for (const entree of readdirSync(temporaire, { withFileTypes: true })) {
+    if (
+      !entree.isDirectory() ||
+      !/^aid-preparation-(?:[1-9]\d*-)?[a-zA-Z0-9]{6}$/.test(entree.name)
+    )
+      continue;
+    const proprietaire = /^aid-preparation-([1-9]\d*)-/.exec(entree.name);
+    if (proprietaire && Number(proprietaire[1]) !== process.pid) {
+      try {
+        process.kill(Number(proprietaire[1]), 0);
+        continue;
+      } catch (erreur) {
+        if ((erreur as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+      }
+    }
+    const dossier = join(temporaire, entree.name);
+    const statut = lstatSync(dossier, { throwIfNoEntry: false });
+    if (!statut?.isDirectory() || statut.uid !== uid) continue;
+    // Les anciennes copies partagent leur préfixe avec d'autres dossiers temporaires.
+    if (
+      !proprietaire &&
+      !existsSync(join(dossier, 'base.tar')) &&
+      !existsSync(join(dossier, 'base'))
+    )
+      continue;
+    rmSync(dossier, { recursive: true, force: true });
+  }
+}
 
 export class AidPortInUse extends Error {
   constructor(port: number) {
@@ -134,6 +167,11 @@ export async function startDaemon(
   const lock = acquireLock(paths);
   let db: Db | undefined;
   try {
+    try {
+      nettoyerCopiesPreparation();
+    } catch {
+      console.error('Préparation : nettoyage des copies orphelines impossible');
+    }
     writeDefaultConfigIfAbsent(paths);
     const config = { ...loadConfig(paths), ...opts.config };
     if (opts.config?.mesh && !opts.config.meshes)
@@ -264,6 +302,26 @@ export async function startDaemon(
     await memory.synchronizeMirror(async () => {});
     let maintenanceTimer: NodeJS.Timeout | null = null;
     let maintenanceTick: Promise<void> | null = null;
+    const planifierMaintenance = (pendantAttente = false) => {
+      if (!worker) return;
+      const n = scheduleMaintenance(
+        new Date(),
+        {
+          db: opened,
+          vectors: vectors ?? undefined,
+          store: memStore,
+          jobs,
+          proposals,
+          enabled: !!chatModel && maintCfg.enabled,
+          window: maintCfg.window,
+          maxPerNight: maintCfg.maxPerNight,
+          duplicateDistance: maintCfg.duplicateDistance,
+          splitLines: maintCfg.splitLines,
+        },
+        pendantAttente,
+      );
+      if (n > 0) worker.notify();
+    };
     if (worker) {
       const tick = (): Promise<void> => {
         // DM16 : un seul sondage en vol, partagé avec la disponibilité du worker.
@@ -281,19 +339,7 @@ export async function startDaemon(
             }
             availabilityChecked = true;
           }
-          const n = scheduleMaintenance(new Date(), {
-            db: opened,
-            vectors: vectors ?? undefined,
-            store: memStore,
-            jobs,
-            proposals,
-            enabled: !!chatModel && maintCfg.enabled,
-            window: maintCfg.window,
-            maxPerNight: maintCfg.maxPerNight,
-            duplicateDistance: maintCfg.duplicateDistance,
-            splitLines: maintCfg.splitLines,
-          });
-          if (n > 0) worker.notify();
+          planifierMaintenance();
         })()
           .catch((err: unknown) => {
             log(`mémoire : planificateur : ${String(err)}`);
@@ -328,6 +374,43 @@ export async function startDaemon(
       isolationGate: (sujetId, agentId) => agents.isolationGate(sujetId, agentId),
       db: opened,
       memory,
+      planifierMemoireEnAttente: () => {
+        try {
+          planifierMaintenance(true);
+        } catch (err) {
+          log(`mémoire : planificateur : ${String(err)}`);
+        }
+      },
+      preparation: {
+        refus: () => agents.refusPreparation(),
+        lancer(sujetId, genre, depot, copie) {
+          const agent = agents.lancerPreparation(sujetId, genre, { depot, copie });
+          agents.observerBoucle(agent.id, (evenement) => {
+            if (evenement.type === 'turn_end') {
+              const texte = evenement.texteFinal;
+              void boucle
+                .traiterEvenementAgent(agent.id, evenement, {
+                  texteFinal:
+                    evenement.ok && texte && Buffer.byteLength(texte) <= TAILLE_MAX_REPONSE_BOUCLE
+                      ? texte
+                      : null,
+                })
+                .catch(journalBoucle);
+            } else if (evenement.type === 'quota' || evenement.type === 'exit') {
+              void boucle.traiterEvenementAgent(agent.id, evenement).catch(journalBoucle);
+            } else if (evenement.type === 'request') {
+              void boucle
+                .traiterEvenementAgent(agent.id, {
+                  type: 'needs_input',
+                  question: evenement.request.question,
+                })
+                .catch(journalBoucle);
+            }
+          });
+          return agent.id;
+        },
+        arreter: (agentId) => agents.arreterPreparation(agentId),
+      },
       agents: {
         disponible: (genre) => Boolean(resolveOnPath(genre, process.env.PATH ?? '')),
         async lancer({ sujetId, genre, role, consignerGroupe }) {
@@ -384,6 +467,7 @@ export async function startDaemon(
         },
       },
     });
+    agents.releverQuotaCompte = (genre, valeur) => boucle.releverQuotaPreparation(genre, valeur);
     await boucle.reprendre();
     const devOrigin = process.env.AID_DEV_ORIGIN;
     if (devOrigin) console.error(`AID_DEV_ORIGIN actif : ${devOrigin} accepté comme origine`);

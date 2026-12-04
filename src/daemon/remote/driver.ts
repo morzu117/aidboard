@@ -113,7 +113,10 @@ export class RemoteDriver implements ConversationDriver {
   private fromInner(inner: ConversationDriver, ev: ConversationEvent): void {
     // pilote remplacé par une reprise : l'ancien ne parle plus
     if (inner !== this.inner) return;
-    if (ev.type === 'quota') return this.emit(ev);
+    if (ev.type === 'quota') {
+      if (ev.statut !== 'allowed') this.emit(ev);
+      return;
+    }
     if (ev.type === 'turn_end') {
       this.busy = false;
       if (ev.ok) this.resumes = 0;

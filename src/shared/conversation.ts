@@ -43,9 +43,10 @@ export type ConversationEvent =
     }
   | {
       type: 'quota';
-      statut: 'allowed_warning' | 'rejected';
+      statut: 'allowed' | 'allowed_warning' | 'rejected';
       kind: string | null;
       resetsAt: number | null;
+      recuLe?: number;
     }
   | { type: 'exit'; code: number | null; signal: NodeJS.Signals | null; message?: string }
   // Chantier 17 (D75) : le lien avec un agent distant ; l'agent, lui, continue sur le serveur.

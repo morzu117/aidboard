@@ -16,6 +16,7 @@ export interface ConversationDriverOptions {
   resume: boolean;
   extraArgs?: string[];
   remonterTexteFinal?: boolean;
+  releverQuotaCompte?: (pourcentage: number) => void;
   /** Chantier 16 (D67) : réglages au lancement ; absent = ceux de la CLI. */
   settings?: AgentSettings;
   /** D70 : dossier des pièces jointes, lisible par l'agent sans demande. */

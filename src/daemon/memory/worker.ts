@@ -1,5 +1,5 @@
 import type { Embedder, VectorIndex } from './embed.js';
-import type { MemoryJob, MemoryJobs } from './jobs.js';
+import { jobEnfilePendantAttente, type MemoryJob, type MemoryJobs } from './jobs.js';
 import type { MemoryStore } from './store.js';
 
 export interface WorkerDeps {
@@ -75,9 +75,14 @@ export class MemoryWorker {
         await this.sleep(this.deps.pollMs ?? 5000);
         continue;
       }
+      const debut = performance.now();
       try {
         await this.run(job);
         this.deps.jobs.done(job.id);
+        if (jobEnfilePendantAttente(job)) {
+          const duree = Math.round(performance.now() - debut);
+          this.deps.log(`mémoire : job ${job.kind} ${job.slug} terminé en ${duree} ms`);
+        }
       } catch (err) {
         if (
           job.kind === 'embed' &&

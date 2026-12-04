@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'yaml';
@@ -19,6 +20,7 @@ export interface ReglagesBoucle {
   livraison: ModeLivraison;
   strategieMerge: StrategieMerge;
   delais: Delais;
+  preparation: { quotaMax: number; quotaAgeMax: number };
 }
 
 interface Manifeste {
@@ -26,7 +28,37 @@ interface Manifeste {
   gates?: { gate?: string };
   guardrails?: { redev_cap?: number };
   capabilities?: { dev_agent?: unknown; review_agent?: unknown };
-  boucle?: { livraison?: unknown; strategie_merge?: unknown; delais?: Partial<Delais> };
+  boucle?: {
+    livraison?: unknown;
+    strategie_merge?: unknown;
+    delais?: Partial<Delais>;
+    preparation?: { quota_max?: unknown; quota_age_max?: unknown };
+  };
+}
+
+let delaiPlanParDefaut: number | undefined;
+
+export function bornerDelaiPreparation(delai: unknown, defaut = 30): number {
+  return typeof delai === 'number' && Number.isFinite(delai) && delai > 0
+    ? Math.min(delai, 30)
+    : defaut;
+}
+
+export function budgetPreparationMs(contenu?: string): number {
+  delaiPlanParDefaut ??= (
+    parse(readFileSync(join(packageRoot(), 'kernel/defaults.yml'), 'utf8')) as {
+      boucle: { delais: Delais };
+    }
+  ).boucle.delais.plan;
+  if (contenu) {
+    try {
+      const delai = (parse(contenu) as Manifeste | null)?.boucle?.delais?.plan;
+      return bornerDelaiPreparation(delai, delaiPlanParDefaut) * 60_000;
+    } catch {
+      // La lecture du bilan reste disponible si le manifeste est invalide.
+    }
+  }
+  return delaiPlanParDefaut * 60_000;
 }
 
 function genre(capacite: string, valeur: unknown): GenreAgent {
@@ -50,7 +82,12 @@ export async function lireReglagesBoucle(
     phases: string[];
     guardrails: { redev_cap: number };
     capabilities: { dev_agent: string; review_agent: string };
-    boucle: { livraison: ModeLivraison; strategie_merge: StrategieMerge; delais: Delais };
+    boucle: {
+      livraison: ModeLivraison;
+      strategie_merge: StrategieMerge;
+      delais: Delais;
+      preparation: { quota_max: number; quota_age_max: number };
+    };
   };
   const capacites = { ...defauts.capabilities, ...projet.capabilities };
   const dev = genre('dev_agent', capacites.dev_agent);
@@ -59,7 +96,21 @@ export async function lireReglagesBoucle(
     throw new Error(`boucle.strategie_merge : stratégie refusée (${String(strategieMerge)})`);
   }
 
+  const { quota_max: quotaMax, quota_age_max: quotaAgeMax } = {
+    ...defauts.boucle.preparation,
+    ...projet.boucle?.preparation,
+  };
   return {
+    preparation: {
+      quotaMax:
+        typeof quotaMax === 'number' && Number.isFinite(quotaMax) && quotaMax >= 1
+          ? Math.min(quotaMax, defauts.boucle.preparation.quota_max)
+          : defauts.boucle.preparation.quota_max,
+      quotaAgeMax:
+        typeof quotaAgeMax === 'number' && Number.isSafeInteger(quotaAgeMax) && quotaAgeMax >= 1
+          ? Math.min(quotaAgeMax, defauts.boucle.preparation.quota_age_max)
+          : defauts.boucle.preparation.quota_age_max,
+    },
     phases: projet.phases ?? defauts.phases,
     gate: projet.gates?.gate,
     redevCap: projet.guardrails?.redev_cap ?? defauts.guardrails.redev_cap,

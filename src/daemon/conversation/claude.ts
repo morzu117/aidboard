@@ -428,18 +428,19 @@ export class ClaudeDriver implements ConversationDriver {
   private lireQuota(valeur: unknown): void {
     const quota = valeur as Record<string, unknown> | null | undefined;
     const statut = quota?.status;
-    if (statut === 'allowed') return;
-    if (statut !== 'allowed_warning' && statut !== 'rejected') {
+    if (statut !== 'allowed' && statut !== 'allowed_warning' && statut !== 'rejected') {
       console.warn('Claude : signal de quota invalide');
       return;
     }
     const kind = quota?.rateLimitType;
-    this.emit({
-      type: 'quota',
-      statut,
+    const relevé = {
+      type: 'quota' as const,
       kind: typeof kind === 'string' && TYPES_QUOTA.has(kind) ? kind : null,
       resetsAt: mesureNumerique(quota?.resetsAt),
-    });
+    };
+    this.emit(
+      statut === 'allowed' ? { ...relevé, statut, recuLe: Date.now() } : { ...relevé, statut },
+    );
   }
 
   private handleAssistant(o: Record<string, unknown>): void {

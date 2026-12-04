@@ -317,8 +317,12 @@ export interface SchedulerDeps {
 }
 
 // Le plafond de la fenêtre est partagé, avec priorité aux jobs `retro`.
-export function scheduleMaintenance(now: Date, deps: SchedulerDeps): number {
-  if (!deps.enabled || !inWindow(now, deps.window)) return 0;
+export function scheduleMaintenance(
+  now: Date,
+  deps: SchedulerDeps,
+  pendantAttente = false,
+): number {
+  if (!deps.enabled || inWindow(now, deps.window) === pendantAttente) return 0;
   // La fenêtre suit l'heure locale du planificateur, y compris après minuit.
   const [hour, minute] = deps.window.split('-')[0]!.split(':').map(Number);
   const start = new Date(now);
@@ -330,7 +334,7 @@ export function scheduleMaintenance(now: Date, deps: SchedulerDeps): number {
   if (max <= 0) return 0;
   let n = 0;
   for (const id of retroCandidates(deps.db, max)) {
-    if (deps.jobs.enqueue('retro', id)) n++;
+    if (deps.jobs.enqueue('retro', id, false, pendantAttente)) n++;
   }
   if (n >= max) return n;
   const tags = existingTags(deps.store, LESSON_NS);
@@ -351,7 +355,7 @@ export function scheduleMaintenance(now: Date, deps: SchedulerDeps): number {
     ) {
       continue;
     }
-    if (deps.jobs.enqueue('maintain', page.slug)) n++;
+    if (deps.jobs.enqueue('maintain', page.slug, false, pendantAttente)) n++;
   }
   return n;
 }

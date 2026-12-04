@@ -84,7 +84,7 @@ test('Claude conserve un zéro explicite et rend null les mesures absentes', () 
   ]);
 });
 
-test('Claude signale les quotas hors statut allowed et transmet uniquement les champs normalisés', () => {
+test('Claude transmet les champs normalisés des signaux de dépassement de quota', () => {
   const { emettre, evenements } = demarrerClaude();
   for (const information of [
     { status: 'allowed', rateLimitType: 'five_hour', resetsAt: 2_000_000_001 },
@@ -99,7 +99,8 @@ test('Claude signale les quotas hors statut allowed et transmet uniquement les c
     emettre({ type: 'rate_limit_event', rate_limit_info: information });
   }
 
-  expect(evenements).toStrictEqual([
+  const signaux = evenements.filter((e) => e.type !== 'quota' || String(e.statut) !== 'allowed');
+  expect(signaux).toStrictEqual([
     { type: 'quota', statut: 'allowed_warning', kind: 'five_hour', resetsAt: 2_000_000_002 },
     { type: 'quota', statut: 'rejected', kind: 'seven_day', resetsAt: null },
   ]);

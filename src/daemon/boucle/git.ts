@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
 export function lireConfigGitGlobale() {
@@ -58,6 +58,7 @@ function executerGit(
   env: NodeJS.ProcessEnv,
   timeout: number,
   entree?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   return new Promise((resoudre, rejeter) => {
     const enfant = execFile(
@@ -67,6 +68,7 @@ function executerGit(
         cwd: depot,
         env: { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
         timeout,
+        signal,
         killSignal: 'SIGKILL',
         maxBuffer: 64 * 1024 * 1024,
       },
@@ -77,7 +79,12 @@ function executerGit(
   });
 }
 
-export function gitBoucle(depot: string, args: string[], entree?: string): Promise<string> {
+export function gitBoucle(
+  depot: string,
+  args: string[],
+  entree?: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const lectureLongue =
     (args[0] === 'worktree' && args[1] === 'add') ||
     (args[0] === 'status' && args.some((arg) => /^--ignored(?:=|$)/.test(arg)));
@@ -87,7 +94,26 @@ export function gitBoucle(depot: string, args: string[], entree?: string): Promi
     { ...environnementGate(), ...configGitGlobale() },
     lectureLongue ? 60_000 : 10_000,
     entree,
+    signal,
   );
+}
+
+export function lireManifesteBase(depot: string, base: string): string | undefined {
+  try {
+    return execFileSync(
+      'git',
+      [...protectionsGit, 'show', '--end-of-options', `refs/heads/${base}:agent.yml`],
+      {
+        cwd: depot,
+        env: { ...environnementGate(), ...configGitGlobale(), GIT_OPTIONAL_LOCKS: '0' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1000,
+      },
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 const hote = '[a-zA-Z0-9.][a-zA-Z0-9.-]*';

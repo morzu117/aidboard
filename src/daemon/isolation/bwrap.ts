@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { OPTIONS_GIT_SUJET } from '../git/exec.js';
@@ -21,6 +22,23 @@ export const POINTS_PROJET = [
   ['.mcp.json', false],
 ] as const;
 
+export const FICHIERS_ABONNEMENT = {
+  claude: '.claude/.credentials.json',
+  codex: '.codex/auth.json',
+} as const;
+
+export type FournisseurPreparation = keyof typeof FICHIERS_ABONNEMENT;
+
+export function homeIsolation(): string {
+  return process.env.HOME ?? homedir();
+}
+
+export class IsolationPreparationInactive extends Error {
+  constructor() {
+    super('isolation_inactive');
+  }
+}
+
 const IDENTIFIANTS_AGENTS = ['.claude/.credentials.json', '.claude.json', '.codex/auth.json'];
 
 interface FsIsolation {
@@ -40,18 +58,152 @@ function validerChemin(nom: string, chemin: string): void {
   }
 }
 
+export function fichierAbonnement(
+  home: string,
+  genre: FournisseurPreparation,
+  fs: FsIsolation,
+): string | undefined {
+  const relatif = FICHIERS_ABONNEMENT[genre];
+  const chemin = join(home, relatif);
+  if (!fs.existsSync(chemin) || !fs.statSync(chemin).isFile()) return undefined;
+  if (fs.realpathSync && fs.realpathSync(chemin) !== join(fs.realpathSync(home), relatif))
+    return undefined;
+  return chemin;
+}
+
+function contient(racine: string, chemin: string): boolean {
+  return racine === '/' || chemin === racine || chemin.startsWith(racine + '/');
+}
+
+function argvPreparation(
+  profil: ProfilIsolation,
+  masques: string[],
+  genre: FournisseurPreparation,
+  executables: string[],
+  fs: FsIsolation,
+): string[] {
+  const { home, worktree, aidHome, fichierVide } = profil;
+  const argv = [
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    '/run',
+    '--die-with-parent',
+    '--unshare-pid',
+    '--new-session',
+  ];
+  const monter = (chemin: string) => {
+    validerChemin('montage de préparation', chemin);
+    argv.push('--ro-bind', chemin, chemin);
+  };
+  monter('/usr');
+  for (const chemin of ['/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32']) {
+    if (!fs.existsSync(chemin)) continue;
+    const cible = fs.realpathSync?.(chemin);
+    if (cible && cible !== chemin && contient('/usr', cible)) argv.push('--symlink', cible, chemin);
+    else monter(chemin);
+  }
+  for (const relatif of [
+    'resolv.conf',
+    'hosts',
+    'host.conf',
+    'gai.conf',
+    'passwd',
+    'group',
+    'nsswitch.conf',
+    'localtime',
+    'ssl/certs',
+    'ssl/cert.pem',
+    'ca-certificates',
+    'pki/ca-trust',
+    'pki/tls/certs',
+  ]) {
+    const chemin = join('/etc', relatif);
+    if (fs.existsSync(chemin)) monter(chemin);
+  }
+
+  if (
+    ['/usr', '/etc', '/proc', '/dev', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32'].some(
+      (racine) => contient(home, racine) || contient(racine, home),
+    )
+  )
+    throw new IsolationPreparationInactive();
+  argv.push('--tmpfs', home);
+  const identifiant = fichierAbonnement(home, genre, fs);
+  if (identifiant) monter(identifiant);
+
+  const racines = [...new Set([...executables, worktree])];
+  for (const chemin of racines) {
+    if (contient(chemin, home) || contient(aidHome, chemin))
+      throw new IsolationPreparationInactive();
+    if (!contient('/usr', chemin)) monter(chemin);
+  }
+
+  const proteges = identifiant ? [...racines, identifiant] : racines;
+  const cibles = new Map<string, 'dossier' | 'fichier'>();
+  for (const chemin of [aidHome, ...masques]) {
+    validerChemin('masque de préparation', chemin);
+    const existe = fs.lstatSync
+      ? fs.lstatSync(chemin, { throwIfNoEntry: false })
+      : fs.existsSync(chemin);
+    if (!existe) continue;
+    const cible = fs.realpathSync?.(chemin) ?? resolve(chemin);
+    const statut = fs.statSync(cible);
+    if (statut.isDirectory()) cibles.set(cible, 'dossier');
+    else if (statut.isFile() && fichierVide) cibles.set(cible, 'fichier');
+    else throw new IsolationPreparationInactive();
+  }
+  const dossiers: string[] = [];
+  for (const [cible, type] of [...cibles].sort(([a], [b]) => a.length - b.length)) {
+    if (dossiers.some((dossier) => contient(dossier, cible))) continue;
+    if (contient(cible, home) || proteges.some((racine) => contient(cible, racine)))
+      throw new IsolationPreparationInactive();
+    if (type === 'dossier') {
+      argv.push('--tmpfs', cible);
+      dossiers.push(cible);
+    } else argv.push('--ro-bind', fichierVide!, cible);
+  }
+  argv.push('--remount-ro', '/', '--chdir', worktree);
+  return argv;
+}
+
 export function argvBwrap(
   profil: ProfilIsolation,
   {
     pty,
     sourcePreuve,
     masquerIdentifiants,
-  }: { pty: boolean; sourcePreuve?: string; masquerIdentifiants?: boolean },
+    masquesPreparation,
+    executablesPreparation,
+    genrePreparation,
+  }: {
+    pty: boolean;
+    sourcePreuve?: string;
+    masquerIdentifiants?: boolean;
+    masquesPreparation?: string[];
+    executablesPreparation?: string[];
+    genrePreparation?: FournisseurPreparation;
+  },
   fs: FsIsolation,
 ): string[] {
   for (const [nom, chemin] of Object.entries(profil)) {
     if (chemin === undefined) continue;
     validerChemin(nom, chemin);
+  }
+
+  if (masquesPreparation) {
+    if (!genrePreparation) throw new IsolationPreparationInactive();
+    return argvPreparation(
+      profil,
+      masquesPreparation,
+      genrePreparation,
+      executablesPreparation ?? [],
+      fs,
+    );
   }
 
   const { worktree, gitCommun, gitDir, home, aidHome, spool, piecesJointes } = profil;

@@ -14,6 +14,7 @@ type FinTour = Pick<
 
 export interface MesuresEtape {
   dureeMs: number | null;
+  preemptionMs?: number;
   tours: number | null;
   tempsActifMs: { cli: number | null; daemon: number | null } | null;
   jetons: Jetons | null;

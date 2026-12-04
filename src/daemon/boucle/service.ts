@@ -15,7 +15,18 @@ import {
 } from './mergeur.js';
 import { lireMesuresSujet } from './mesures-sujet.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  fichierAbonnement,
+  homeIsolation,
+  IsolationPreparationInactive,
+  type FournisseurPreparation,
+} from '../isolation/bwrap.js';
+import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
 import { verifierAcceptation } from '../../acceptation/verifier.js';
@@ -46,9 +57,11 @@ import {
 } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
 import { lirePerimetre } from './perimetre.js';
-import { lireReglagesBoucle } from './reglages.js';
+import { bornerDelaiPreparation, budgetPreparationMs, lireReglagesBoucle } from './reglages.js';
 import {
   contexteConfigGitGlobale,
+  lireManifesteBase,
+  environnementGate,
   gitBoucle,
   gitLivraison,
   lireBaseDistante,
@@ -64,6 +77,7 @@ import {
   mesuresPubliques,
   mesuresVides,
   type ChronologieBoucle,
+  type MesuresEtape,
 } from './mesures.js';
 
 type DependancesConducteur = Parameters<typeof executer>[2];
@@ -82,7 +96,7 @@ type EvenementAgent =
       'usage' | 'durationMs' | 'costUsd'
     >)
   | Extract<ConversationEvent, { type: 'quota' }>
-  | { type: 'exit' }
+  | { type: 'exit'; message?: string }
   | { type: 'needs_input'; question: string }
   | { type: 'session'; sessionId: string; modele?: string };
 interface Sujet {
@@ -102,6 +116,7 @@ interface EtatService extends EtatBoucle {
   empreinteGo?: EmpreinteEnvironnement;
   metadonneesGit?: EmpreinteEnvironnement;
   plan?: string;
+  brouillonInitial?: { texte: string; baseAncienne: boolean };
   namespace?: string;
   interventions?: number;
   escalade?: {
@@ -120,6 +135,86 @@ interface EtatService extends EtatBoucle {
   shaMerge?: string;
 }
 type Boucle = NonNullable<ReturnType<typeof depotBoucle.lire>> & { etat: EtatService };
+type EtatPreparation = {
+  sujetId: string | null;
+  tentatives: number;
+  raisonArret: string | null;
+  brouillon: string | null;
+};
+
+interface DesignationPreparation {
+  sujet_id: string;
+  designe_le: string;
+  tentatives: number;
+  brouillon: string | null;
+  raison_arret: string | null;
+  tete_base: string | null;
+  temps_agent_ms: number;
+  mesures: string;
+}
+
+interface TentativePreparation {
+  designation: DesignationPreparation;
+  agentId: string;
+  genre: FournisseurPreparation;
+  dossier: string;
+  tete: string;
+  debut: number;
+  echeance: number;
+  quotaMax: number;
+  quotaAgeMax: number;
+  mesures: MesuresEtape;
+}
+
+function lireIdentifiants(genre: FournisseurPreparation) {
+  try {
+    const home = homeIsolation();
+    const fichier = fichierAbonnement(home, genre, { existsSync, realpathSync, statSync });
+    if (fichier) return JSON.parse(readFileSync(fichier, 'utf8'));
+  } catch {
+    // Le fichier et les erreurs de décodage peuvent contenir des identifiants.
+  }
+}
+
+function verifierAbonnement(genre: FournisseurPreparation, fin: number) {
+  const identifiants = lireIdentifiants(genre);
+  if (
+    identifiants?.auth_mode === 'apikey' ||
+    (typeof identifiants?.OPENAI_API_KEY === 'string' && identifiants.OPENAI_API_KEY.length > 0)
+  )
+    return 'cle_api';
+  let expiration: unknown;
+  if (genre === 'claude') {
+    expiration = identifiants?.claudeAiOauth?.expiresAt;
+  } else if (typeof identifiants?.tokens?.access_token === 'string') {
+    const segments = identifiants.tokens.access_token.split('.');
+    if (segments.length === 3 && /^[A-Za-z0-9_-]+$/.test(segments[1])) {
+      try {
+        // Lecture de la date uniquement. Le fournisseur vérifie le jeton.
+        const { exp } = JSON.parse(Buffer.from(segments[1], 'base64url').toString('utf8'));
+        if (typeof exp === 'number') expiration = exp * 1000;
+      } catch {
+        // Le jeton est traité comme illisible.
+      }
+    }
+  }
+  if (typeof expiration !== 'number' || !Number.isFinite(expiration))
+    return 'jeton_expiration_inconnue';
+  return expiration <= fin + 60 * 60_000 ? 'jeton_proche_expiration' : null;
+}
+
+const verrouPreparation = ':preparation';
+const executerFichier = promisify(execFile);
+
+function attendPreparation(etat: EtatBoucle) {
+  const sousEtat = etat.etapes.at(-1)?.sousEtat;
+  return (
+    etat.phase === 'attente_go' ||
+    etat.phase === 'escalade' ||
+    (etat.phase === 'merge_en_cours' && (sousEtat === 'ci' || sousEtat === 'attente'))
+  );
+}
+
 const terminal = (phase: EtatBoucle['phase']) =>
   phase === 'arretee' || phase === 'livraison_prete' || phase === 'mergee';
 function empreintePlan(page?: MemoryPage) {
@@ -170,6 +265,13 @@ export class ServiceBoucle {
   private readonly configGitGlobale = lireConfigGitGlobale();
   private readonly maintenant: () => number;
   private fermeture?: Promise<void>;
+  private preparation?: TentativePreparation;
+  private copiePreparation?: AbortController;
+  private dernierePasseMemoireEnAttente = -Infinity;
+  private readonly quotasPreparation = new Map<
+    FournisseurPreparation,
+    { valeur: number | Extract<ConversationEvent, { type: 'quota' }>['statut']; recuLe: number }
+  >();
   private readonly gates = new Map<
     string,
     { controle: AbortController; cause?: 'arreter' | 'tic' | 'plan' | 'fermer' }
@@ -183,6 +285,17 @@ export class ServiceBoucle {
       evenements?: EventStore;
       agents: Agents;
       maintenant?: () => number;
+      planifierMemoireEnAttente?: () => void;
+      preparation?: {
+        refus: () => 'isolation_inactive' | 'cle_api' | 'preparation_non_recoltee' | null;
+        lancer: (
+          sujetId: string,
+          genre: FournisseurPreparation,
+          depot: string,
+          copie: string,
+        ) => string;
+        arreter: (agentId: string) => Promise<void>;
+      };
       lancerGate?: typeof lancerGate;
       isolationGate?: (
         sujetId: string,
@@ -369,6 +482,7 @@ export class ServiceBoucle {
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
       plan: plan === undefined ? null : textePublic(plan),
+      ...(etat?.brouillonInitial && { brouillonInitial: textePublic(etat.brouillonInitial.texte) }),
       escalade: escalade
         ? {
             raison: escalade.raison,
@@ -455,7 +569,328 @@ export class ServiceBoucle {
       throw new AidHttpError(409, 'Une session est déjà active sur ce sujet');
   }
 
+  lirePreparation() {
+    const ligne = this.lireDesignationPreparation();
+    const mesures = JSON.parse(ligne?.mesures ?? '[]') as MesuresEtape[];
+    const enCours =
+      ligne !== undefined &&
+      this.preparation?.designation.sujet_id === ligne.sujet_id &&
+      this.preparation.designation.designe_le === ligne.designe_le;
+    const projet = ligne
+      ? (this.deps.db
+          .prepare(
+            'SELECT w.root, t.base FROM topics t JOIN workspaces w ON w.id = t.workspace_id WHERE t.id = ?',
+          )
+          .get(ligne.sujet_id) as { root: string; base: string } | undefined)
+      : undefined;
+    return {
+      ...this.lireEtatDesignation(),
+      enCours,
+      tempsAgentMs: ligne?.temps_agent_ms ?? 0,
+      budgetAgentMs: budgetPreparationMs(projet && lireManifesteBase(projet.root, projet.base)),
+      mesures,
+      dernierePreemptionMs:
+        mesures.findLast(({ preemptionMs }) => preemptionMs != null)?.preemptionMs ?? null,
+    };
+  }
+
+  private lireEtatDesignation(): EtatPreparation {
+    const ligne = this.deps.db
+      .prepare(
+        'SELECT sujet_id AS sujetId, tentatives, raison_arret AS raisonArret, brouillon FROM boucle_preparation',
+      )
+      .get() as EtatPreparation | undefined;
+    return ligne ?? { sujetId: null, tentatives: 0, raisonArret: null, brouillon: null };
+  }
+
+  async designerSuivant(sujetId: string | null): Promise<EtatPreparation> {
+    const changer = async () => {
+      const avant = this.lireEtatDesignation().sujetId;
+      const resultat = this.enregistrerDesignation(sujetId);
+      if (avant !== resultat.sujetId) {
+        this.copiePreparation?.abort();
+        await this.terminerPreparation(performance.now());
+      }
+      return resultat;
+    };
+    if (this.copiePreparation && !this.preparation) return changer();
+    return this.avecVerrou(verrouPreparation, changer);
+  }
+
+  private enregistrerDesignation(sujetId: string | null): EtatPreparation {
+    const { db } = this.deps;
+    return db
+      .transaction(() => {
+        if (sujetId !== null) {
+          const sujet = db.prepare('SELECT state FROM topics WHERE id = ?').get(sujetId) as
+            Pick<Sujet, 'state'> | undefined;
+          if (!sujet) throw new AidHttpError(404, 'sujet_inconnu');
+          if (sujet.state !== 'active') throw new AidHttpError(409, 'sujet_non_actif');
+          const boucle = db
+            .prepare(
+              "SELECT 1 FROM boucles WHERE sujet_id = ? AND phase NOT IN ('arretee', 'livraison_prete', 'mergee')",
+            )
+            .get(sujetId);
+          if (boucle) throw new AidHttpError(409, 'boucle_non_terminale');
+        }
+        const preparation = this.lireEtatDesignation();
+        if (preparation.sujetId === sujetId) return preparation;
+
+        db.prepare('DELETE FROM boucle_preparation').run();
+        if (sujetId !== null) {
+          const maintenant = new Date(this.maintenant()).toISOString();
+          db.prepare(
+            'INSERT INTO boucle_preparation (sujet_id, designe_le, modifie_le) VALUES (?, ?, ?)',
+          ).run(sujetId, maintenant, maintenant);
+        }
+        return this.lireEtatDesignation();
+      })
+      .immediate();
+  }
+
+  releverQuotaPreparation(
+    genre: FournisseurPreparation,
+    valeur: Extract<ConversationEvent, { type: 'quota' }>['statut'] | number,
+  ) {
+    this.quotasPreparation.set(genre, { valeur, recuLe: this.maintenant() });
+  }
+
+  private verifierQuota(genre: FournisseurPreparation, quotaMax: number, quotaAgeMax: number) {
+    const quota = this.quotasPreparation.get(genre);
+    if (!quota) return 'quota_inconnu';
+    const age = this.maintenant() - quota.recuLe;
+    if (age < 0 || age >= quotaAgeMax * 60_000) return 'quota_inconnu';
+    if (genre === 'claude') {
+      if (typeof quota.valeur === 'number') return 'quota_inconnu';
+      return quota.valeur === 'allowed' ? null : 'quota_depasse';
+    }
+    if (typeof quota.valeur !== 'number') return 'quota_inconnu';
+    return quota.valeur > quotaMax ? 'quota_depasse' : null;
+  }
+
+  private lireDesignationPreparation() {
+    return this.deps.db.prepare('SELECT * FROM boucle_preparation').get() as
+      DesignationPreparation | undefined;
+  }
+
+  private raisonPreparation(designation: DesignationPreparation, raison: string) {
+    if (designation.raison_arret === raison) return;
+    this.deps.db
+      .prepare(
+        'UPDATE boucle_preparation SET raison_arret = ?, modifie_le = ? WHERE sujet_id = ? AND designe_le = ?',
+      )
+      .run(
+        raison,
+        new Date(this.maintenant()).toISOString(),
+        designation.sujet_id,
+        designation.designe_le,
+      );
+  }
+
+  private preempterPreparation(debut: number, humaine = true) {
+    if (!this.preparation && this.copiePreparation) {
+      this.copiePreparation.abort();
+      return;
+    }
+    if (!this.preparation && !this.verrous.has(verrouPreparation)) return;
+    return this.avecVerrou(verrouPreparation, () =>
+      this.terminerPreparation(debut, null, null, humaine),
+    );
+  }
+
+  private async terminerPreparation(
+    preemption?: number,
+    raison: string | null = null,
+    brouillon: string | null = null,
+    humaine = preemption !== undefined,
+  ) {
+    const tentative = this.preparation;
+    const agents = this.deps.preparation;
+    if (!tentative || !agents) return;
+    const { designation, agentId, dossier, tete, debut, mesures } = tentative;
+    await agents.arreter(agentId);
+    this.preparation = undefined;
+    mesures.dureeMs = Math.max(0, this.maintenant() - debut);
+    if (preemption !== undefined) mesures.preemptionMs = performance.now() - preemption;
+    const historique = JSON.parse(designation.mesures) as MesuresEtape[];
+    this.deps.db
+      .prepare(
+        `UPDATE boucle_preparation
+         SET raison_arret = ?, brouillon = ?, tete_base = ?, temps_agent_ms = temps_agent_ms + ?,
+             mesures = ?, modifie_le = ?, tentatives = tentatives - ?
+         WHERE sujet_id = ? AND designe_le = ?`,
+      )
+      .run(
+        raison,
+        brouillon,
+        brouillon === null ? null : tete,
+        mesures.dureeMs,
+        JSON.stringify([...historique, mesuresPubliques(mesures)]),
+        new Date(this.maintenant()).toISOString(),
+        humaine ? 1 : 0,
+        designation.sujet_id,
+        designation.designe_le,
+      );
+    await rm(dossier, { recursive: true, force: true });
+  }
+
+  private fenetrePreparation() {
+    if (this.gates.size) return false;
+    const etats = this.sujetsActifs().flatMap((id) => this.chercher(id)?.etat ?? []);
+    return (
+      etats.some(attendPreparation) &&
+      etats.every((etat) => attendPreparation(etat) || terminal(etat.phase))
+    );
+  }
+
+  private refusTentative(tentative: TentativePreparation) {
+    if (this.maintenant() >= tentative.echeance) return 'budget_epuise';
+    const quota = this.verifierQuota(tentative.genre, tentative.quotaMax, tentative.quotaAgeMax);
+    return quota === 'quota_depasse' ? quota : null;
+  }
+
+  private async ticPreparation(preparationAuDebut: TentativePreparation | undefined) {
+    const agents = this.deps.preparation;
+    if (
+      !agents ||
+      this.verrous.has(verrouPreparation) ||
+      (!this.preparation && !this.lireDesignationPreparation())
+    )
+      return;
+    await this.avecVerrou(verrouPreparation, async () => {
+      if (this.fermeture) return;
+      const designation = this.lireDesignationPreparation();
+      const ouverte = this.fenetrePreparation();
+      const active = this.preparation;
+      if (active) {
+        if (
+          !ouverte ||
+          active.designation.designe_le !== designation?.designe_le ||
+          active.designation.sujet_id !== designation?.sujet_id
+        ) {
+          await this.terminerPreparation(performance.now(), null, null, false);
+        } else {
+          const refus = this.refusTentative(active);
+          if (refus) await this.terminerPreparation(undefined, refus);
+        }
+        return;
+      }
+      if (preparationAuDebut || !ouverte || !designation || designation.brouillon !== null) return;
+      if (['isolation_inactive', 'erreur_lancement'].includes(designation.raison_arret ?? ''))
+        return;
+      if ([...this.verrous.keys()].some((cle) => cle !== verrouPreparation)) return;
+      const refus = agents.refus();
+      if (refus) return this.raisonPreparation(designation, refus);
+      const sujet = this.deps.db
+        .prepare(
+          'SELECT w.root AS depot, t.base, t.title FROM topics t JOIN workspaces w ON w.id = t.workspace_id WHERE t.id = ?',
+        )
+        .get(designation.sujet_id) as { depot: string; base: string; title: string };
+      const controle = new AbortController();
+      this.copiePreparation = controle;
+      const { signal } = controle;
+      let dossier: string | undefined;
+      let demarree = false;
+      try {
+        const tete = (
+          await gitBoucle(
+            sujet.depot,
+            ['rev-parse', '--verify', `refs/heads/${sujet.base}^{commit}`],
+            undefined,
+            signal,
+          )
+        ).trim();
+        const reglages = await lireReglagesBoucle(sujet.depot, tete);
+        signal.throwIfAborted();
+        const genre = reglages.genres.plan;
+        if (genre === 'codex' && designation.raison_arret === 'quota_depasse') {
+          const historique = JSON.parse(designation.mesures) as MesuresEtape[];
+          if (historique.at(-1)?.quotas?.rejected) return;
+        }
+        const { quotaMax, quotaAgeMax } = reglages.preparation;
+        const verifierQuota = () => this.verifierQuota(genre, quotaMax, quotaAgeMax);
+        const restant =
+          bornerDelaiPreparation(reglages.delais.plan) * 60_000 - designation.temps_agent_ms;
+        if (restant <= 0 || designation.tentatives >= 3)
+          return this.raisonPreparation(designation, 'budget_epuise');
+        const quota = verifierQuota();
+        if (quota) return this.raisonPreparation(designation, quota);
+        const abonnement = verifierAbonnement(genre, this.maintenant() + restant);
+        if (abonnement) return this.raisonPreparation(designation, abonnement);
+        dossier = await mkdtemp(join(tmpdir(), `aid-preparation-${process.pid}-`));
+        signal.throwIfAborted();
+        const copie = join(dossier, 'base');
+        const archive = join(dossier, 'base.tar');
+        await mkdir(copie);
+        await gitBoucle(
+          sujet.depot,
+          ['archive', '--format=tar', `--output=${archive}`, tete],
+          undefined,
+          signal,
+        );
+        await executerFichier('tar', ['-xf', archive, '-C', copie], {
+          env: environnementGate(),
+          timeout: 10_000,
+          killSignal: 'SIGKILL',
+          signal,
+        });
+        await rm(archive);
+        for (const relatif of ['.claude', '.codex', '.mcp.json']) {
+          await rm(join(copie, relatif), { recursive: true, force: true });
+        }
+        if (
+          signal.aborted ||
+          this.fermeture ||
+          !this.fenetrePreparation() ||
+          [...this.verrous.keys()].some((cle) => cle !== verrouPreparation) ||
+          this.lireDesignationPreparation()?.sujet_id !== designation.sujet_id
+        )
+          return;
+        const blocage =
+          agents.refus() ??
+          verifierQuota() ??
+          verifierAbonnement(genre, this.maintenant() + restant);
+        if (blocage) return this.raisonPreparation(designation, blocage);
+        const debut = this.maintenant();
+        const agentId = agents.lancer(designation.sujet_id, genre, sujet.depot, copie);
+        this.preparation = {
+          designation,
+          agentId,
+          genre,
+          dossier,
+          tete,
+          debut,
+          echeance: debut + restant,
+          quotaMax,
+          quotaAgeMax,
+          mesures: mesuresVides('plan'),
+        };
+        demarree = true;
+        this.deps.db
+          .prepare(
+            'UPDATE boucle_preparation SET tentatives = tentatives + 1, raison_arret = NULL, modifie_le = ? WHERE sujet_id = ? AND designe_le = ?',
+          )
+          .run(new Date(debut).toISOString(), designation.sujet_id, designation.designe_le);
+        await this.deps.agents.ecrire(
+          agentId,
+          `Prépare un brouillon de plan pour le sujet suivant. Lis la copie de la base, puis rends ton brouillon dans ta réponse finale.\n\nSujet : ${sujet.title}`,
+        );
+      } catch (erreur) {
+        if (signal.aborted) return;
+        if (erreur instanceof IsolationPreparationInactive)
+          return this.raisonPreparation(designation, 'isolation_inactive');
+        console.error('Préparation : erreur_lancement');
+        if (demarree) await this.terminerPreparation(undefined, 'erreur_lancement');
+        else this.raisonPreparation(designation, 'erreur_lancement');
+      } finally {
+        this.copiePreparation = undefined;
+        if (!demarree && dossier) await rm(dossier, { recursive: true, force: true });
+      }
+    });
+  }
+
   lancer(sujetId: string) {
+    const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
       const sujet = this.sujet(sujetId);
       const precedente = this.chercher(sujetId);
@@ -465,6 +900,7 @@ export class ServiceBoucle {
         (precedente && !terminal(precedente.etat.phase))
       )
         throw new AidHttpError(409, 'Le sujet ne peut pas démarrer une boucle');
+      await this.preempterPreparation(reception);
       this.verifierAbsenceSession(sujetId);
       const metadonneesGit = await empreinteMetadonnees(sujet.worktree);
       const tete = await this.git(sujet, 'rev-parse', 'HEAD');
@@ -473,6 +909,7 @@ export class ServiceBoucle {
         '--verify',
         `refs/remotes/origin/${sujet.base}`,
       ]);
+      let teteBaseCourante: string | undefined;
       if (distante.ok) {
         const connue = await lireBaseDistante(sujet.worktree, sujet.base).catch(() => {
           throw new AidHttpError(409, 'Impossible de lire la base distante');
@@ -480,6 +917,7 @@ export class ServiceBoucle {
         const [teteBase] = connue.split('\t');
         if (!teteBase || !/^[a-f0-9]{40}$/.test(teteBase))
           throw new AidHttpError(409, 'La tête de la base est introuvable');
+        teteBaseCourante = teteBase;
         const aJour = await gitSujet(sujet.worktree, [
           'merge-base',
           '--is-ancestor',
@@ -532,17 +970,34 @@ export class ServiceBoucle {
         });
         this.actualiserChronologie(boucle, debut, monotone);
       });
+      const baseLocale =
+        this.lireDesignationPreparation()?.sujet_id === sujetId
+          ? await gitSujet(sujet.worktree, ['rev-parse', '--verify', `refs/heads/${sujet.base}`])
+          : undefined;
+      const designation = this.lireDesignationPreparation();
+      if (designation?.sujet_id === sujetId && designation.brouillon !== null) {
+        boucle.etat.brouillonInitial = {
+          texte: designation.brouillon,
+          baseAncienne:
+            designation.tete_base !== null &&
+            [baseLocale?.ok ? baseLocale.stdout : undefined, teteBaseCourante].some(
+              (base) => base !== undefined && base !== designation.tete_base,
+            ),
+        };
+      }
       depotBoucle.creer(this.deps.db, boucle);
       await this.conduire(boucle, sujet, { type: 'lancer_etape', etape: 'plan' });
     });
   }
 
   go(sujetId: string) {
+    const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
       const boucle = this.exiger(sujetId, 'attente_go');
       const sujet = this.sujet(sujetId);
       const page = this.pageMemoire(boucle.etat, sujet, 'plan');
       if (!page?.body.trim() || page.closed) throw new AidHttpError(409, 'Le plan est absent');
+      await this.preempterPreparation(reception);
       const changementsGit = await this.verifierMetadonnees(boucle, sujet);
       if (changementsGit.length) {
         await this.escalader(boucle, 'scope', changementsGit);
@@ -596,11 +1051,13 @@ export class ServiceBoucle {
   }
 
   repondre(sujetId: string, reponse: string) {
+    const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
       const boucle = this.exiger(sujetId, 'escalade');
       const etape = boucle.etat.etapes.at(-1);
       if (!reponse.trim() || !etape?.agentId || !boucle.etat.phaseSuspendue)
         throw new AidHttpError(409, 'Aucune question en attente');
+      await this.preempterPreparation(reception);
       await this.deps.agents.ecrire(etape.agentId, reponse);
       boucle.etat.phase = boucle.etat.phaseSuspendue;
       delete boucle.etat.phaseSuspendue;
@@ -617,6 +1074,7 @@ export class ServiceBoucle {
   }
 
   arreter(sujetId: string) {
+    const reception = performance.now();
     this.interrompreGate(sujetId, 'arreter');
     return this.avecVerrou(sujetId, async () => {
       const boucle = this.exiger(sujetId);
@@ -624,6 +1082,7 @@ export class ServiceBoucle {
       boucle.etat.phase = boucle.etat.phaseSuspendue ?? boucle.etat.phase;
       delete boucle.etat.phaseSuspendue;
       delete boucle.etat.escalade;
+      await this.preempterPreparation(reception);
       await this.appliquer(boucle, this.sujet(sujetId), { type: 'arreter' });
     });
   }
@@ -643,6 +1102,8 @@ export class ServiceBoucle {
     const maintenant = this.maintenant();
     const { etat, actions } = transition(avant, evenement, maintenant);
     if (etat === avant) return;
+    if (attendPreparation(avant) && !attendPreparation(etat))
+      await this.preempterPreparation(performance.now());
     boucle.etat = etat;
     this.mesurerTransition(boucle, avant, maintenant);
     this.sauver(boucle);
@@ -712,6 +1173,7 @@ export class ServiceBoucle {
       revue,
       message: {
         plan: etat.plan ?? '',
+        brouillon: etat.brouillonInitial,
         empreintePlan: etat.empreintePlan ?? '',
         sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug },
         commitTests: etat.tests?.commits.join(', '),
@@ -905,7 +1367,36 @@ export class ServiceBoucle {
     evenement: EvenementAgent,
     reponse?: { texteFinal: string | null | undefined },
   ) {
-    if (this.fermeture) return;
+    if (this.fermeture || (evenement.type === 'quota' && evenement.statut === 'allowed')) return;
+    if (this.preparation?.agentId === sessionId) {
+      if (evenement.type === 'session') return;
+      await this.avecVerrou(verrouPreparation, async () => {
+        const tentative = this.preparation;
+        if (tentative?.agentId !== sessionId) return;
+        if (evenement.type === 'quota') {
+          tentative.mesures = ajouterQuota(tentative.mesures, evenement);
+          if (evenement.statut === 'rejected' || tentative.genre === 'claude')
+            await this.terminerPreparation(undefined, 'quota_depasse');
+        } else if (evenement.type === 'turn_end') {
+          tentative.mesures = ajouterTour(
+            tentative.mesures,
+            evenement,
+            Math.max(0, this.maintenant() - tentative.debut),
+          );
+          const refus = this.refusTentative(tentative);
+          const texte = reponse ? reponse.texteFinal : evenement.texteFinal;
+          await this.terminerPreparation(undefined, refus, !refus && texte?.trim() ? texte : null);
+        } else {
+          const raison =
+            evenement.type === 'exit' && evenement.message?.startsWith('bwrap:')
+              ? 'erreur_lancement'
+              : null;
+          if (raison) console.error('Préparation : erreur_lancement');
+          await this.terminerPreparation(undefined, raison);
+        }
+      });
+      return;
+    }
     const reception =
       evenement.type === 'turn_end' ? collecter(() => performance.now()) : undefined;
     const ligne = this.deps.db
@@ -1467,6 +1958,8 @@ export class ServiceBoucle {
 
   async tic() {
     if (this.fermeture) return;
+    const preparationAuDebut = this.preparation;
+    let repriseMerge = false;
     for (const id of this.gates.keys()) {
       const boucle = this.chercher(id);
       if (!boucle) continue;
@@ -1488,6 +1981,11 @@ export class ServiceBoucle {
               boucle?.etat.livraison === 'preuves' &&
               ['livraison_prete', 'merge_en_cours'].includes(boucle.etat.phase)
             ) {
+              const echeance = boucle.etat.etapes.at(-1)?.echeance;
+              if (echeance != null && this.maintenant() >= echeance) {
+                repriseMerge = true;
+                await this.preempterPreparation(performance.now(), false);
+              }
               await this.piloterMerge(boucle, this.sujet(id));
               return;
             }
@@ -1497,6 +1995,7 @@ export class ServiceBoucle {
             if (await this.planChange(boucle, sujet)) return;
             const echeance = boucle.etat.etapes.at(-1)?.echeance;
             if (boucle.etat.phaseSuspendue && echeance != null && this.maintenant() >= echeance) {
+              await this.preempterPreparation(performance.now(), false);
               boucle.etat.phase = boucle.etat.phaseSuspendue;
               delete boucle.etat.phaseSuspendue;
               delete boucle.etat.escalade;
@@ -1505,6 +2004,19 @@ export class ServiceBoucle {
           }),
         ),
     );
+    // Un merge qui reprend peut ouvrir une nouvelle escalade dans le même tic.
+    if (
+      this.deps.planifierMemoireEnAttente &&
+      this.maintenant() - this.dernierePasseMemoireEnAttente >= 15 * 60_000 &&
+      !this.fermeture &&
+      !repriseMerge &&
+      ![...this.verrous.keys()].some((cle) => cle !== verrouPreparation) &&
+      this.fenetrePreparation()
+    ) {
+      this.dernierePasseMemoireEnAttente = this.maintenant();
+      this.deps.planifierMemoireEnAttente();
+    }
+    await this.ticPreparation(preparationAuDebut);
   }
 
   private consignerGroupe(boucle: Boucle, pid: number) {
@@ -1565,8 +2077,10 @@ export class ServiceBoucle {
   }
 
   private async fermerInterne() {
+    this.copiePreparation?.abort();
     for (const id of this.gates.keys()) this.interrompreGate(id, 'fermer');
     await Promise.allSettled(this.verrous.values());
+    await this.preempterPreparation(performance.now(), false);
     await Promise.allSettled(
       this.sujetsActifs().map(async (id) => {
         const etape = this.chercher(id)?.etat.etapes.at(-1);
