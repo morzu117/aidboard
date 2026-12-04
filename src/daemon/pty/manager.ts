@@ -323,7 +323,7 @@ export class AgentManager {
       );
       return { bwrapBin, profil };
     } catch (err) {
-      if (copiePreparation) throw new IsolationPreparationInactive();
+      if (copiePreparation) throw err;
       throw new AidHttpError(422, (err as Error).message);
     }
   }
@@ -598,18 +598,34 @@ export class AgentManager {
       }
     };
     signaler('SIGTERM');
-    const minuterie = setTimeout(() => signaler('SIGKILL'), 3000);
+    let delaiSortie: NodeJS.Timeout | undefined;
+    let minuterie: NodeJS.Timeout | undefined;
+    const limite = new Promise<void>((resoudre, rejeter) => {
+      minuterie = setTimeout(() => {
+        try {
+          signaler('SIGKILL');
+          delaiSortie = setTimeout(() => {
+            console.error('Préparation : sortie non confirmée 2000 ms après SIGKILL');
+            resoudre();
+          }, 2000);
+        } catch (erreur) {
+          rejeter(erreur);
+        }
+      }, 3000);
+    });
     try {
-      await groupe.sortie;
-      // Élimine aussi les éventuels descendants qui ont ignoré SIGTERM.
-      signaler('SIGKILL');
+      await Promise.race([groupe.sortie, limite]);
     } finally {
       clearTimeout(minuterie);
+      clearTimeout(delaiSortie);
       this.groupesBoucle.delete(agentId);
     }
   }
 
-  releverQuotaCompte?: (genre: 'claude' | 'codex', pourcentage: number) => void;
+  releverQuotaCompte?: (
+    genre: 'claude' | 'codex',
+    valeur: number | Extract<ConversationEvent, { type: 'quota' }>['statut'],
+  ) => void;
 
   /** Construction partagée du pilote (D59-D62) : `spawnStream` et la relance (A.6) en ont besoin à l'identique. */
   private createStream(o: {
@@ -674,6 +690,10 @@ export class AgentManager {
       ? (((bin, args, opts) => {
           const enfant = spawnProcess(bin, args, { ...opts, detached: true });
           const pid = enfant.pid;
+          if (o.preparation && !pid) {
+            enfant.on('error', () => {});
+            throw new Error('Processus de préparation introuvable après le lancement');
+          }
           if (pid) {
             const sortie = new Promise<void>((resoudre) => {
               enfant.once(o.preparation ? 'close' : 'exit', () => resoudre());
@@ -754,7 +774,7 @@ export class AgentManager {
       if (!o.preparation) throw erreur;
       this.streamSubscribers.delete(o.agentId);
       this.streams.delete(o.agentId);
-      throw new IsolationPreparationInactive();
+      throw erreur;
     }
     return { stream, command };
   }
@@ -974,6 +994,10 @@ export class AgentManager {
     stream.driver.onEvent((ev) => {
       // pilote remplacé par une relance sous le même agentId (A.6) : l'ancien n'écrit plus rien (review A.6)
       if (this.streams.get(stream.id) !== stream) return;
+      if (ev.type === 'quota' && stream.kind === 'claude') {
+        this.releverQuotaCompte?.('claude', ev.statut);
+        if (ev.statut === 'allowed') return;
+      }
       if (ev.type !== 'thinking') this.recordStreamEvent(stream, ev);
       // claude reprend seul à la notification d'une tâche de fond : un tour sans message envoyé, l'agent travaille
       if (

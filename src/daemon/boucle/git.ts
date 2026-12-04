@@ -58,6 +58,7 @@ function executerGit(
   env: NodeJS.ProcessEnv,
   timeout: number,
   entree?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   return new Promise((resoudre, rejeter) => {
     const enfant = execFile(
@@ -67,6 +68,7 @@ function executerGit(
         cwd: depot,
         env: { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
         timeout,
+        signal,
         killSignal: 'SIGKILL',
         maxBuffer: 64 * 1024 * 1024,
       },
@@ -77,7 +79,12 @@ function executerGit(
   });
 }
 
-export function gitBoucle(depot: string, args: string[], entree?: string): Promise<string> {
+export function gitBoucle(
+  depot: string,
+  args: string[],
+  entree?: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const lectureLongue =
     (args[0] === 'worktree' && args[1] === 'add') ||
     (args[0] === 'status' && args.some((arg) => /^--ignored(?:=|$)/.test(arg)));
@@ -87,6 +94,7 @@ export function gitBoucle(depot: string, args: string[], entree?: string): Promi
     { ...environnementGate(), ...configGitGlobale() },
     lectureLongue ? 60_000 : 10_000,
     entree,
+    signal,
   );
 }
 

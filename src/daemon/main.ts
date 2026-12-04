@@ -11,10 +11,10 @@ import { RegistrePda } from './pda/registre.js';
 import { creerFournisseurClePda } from './pda/cle.js';
 import { creerDeclencheur } from './push/declencheur.js';
 import { livraisonPourAppareil } from './host/livraison.js';
-import { rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { type AidConfig, loadConfig, writeDefaultConfigIfAbsent } from './config.js';
@@ -68,6 +68,35 @@ import { ModeHost } from './host/controleur.js';
 import { buildSnapshot } from './state/snapshot.js';
 import type { TailscaleExec } from './mesh/tailscale.js';
 import type { EtatArtefacts } from '../shared/artefacts.js';
+
+function nettoyerCopiesPreparation() {
+  const temporaire = tmpdir();
+  for (const entree of readdirSync(temporaire, { withFileTypes: true })) {
+    if (
+      !entree.isDirectory() ||
+      !/^aid-preparation-(?:[1-9]\d*-)?[a-zA-Z0-9]{6}$/.test(entree.name)
+    )
+      continue;
+    const proprietaire = /^aid-preparation-([1-9]\d*)-/.exec(entree.name);
+    if (proprietaire) {
+      try {
+        process.kill(Number(proprietaire[1]), 0);
+        continue;
+      } catch (erreur) {
+        if ((erreur as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+      }
+    }
+    const dossier = join(temporaire, entree.name);
+    // Les anciennes copies partagent leur préfixe avec d'autres dossiers temporaires.
+    if (
+      !proprietaire &&
+      !existsSync(join(dossier, 'base.tar')) &&
+      !existsSync(join(dossier, 'base'))
+    )
+      continue;
+    rmSync(dossier, { recursive: true, force: true });
+  }
+}
 
 export class AidPortInUse extends Error {
   constructor(port: number) {
@@ -134,6 +163,11 @@ export async function startDaemon(
   const lock = acquireLock(paths);
   let db: Db | undefined;
   try {
+    try {
+      nettoyerCopiesPreparation();
+    } catch {
+      console.error('Préparation : nettoyage des copies orphelines impossible');
+    }
     writeDefaultConfigIfAbsent(paths);
     const config = { ...loadConfig(paths), ...opts.config };
     if (opts.config?.mesh && !opts.config.meshes)
@@ -429,8 +463,7 @@ export async function startDaemon(
         },
       },
     });
-    agents.releverQuotaCompte = (genre, pourcentage) =>
-      boucle.releverQuotaPreparation(genre, pourcentage);
+    agents.releverQuotaCompte = (genre, valeur) => boucle.releverQuotaPreparation(genre, valeur);
     await boucle.reprendre();
     const devOrigin = process.env.AID_DEV_ORIGIN;
     if (devOrigin) console.error(`AID_DEV_ORIGIN actif : ${devOrigin} accepté comme origine`);

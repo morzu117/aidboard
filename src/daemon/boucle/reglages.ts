@@ -38,6 +38,12 @@ interface Manifeste {
 
 let delaiPlanParDefaut: number | undefined;
 
+export function bornerDelaiPreparation(delai: unknown, defaut = 30): number {
+  return typeof delai === 'number' && Number.isFinite(delai) && delai > 0
+    ? Math.min(delai, 30)
+    : defaut;
+}
+
 export function budgetPreparationMs(contenu?: string): number {
   delaiPlanParDefaut ??= (
     parse(readFileSync(join(packageRoot(), 'kernel/defaults.yml'), 'utf8')) as {
@@ -47,7 +53,7 @@ export function budgetPreparationMs(contenu?: string): number {
   if (contenu) {
     try {
       const delai = (parse(contenu) as Manifeste | null)?.boucle?.delais?.plan;
-      if (typeof delai === 'number' && Number.isFinite(delai)) return delai * 60_000;
+      return bornerDelaiPreparation(delai, delaiPlanParDefaut) * 60_000;
     } catch {
       // La lecture du bilan reste disponible si le manifeste est invalide.
     }
@@ -94,15 +100,17 @@ export async function lireReglagesBoucle(
     ...defauts.boucle.preparation,
     ...projet.boucle?.preparation,
   };
-  if (typeof quotaMax !== 'number' || !Number.isFinite(quotaMax) || quotaMax < 1 || quotaMax > 100)
-    throw new Error('boucle.preparation.quota_max : pourcentage attendu entre 1 et 100');
-  if (typeof quotaAgeMax !== 'number' || !Number.isSafeInteger(quotaAgeMax) || quotaAgeMax < 1)
-    throw new Error(
-      'boucle.preparation.quota_age_max : nombre entier de minutes attendu, au moins 1',
-    );
-
   return {
-    preparation: { quotaMax, quotaAgeMax },
+    preparation: {
+      quotaMax:
+        typeof quotaMax === 'number' && Number.isFinite(quotaMax) && quotaMax >= 1
+          ? Math.min(quotaMax, defauts.boucle.preparation.quota_max)
+          : defauts.boucle.preparation.quota_max,
+      quotaAgeMax:
+        typeof quotaAgeMax === 'number' && Number.isSafeInteger(quotaAgeMax) && quotaAgeMax >= 1
+          ? Math.min(quotaAgeMax, defauts.boucle.preparation.quota_age_max)
+          : defauts.boucle.preparation.quota_age_max,
+    },
     phases: projet.phases ?? defauts.phases,
     gate: projet.gates?.gate,
     redevCap: projet.guardrails?.redev_cap ?? defauts.guardrails.redev_cap,
