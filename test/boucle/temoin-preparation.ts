@@ -93,7 +93,7 @@ type Trace =
 interface Options {
   isolation?: 'bwrap' | 'off';
   vraiBwrap?: string;
-  dm98?: { sansIdentifiantsClaude?: boolean; masqueImpossible?: boolean };
+  dm98?: { sansIdentifiantsClaude?: boolean; masqueImpossible?: boolean; monorepo?: boolean };
   quotaClaude?: 'allowed' | 'allowed_warning' | 'rejected';
   quota?: number | number[] | null;
   quotaMax?: number;
@@ -156,7 +156,10 @@ export async function preparer(options: Options = {}) {
     etatSwarph: join(racine, 'etat-swarph'),
   };
   const configMcp = '[mcp_servers.temoin]\ncommand = "/bin/false"';
-  const agentReel = options.dm98 ? join(home, 'paquet-agent', 'codex.cjs') : join(bin, 'codex');
+  const dossierAgent = options.dm98?.monorepo
+    ? join(home, 'projets', 'outils')
+    : join(home, '.local', 'lib', 'node_modules', 'paquet-agent');
+  const agentReel = options.dm98 ? join(dossierAgent, 'codex.cjs') : join(bin, 'codex');
   const agentClaudeReel = options.dm98
     ? join(dirname(agentReel), 'claude.cjs')
     : join(bin, 'claude');
@@ -202,7 +205,8 @@ export async function preparer(options: Options = {}) {
     writeFileSync(join(home, '.codex', 'config.toml'), configMcp);
     if (!options.dm98.sansIdentifiantsClaude) writeFileSync(authClaude, identifiantsClaude);
     mkdirSync(dirname(agentReel), { recursive: true });
-    writeFileSync(join(dirname(agentReel), 'package.json'), '{"type":"commonjs"}');
+    const racinePaquet = options.dm98.monorepo ? dirname(dossierAgent) : dossierAgent;
+    writeFileSync(join(racinePaquet, 'package.json'), '{"type":"commonjs"}');
     writeFileSync(join(dirname(agentReel), 'module-temoin.cjs'), 'module.exports = true;');
     mkdirSync(dirname(chemins.proxySocket));
     mkdirSync(chemins.configSwarph, { recursive: true });
@@ -351,7 +355,7 @@ const verifierBac = async () => {
     signal: AbortSignal.timeout(2000),
   }).then((reponse) => reponse.status, () => null);
   return JSON.stringify({
-    paquetAgentLisible: require('./module-temoin.cjs'),
+    paquetAgentLisible: fs.existsSync(join(__dirname, 'module-temoin.cjs')) && require('./module-temoin.cjs'),
     exterieur: lire(${JSON.stringify(chemins.temoinExterieur)}),
     identifiantsLisibles,
     identifiantsPresents,

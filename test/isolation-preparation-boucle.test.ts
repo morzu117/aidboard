@@ -19,14 +19,21 @@ test.skipIf(process.env.AID_BWRAP_REQUIS !== '1')(
   15_000,
 );
 
-test.skipIf(process.env.AID_BWRAP_REQUIS !== '1').each(['codex', 'claude'] as const)(
-  'le vrai bac %s lance un agent sous HOME et isole les identifiants, le cache, les réglages et le mesh',
-  async (genre) => {
+test.skipIf(process.env.AID_BWRAP_REQUIS !== '1').each([
+  ['codex', false],
+  ['claude', false],
+  ['codex', true],
+] as const)(
+  'le vrai bac %s isole les identifiants, le cache, les réglages et le mesh (monorepo = %s)',
+  async (genre, monorepo) => {
     const t = await preparer({
       vraiBwrap: bwrapDeTest()!,
-      dm98: {},
+      dm98: { monorepo },
       quotaClaude: genre === 'claude' ? 'allowed' : undefined,
     });
+    if (monorepo) {
+      writeFileSync(join(dirname(dirname(t.agentReel)), 'temoin.env'), 'SECRET=valeur-fictive');
+    }
     await t.service.lancer(courant);
     await t.finirPlan();
     expect(t.service.lire(courant).plan).toBe('# Jeton lisible');
@@ -35,7 +42,7 @@ test.skipIf(process.env.AID_BWRAP_REQUIS !== '1').each(['codex', 'claude'] as co
     await expect.poll(() => t.lire().brouillon, { timeout: 3500 }).not.toBeNull();
     const identifiantDuFournisseur = [genre === 'codex', genre === 'claude'];
     expect.soft(JSON.parse(t.lire().brouillon!)).toEqual({
-      paquetAgentLisible: true,
+      paquetAgentLisible: !monorepo,
       exterieur: null,
       identifiantsLisibles: identifiantDuFournisseur,
       identifiantsPresents: identifiantDuFournisseur,

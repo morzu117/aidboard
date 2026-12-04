@@ -264,28 +264,24 @@ test.each(['claude', 'codex'] as const)(
   },
 );
 
-test('diffère Codex si last_refresh atteint huit jours pendant le budget et sa marge', async () => {
-  const t = await ouvrirPreparation();
-  const plafond = 8 * 24 * 60 * minute;
-  const ecrireDernierRafraichissement = (minutesAvantLeSeuil: number) => {
-    fs.writeFileSync(
-      t.auth,
-      JSON.stringify({
-        ...authCodex(t.heure() + 24 * 60 * minute),
-        last_refresh: new Date(t.heure() - plafond + minutesAvantLeSeuil * minute).toISOString(),
-      }),
-    );
-  };
-  ecrireDernierRafraichissement(89);
-  await t.tic();
-  expect.soft(t.lire()).toMatchObject({ raisonArret: 'jeton_proche_expiration', tentatives: 0 });
-  expect.soft(t.lancements()).toHaveLength(1);
+test.each(['ancien', 'absent', 'illisible'] as const)(
+  'lance Codex avec un exp lointain et un last_refresh %s',
+  async (cas) => {
+    const t = await ouvrirPreparation();
+    const { auth_mode, tokens } = authCodex(t.heure() + 24 * 60 * minute);
+    const dernier = {
+      ancien: new Date(t.heure() - 9 * 24 * 60 * minute).toISOString(),
+      absent: undefined,
+      illisible: 'date-invalide',
+    }[cas];
+    fs.writeFileSync(t.auth, JSON.stringify({ auth_mode, tokens, last_refresh: dernier }));
 
-  ecrireDernierRafraichissement(91);
-  await t.tic();
-  expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
-  await t.attendreLancement(1);
-});
+    await t.tic();
+    expect(t.lire()).toMatchObject({ raisonArret: null, tentatives: 1 });
+    const lancement = await t.attendreLancement(1);
+    await t.attendreTour(lancement.pid);
+  },
+);
 
 test('lit l’expiration dans le HOME monté pour la préparation', async () => {
   const t = await ouvrirPreparation();
@@ -334,7 +330,7 @@ test.each([
 
 test('cherche package.json au-dessus du script et monte uniquement la racine du paquet', async () => {
   const t = await ouvrirPreparation();
-  const installation = join(t.home, 'installation');
+  const installation = join(t.home, '.local', 'lib', 'node_modules');
   const paquet = join(installation, 'paquet');
   const scripts = join(paquet, 'bin');
   const script = join(scripts, 'codex.cjs');
@@ -364,7 +360,70 @@ test('cherche package.json au-dessus du script et monte uniquement la racine du 
   ).toBe(true);
 });
 
+test.each([
+  ['sous le HOME', true],
+  ['hors du HOME', false],
+] as const)(
+  'un package.json hors de node_modules n’élargit pas le montage %s',
+  async (_cas, sousHome) => {
+    const t = await ouvrirPreparation();
+    const projets = join(sousHome ? t.home : dirname(t.home), 'projets');
+    const outils = join(projets, 'outils');
+    const script = join(outils, 'agent.js');
+    fs.mkdirSync(outils, { recursive: true });
+    fs.writeFileSync(join(projets, 'package.json'), '{"type":"commonjs"}');
+    fs.copyFileSync(t.agentReel, script);
+    fs.rmSync(t.agent);
+    fs.symlinkSync(script, t.agent);
+
+    const { montages } = await releverPreparation(t);
+    const couvreProjets = (chemin: string) =>
+      chemin === sep ||
+      chemin === projets ||
+      chemin.startsWith(projets + sep) ||
+      projets.startsWith(chemin + sep);
+    const montagesProjets = montages.filter(
+      ({ source, cible }) => couvreProjets(source) || couvreProjets(cible),
+    );
+    const attendus = (sousHome ? [script] : [outils, script]).map((chemin) => ({
+      option: '--ro-bind',
+      source: chemin,
+      cible: chemin,
+    }));
+    expect(montagesProjets.sort((a, b) => a.source.localeCompare(b.source))).toEqual(attendus);
+  },
+);
+
 const bac = utiliserBac();
+
+test('un script autonome hors du HOME garde le montage de son dossier', async () => {
+  const { racine, home } = bac();
+  const { profil, worktree } = preparerSujet(racine, home);
+  const dossier = join(racine, 'outils');
+  const script = join(dossier, 'agent.cjs');
+  fs.mkdirSync(dossier);
+  fs.writeFileSync(script, `#!${process.execPath}\n`, { mode: 0o700 });
+
+  const capture = vi.fn<ReturnType<typeof spawnChildIsole>>((bin, _args, options) =>
+    spawn(bin, ['-c', 'exit 0'], options),
+  );
+  const lanceur = spawnChildIsole('/bin/sh', profil, fs, capture, [], 'codex');
+  const lancer = async () => {
+    const enfant = lanceur(script, [], {
+      cwd: worktree,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: process.env,
+    });
+    return once(enfant, 'close');
+  };
+  await expect(lancer()).resolves.toEqual([0, null]);
+  const argv: string[] = capture.mock.calls[0]![1];
+  expect(argv.slice(argv.indexOf(dossier) - 1, argv.indexOf(dossier) + 2)).toEqual([
+    '--ro-bind',
+    dossier,
+    dossier,
+  ]);
+});
 
 test('le lancement de préparation Claude ne crée pas de projets sur l’hôte', async () => {
   const { racine, home } = bac();
