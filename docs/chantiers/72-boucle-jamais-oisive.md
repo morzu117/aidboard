@@ -169,6 +169,7 @@ Ce document, et une ligne dans `docs/chantiers/README.md`.
 
 - Les tests vérifient : le statut Claude `allowed` récent autorise, `allowed_warning` et `rejected` arrêtent, un relevé futur est inconnu ; un échec d'archive ou un exécutable absent donne `erreur_lancement` sans second essai, et deux tics simultanés ne lancent qu'une copie ; un GO pendant la copie rend la main en moins de 5 secondes ; un processus qui ne se ferme jamais ne bloque pas la transition plus de 2 secondes après SIGKILL ; trois préemptions ne coûtent aucune tentative ; `quota_max: 100`, `quota_age_max: 600` et `delais.plan: 45` ou non numérique sont bornés ; la planification mémoire d'attente ne tourne qu'une fois par 15 minutes.
 - Le dev écrit ensuite le code, sans toucher aux tests.
+- _Acceptation._ `test/boucle/preparation-quota-claude.test.ts` passe par le vrai flux du pilote Claude jusqu'à l'ordonnanceur. `test/boucle/preparation-copie.test.ts` couvre les échecs réels de `git archive`, de tar et de l'exécutable, les deux tics concurrents, le GO pendant la copie et les copies orphelines. Les tests de budget, de préemption, de réglages et de mémoire couvrent DM100 sur une horloge simulée. Dix-neuf assertions existantes ont été alignées (préemptions sans coût de tentative, plafonds, statut `allowed` publié). Sur la base, 30 cas échouent comme attendu.
 
 ## 5. Réponses de Julien (3 décembre)
 
