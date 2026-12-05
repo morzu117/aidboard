@@ -33,6 +33,7 @@ import { verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
 import type { ConversationEvent } from '../../shared/conversation.js';
+import type { ReleveQuotaCompte } from '../conversation/driver.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
 import { artefactPresent, executer } from './conducteur.js';
@@ -97,11 +98,12 @@ type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
   ): ReturnType<DependancesConducteur['lancer']>;
 };
 type EvenementAgent =
-  | ({ type: 'turn_end'; texteFinal?: string | null } & Pick<
+  | ({ type: 'turn_end'; texteFinal?: string | null; ok?: boolean; error?: string } & Pick<
       Extract<ConversationEvent, { type: 'turn_end' }>,
       'usage' | 'durationMs' | 'costUsd'
     >)
   | Extract<ConversationEvent, { type: 'quota' }>
+  | ReleveQuotaCompte
   | { type: 'exit'; code?: number | null; signal?: string | null; message?: string }
   | { type: 'needs_input'; question: string }
   | { type: 'session'; sessionId: string; modele?: string };
@@ -1253,12 +1255,36 @@ export class ServiceBoucle {
     }
   }
 
+  private reportQuota(etat: EtatBoucle, etape: Tentative) {
+    const genre = etape.acteur?.genre === 'claude' ? 'claude' : 'codex';
+    const autre = genre === 'claude' ? 'codex' : 'claude';
+    const autreDisponible = this.agentDisponible(autre);
+    if (etape.type === 'revue' && !autreDisponible && !this.agentDisponible(genre))
+      return 'revue_sans_fournisseur';
+    if (
+      !autreDisponible ||
+      etat.changements?.some(
+        ({ etape: type, raison }) => type === etape.type && raison === 'quota',
+      ) ||
+      (etape.type === 'revue' && autre === this.dernierDev(etat)?.acteur?.genre)
+    )
+      return 'quota';
+    return autre;
+  }
+
+  private dernierDev(etat: EtatBoucle) {
+    return etat.etapes.findLast(({ type, acteur }) => type === 'dev' && acteur);
+  }
+
   private choisirRevue(etat: EtatBoucle, prefere: GenreAgent) {
-    const dernierDev = etat.etapes.findLast(({ type, acteur }) => type === 'dev' && acteur);
+    const dernierDev = this.dernierDev(etat);
     const autre: GenreAgent = prefere === 'claude' ? 'codex' : 'claude';
     const disponibles = [prefere, autre].filter((genre) => this.agentDisponible(genre));
     const independant = disponibles.find((genre) => genre !== dernierDev?.acteur?.genre);
-    const fournisseur = independant ?? disponibles[0];
+    const devReporte = etat.changements?.some(
+      ({ etape, raison }) => etape === 'dev' && raison === 'quota',
+    );
+    const fournisseur = independant ?? (devReporte ? undefined : disponibles[0]);
     etat.revueFournisseurUnique = !!fournisseur && !independant;
     const precedente = etat.etapes.findLast(({ type, acteur }) => type === 'revue' && acteur);
     if (independant && independant !== (precedente?.acteur?.genre ?? prefere)) {
@@ -1299,7 +1325,15 @@ export class ServiceBoucle {
         const type = action.type === 'lancer_gate' ? 'gate' : action.etape;
         etape.echeance = etape.debut + contexte.reglages.delais[type] * 60_000;
         if (action.type === 'lancer_etape') {
-          if (action.etape === 'dev' || action.etape === 'acceptation') {
+          if (etape.fournisseurReport) {
+            fournisseur = etape.fournisseurReport;
+            if (action.etape === 'revue') {
+              if (fournisseur === this.dernierDev(boucle.etat)?.acteur?.genre)
+                return await this.escalader(boucle, 'quota');
+              boucle.etat.revueFournisseurUnique = false;
+            }
+            if (!this.agentDisponible(fournisseur)) return await this.escalader(boucle, 'quota');
+          } else if (action.etape === 'dev' || action.etape === 'acceptation') {
             const choix = this.choisirEchelon(
               boucle.etat,
               etape,
@@ -1316,7 +1350,10 @@ export class ServiceBoucle {
             fournisseur = choix.fournisseur;
           } else if (action.etape === 'revue') {
             fournisseur = this.choisirRevue(boucle.etat, contexte.reglages.genres.review);
-            if (!fournisseur) return await this.escalader(boucle, 'revue_sans_fournisseur');
+            if (!fournisseur) {
+              const aucun = !this.agentDisponible('claude') && !this.agentDisponible('codex');
+              return await this.escalader(boucle, aucun ? 'revue_sans_fournisseur' : 'quota');
+            }
           }
           const page = action.etape === 'dev' ? 'dev-handoff' : 'plan';
           if (action.etape !== 'revue')
@@ -1339,7 +1376,8 @@ export class ServiceBoucle {
           this.deps.agents.lancer({
             ...options,
             ...(fournisseur && { genre: fournisseur }),
-            ...(etape.echelle?.modele && { modele: etape.echelle.modele }),
+            ...(!etape.fournisseurReport &&
+              etape.echelle?.modele && { modele: etape.echelle.modele }),
             sujetId: sujet.id,
             consignerGroupe: contexte.gate.consignerGroupe,
           }),
@@ -1360,6 +1398,17 @@ export class ServiceBoucle {
             throw new Error('Session déjà utilisée par une autre étape');
           etape.agentId = acteur.sessionId;
           etape.acteur = acteur;
+          if (action.type === 'lancer_etape' && etape.fournisseurReport) {
+            const changements = (boucle.etat.changements ??= []);
+            if (
+              !changements.some(({ etape, raison }) => etape === action.etape && raison === 'quota')
+            )
+              changements.push({
+                etape: action.etape,
+                raison: 'quota',
+                fournisseur: etape.fournisseurReport,
+              });
+          }
           this.sauver(boucle);
         },
         escalader: (raison, constats) =>
@@ -1467,7 +1516,7 @@ export class ServiceBoucle {
   ) {
     if (this.fermeture || (evenement.type === 'quota' && evenement.statut === 'allowed')) return;
     if (this.preparation?.agentId === sessionId) {
-      if (evenement.type === 'session') return;
+      if (evenement.type === 'session' || evenement.type === 'quota_compte') return;
       await this.avecVerrou(verrouPreparation, async () => {
         const tentative = this.preparation;
         if (tentative?.agentId !== sessionId) return;
@@ -1508,7 +1557,27 @@ export class ServiceBoucle {
       const boucle = this.chercher(ligne.sujet_id);
       const etape = boucle?.etat.etapes.at(-1);
       if (!boucle || etape?.agentId !== sessionId || etape.issue !== null) return;
+      if (evenement.type === 'quota_compte') {
+        if (
+          etape.acteur?.genre === 'codex' &&
+          Number.isFinite(evenement.usedPercent) &&
+          evenement.usedPercent >= 0
+        ) {
+          etape.quotaCompteEpuise = evenement.usedPercent >= 100;
+          this.sauver(boucle);
+        }
+        return;
+      }
       if (evenement.type === 'quota') {
+        if (
+          evenement.statut === 'rejected' &&
+          (etape.acteur?.genre === 'claude' ||
+            (etape.acteur?.genre === 'codex' &&
+              (evenement.kind === 'usageLimitExceeded' || evenement.kind === 'rateLimitExceeded')))
+        ) {
+          etape.quotaRefuse = true;
+          this.sauver(boucle);
+        }
         this.mesurerEvenement(boucle, etape, evenement);
         return;
       }
@@ -1531,14 +1600,23 @@ export class ServiceBoucle {
             etape.modeleServi = evenement.modele;
           }
           this.sauver(boucle);
-        } else if (evenement.type === 'exit') {
-          await this.deps.agents.arreter(sessionId);
+        } else if (
+          evenement.type === 'exit' ||
+          (evenement.type === 'turn_end' &&
+            evenement.ok === false &&
+            (etape.quotaRefuse || etape.quotaCompteEpuise))
+        ) {
+          const reportQuota =
+            etape.quotaRefuse || etape.quotaCompteEpuise
+              ? this.reportQuota(boucle.etat, etape)
+              : undefined;
+          if (!reportQuota) await this.deps.agents.arreter(sessionId);
           if (boucle.etat.phaseSuspendue) {
             boucle.etat.phase = boucle.etat.phaseSuspendue;
             delete boucle.etat.phaseSuspendue;
             delete boucle.etat.escalade;
           }
-          await this.appliquer(boucle, sujet, { ...evenement, type: 'sortie_agent' });
+          await this.appliquer(boucle, sujet, { ...evenement, type: 'sortie_agent', reportQuota });
         } else if (evenement.type === 'needs_input') {
           if (boucle.etat.phase === 'escalade') return;
           boucle.etat.phaseSuspendue = boucle.etat.phase;

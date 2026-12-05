@@ -452,6 +452,7 @@ export async function startDaemon(
               normalise.type === 'needs_input' ||
               normalise.type === 'turn_end' ||
               normalise.type === 'quota' ||
+              normalise.type === 'quota_compte' ||
               normalise.type === 'exit' ||
               normalise.type === 'session'
             ) {

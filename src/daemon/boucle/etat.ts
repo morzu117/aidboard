@@ -26,7 +26,7 @@ export interface EchelonEffectif {
 
 export interface ChangementBoucle {
   etape: EtapeAgent;
-  raison: 'echelle' | 'agent_absent' | 'revue_independante';
+  raison: 'echelle' | 'agent_absent' | 'revue_independante' | 'quota';
   fournisseur: GenreAgent;
   rang?: number;
   modele?: string | null;
@@ -77,6 +77,9 @@ export interface Tentative {
   echelle?: EchelonEffectif | null;
   echecsFond?: number;
   echecsEnvironnement?: number;
+  quotaRefuse?: true;
+  quotaCompteEpuise?: boolean;
+  fournisseurReport?: GenreAgent;
   verdictsMerge?: string[];
   conditionsMerge?: (ConditionMerge | ConditionRefusee)[];
   derniereCi?: number;
@@ -125,7 +128,12 @@ export type EvenementBoucle =
   | { type: 'go' | 'tic' | 'tests_modifies' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
   | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string }
   | { type: 'gate_termine'; tete: string; issue: Issue; codeSortie?: number | null }
-  | { type: 'sortie_agent'; code?: number | null; signal?: string | null }
+  | {
+      type: 'sortie_agent';
+      code?: number | null;
+      signal?: string | null;
+      reportQuota?: GenreAgent | 'quota' | 'revue_sans_fournisseur';
+    }
   | { type: 'revue_terminee'; tete: string; issue?: 'pass' | 'fail' }
   | { type: 'tete_modifiee'; tete: string }
   | { type: 'triage_termine'; categories: string[] }
@@ -456,18 +464,29 @@ export function transition(
       if (evenement.type !== 'sortie_agent' || !tentative) return inchange;
       const phase = tentative.type;
       if (phase === 'gate' || phase === 'merge' || phase === 'triage') return inchange;
+      const { reportQuota } = evenement;
       if (tentative.echeance !== null && maintenant >= tentative.echeance)
-        return escalader('delai_depasse', { ...etat, etapes: clore('delai_depasse') });
-      if (evenement.signal) {
+        return escalader(
+          'delai_depasse',
+          { ...etat, etapes: clore('delai_depasse') },
+          reportQuota ? arreter() : [],
+        );
+      if (reportQuota || evenement.signal) {
         const echecsEnvironnement = (tentative.echecsEnvironnement ?? 0) + 1;
         const fini = { ...etat, etapes: clore('cannot_evaluate') };
+        const actions = reportQuota ? arreter() : [];
         if (echecsEnvironnement > (etat.reglages?.envCap ?? 3))
-          return escalader('environnement_repete', fini);
+          return escalader('environnement_repete', fini, actions);
+        if (reportQuota === 'quota' || reportQuota === 'revue_sans_fournisseur')
+          return escalader(reportQuota, fini, actions);
         const suite = lancer(phase, fini);
-        suite.etat.etapes.at(-1)!.echecsEnvironnement = echecsEnvironnement;
+        const nouvelle = suite.etat.etapes.at(-1)!;
+        nouvelle.echecsEnvironnement = echecsEnvironnement;
+        const fournisseur = reportQuota ?? tentative.fournisseurReport;
+        if (fournisseur) nouvelle.fournisseurReport = fournisseur;
         return {
           etat: suite.etat,
-          actions: [{ type: 'lancer_etape', etape: phase, memeEchelon: true }],
+          actions: [...actions, { type: 'lancer_etape', etape: phase, memeEchelon: true }],
         };
       }
       if (

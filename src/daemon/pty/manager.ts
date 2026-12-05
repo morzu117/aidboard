@@ -44,6 +44,7 @@ import type {
   AttachedFile,
   ConversationDriver,
   ConversationEvent,
+  EvenementObserve,
 } from '../conversation/driver.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
@@ -210,6 +211,10 @@ export class AgentManager {
     { pid: number; sortie: Promise<void>; preparation?: boolean }
   >();
   private streamSubscribers = new Map<string, Set<(ev: ConversationEvent) => void>>();
+  private readonly observateursQuota = new WeakMap<
+    LiveStream,
+    Set<(ev: EvenementObserve) => void>
+  >();
   private readonly ticker: NodeJS.Timeout;
 
   constructor(private readonly deps: ManagerDeps) {
@@ -736,7 +741,13 @@ export class AgentManager {
         modeleBoucle: o.modele,
         sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
       }),
-      releverQuotaCompte: (pourcentage: number) => this.releverQuotaCompte?.(o.kind, pourcentage),
+      releverQuotaCompte: (pourcentage: number) => {
+        this.releverQuotaCompte?.(o.kind, pourcentage);
+        if (o.roleBoucle && this.streams.get(o.agentId) === stream) {
+          for (const observer of this.observateursQuota.get(stream) ?? [])
+            observer({ type: 'quota_compte', usedPercent: pourcentage });
+        }
+      },
       bin: file,
       cwd: o.topic.worktree,
       env,
@@ -779,6 +790,7 @@ export class AgentManager {
       },
     };
     this.streamSubscribers.set(o.agentId, subscribers);
+    if (o.roleBoucle) this.observateursQuota.set(stream, new Set());
     this.wireStream(stream);
     this.streams.set(o.agentId, stream);
     try {
@@ -793,8 +805,10 @@ export class AgentManager {
   }
 
   /** Agent conversationnel (D59-D62) : même sujet/run/worktree que la voie PTY, process piloté par `ConversationDriver`. */
-  observerBoucle(agentId: string, observer: (event: ConversationEvent) => void) {
+  observerBoucle(agentId: string, observer: (event: EvenementObserve) => void) {
     this.streamSubscribers.get(agentId)?.add(observer);
+    const stream = this.streams.get(agentId);
+    if (stream) this.observateursQuota.get(stream)?.add(observer);
   }
 
   ecrireBoucle(agentId: string, texte: string) {

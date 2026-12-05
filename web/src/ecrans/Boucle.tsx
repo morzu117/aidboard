@@ -322,6 +322,13 @@ export function Boucle({ sujetId }: { sujetId: string }) {
           {vue.historique.length > 0 && (
             <div data-testid="boucle-historique">
               <h3 className="titre-panneau">Historique</h3>
+              {vue.changements?.map((changement, index) =>
+                changement.raison === 'quota' ? (
+                  <p key={index}>
+                    {LIBELLES[changement.etape]} · Report sur quota vers {changement.fournisseur}
+                  </p>
+                ) : null,
+              )}
               <ul>
                 {vue.historique.map((etape) => {
                   const tete = etape.teteArrivee ?? etape.teteDepart;
