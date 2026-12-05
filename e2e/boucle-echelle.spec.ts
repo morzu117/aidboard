@@ -185,6 +185,7 @@ node --test test/note.test.cjs
     ]);
     await expect(rang).toHaveText('Échelon 2 · codex · codex-modele-demande');
     await capturerBoutons(page, 'echelle-montee', rang);
+    const echelonInitial = { rang: 1, fournisseur: 'claude', modele: 'sonnet' };
     const selection = { rang: 2, fournisseur: 'codex', modele: 'codex-modele-demande' };
     expect(vue).toMatchObject({
       phase: 'dev',
@@ -205,8 +206,8 @@ node --test test/note.test.cjs
       etapeCourante: { echelle: selection },
       historique: expect.arrayContaining([
         expect.objectContaining({ type: 'plan', echelle: null }),
-        expect.objectContaining({ type: 'acceptation', echelle: { rang: 1 } }),
-        expect.objectContaining({ type: 'dev', echelle: { rang: 1 } }),
+        expect.objectContaining({ type: 'acceptation', echelle: echelonInitial }),
+        expect.objectContaining({ type: 'dev', echelle: echelonInitial }),
       ]),
     });
 
@@ -224,8 +225,8 @@ node --test test/note.test.cjs
     expect(
       livraison.historique.filter(({ type }: { type: string }) => type === 'dev'),
     ).toMatchObject([
-      { echelle: { rang: 1 }, acteur: { genre: 'claude' } },
-      { echelle: { rang: 1 }, acteur: { genre: 'claude' } },
+      { echelle: echelonInitial, acteur: { genre: 'claude' } },
+      { echelle: echelonInitial, acteur: { genre: 'claude' } },
       {
         echelle: selection,
         issue: 'pass',
