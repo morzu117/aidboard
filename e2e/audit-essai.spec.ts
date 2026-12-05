@@ -93,7 +93,7 @@ test('explorateur : saisie, filtre et confirmation annulée sur deux écrans', a
       const avis = mac.page.locator('[data-node^="swarph.avis.ouvrir-"]').first();
       await capturerBoutons(mac.page, '56-7-swarph-d13', avis);
       const reponse = mac.page.waitForResponse((r) =>
-        new URL(r.url()).pathname.startsWith('/api/swairm/asks/'),
+        new URL(r.url()).pathname.startsWith('/api/avis/'),
       );
       await avis.click();
       expect((await reponse).ok()).toBe(true);
