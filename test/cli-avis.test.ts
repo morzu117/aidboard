@@ -6,11 +6,11 @@ import { parse } from 'yaml';
 import { runAvis } from '../src/cli/commands/avis.js';
 import { resolvePaths } from '../src/daemon/paths.js';
 import { modelesAvis, routage } from '../src/shared/routage.js';
-import { parseAsk, parseAsks } from '../src/shared/swairm-ask.js';
+import { chargerContratAvis } from './helpers/avis.js';
 
-const archive = parseAsk(
-  JSON.parse(readFileSync('test/fixtures/swairm/show-20261109T071500Z-3f2a.json', 'utf8')),
-)!;
+const archive = JSON.parse(
+  readFileSync('test/fixtures/swairm/show-20261109T071500Z-3f2a.json', 'utf8'),
+);
 const donnees = {
   ...archive,
   avis: [{ ...archive.avis[0]!, modele_demande: 'claude:sonnet', etat: 'ok', cout_usd: 0.04 }],
@@ -58,8 +58,9 @@ test('texte, options et en-tête de confirmation, sortie 0', async () => {
       'Deux ?',
     ),
   ).toBe(0);
+  expect(appel).toHaveBeenCalledOnce();
   const [url, options] = appel.mock.calls[0]!;
-  expect(url).toBe('http://127.0.0.1:1234/api/swairm/ask');
+  expect(url).toBe('http://127.0.0.1:1234/api/avis');
   expect(options).toMatchObject({
     method: 'POST',
     headers: { 'X-AID-Confirm': 'ask', authorization: 'Bearer jeton-test' },
@@ -82,15 +83,15 @@ test('texte, options et en-tête de confirmation, sortie 0', async () => {
   ]);
 });
 
-test('challenge fort sur trois fournisseurs et sortie JSON swairm-ask/1', async () => {
-  repondre({ ok: true, data: donnees });
+test('challenge fort sur trois fournisseurs et sortie JSON aid-avis/1', async () => {
+  repondre({ ok: true, data: { ...donnees, format: 'aid-avis/1' } });
   expect(await lancer('--json', '--challenge', '--niveau', 'leger', '--n', '5')).toBe(0);
   expect(JSON.parse(String(appel.mock.calls[0]?.[1]?.body))).toMatchObject({
     n: 3,
     modeles: ['claude:opus', 'codex:defaut', 'vibe:defaut'],
   });
   expect(JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0]))).toMatchObject({
-    format: 'swairm-ask/1',
+    format: 'aid-avis/1',
     id: archive.id,
   });
 });
@@ -140,7 +141,8 @@ test('la table utilisée par le CLI est alignée sur les défauts du noyau', () 
   expect(modelesAvis('standard', true)).toEqual(['claude:opus', 'codex:defaut', 'vibe:defaut']);
 });
 
-test('contrats : champs inconnus ignorés, limites et formes inattendues', () => {
+test('contrats : champs inconnus ignorés, limites et formes inattendues', async () => {
+  const { parseAsk, parseAsks } = await chargerContratAvis();
   const brut = JSON.parse(readFileSync('test/fixtures/swairm/ask-ok.json', 'utf8'));
   brut.inconnu = true;
   brut.question = 'q'.repeat(21000);

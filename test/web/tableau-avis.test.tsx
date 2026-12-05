@@ -2,13 +2,14 @@
 import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, test } from 'vitest';
-import type { Ask, AskResult } from '../../src/shared/swairm-ask.js';
 import { TableauAvis } from '../../web/src/ecrans/TableauAvis.js';
 
 afterEach(cleanup);
+type Resultat = Parameters<typeof TableauAvis>[0]['resultat'];
+type Ask = Extract<Resultat, { ok: true }>['data'];
 const texte = '<img src=x onerror=alert(1)>';
 export const demande: Ask = {
-  format: 'swairm-ask/1',
+  format: 'aid-avis/1' as Ask['format'],
   id: '20261109T071500Z-3f2a',
   genere_a: '2026-11-09T07:15:00Z',
   prompt_version: '1',
@@ -32,7 +33,7 @@ export const demande: Ask = {
   })),
   cout_total_usd: 0.12,
 };
-const resultat: AskResult<Ask> = { ok: true, data: demande, readAt: 't' };
+const resultat: Resultat = { ok: true, data: demande, readAt: 't' };
 test('tri des accords puis numéros, modèles, états et coût', async () => {
   render(<TableauAvis resultat={resultat} />);
   const numeros = () =>
@@ -69,7 +70,7 @@ for (const [kind, message] of Object.entries({
   unknown: 'Réponse illisible',
 })) {
   test(`état ${kind}`, () => {
-    render(<TableauAvis resultat={{ ok: false, kind, readAt: 't' } as AskResult<Ask>} />);
+    render(<TableauAvis resultat={{ ok: false, kind, readAt: 't' } as Resultat} />);
     expect(screen.getByRole('status').textContent).toBe(message);
   });
 }
