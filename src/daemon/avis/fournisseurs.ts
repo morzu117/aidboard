@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MODELES_ASK } from '../../shared/swairm-ask.js';
+import { MODELES_ASK } from '../../shared/avis.js';
 import type { Fournisseur } from '../../shared/routage.js';
 import { lireObjet, objet } from './lecture.js';
 

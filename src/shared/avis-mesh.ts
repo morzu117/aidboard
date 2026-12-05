@@ -1,4 +1,4 @@
-import type { AccordAsk, Ask, VerdictAsk } from './swairm-ask.js';
+import type { AccordAsk, Ask, VerdictAsk } from './avis.js';
 
 type SousQuestion = Ask['sous_questions'][number];
 type Reponse = Ask['avis'][number]['reponses'][number];

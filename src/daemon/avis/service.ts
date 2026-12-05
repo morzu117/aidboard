@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { DatesVerification } from '../../shared/routage.js';
 import { nettoyer } from '../../shared/nettoyage.js';
-import { ID_ASK, type Ask, type Asks, type AskResult } from '../../shared/swairm-ask.js';
+import { ID_ASK, type Ask, type Asks, type AskResult } from '../../shared/avis.js';
 import { lancerAvis, liste, relire } from './demande.js';
 import { validerBudget, validerModele, type EnvironnementAvis } from './fournisseurs.js';
 import { decouper, type SousQuestion } from './prompt.js';

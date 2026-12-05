@@ -1,11 +1,6 @@
 import { instantaneMesh } from '../data/meshLecture.js';
 import { useEffect, useRef, useState } from 'react';
-import {
-  MODELES_ASK,
-  type Ask,
-  type AskResult,
-  type ModeleAsk,
-} from '../../../src/shared/swairm-ask.js';
+import { MODELES_ASK, type Ask, type AskResult, type ModeleAsk } from '../../../src/shared/avis.js';
 import { marqueVerification, routage, type Fournisseur } from '../../../src/shared/routage.js';
 import { AidApiError } from '../data/api.js';
 import { annulerAvis, demanderAvis, type EtatAsk } from '../data/swairm.js';

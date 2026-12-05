@@ -7,7 +7,7 @@ import {
   type DatesVerification,
   type NiveauAvis,
 } from '../../shared/routage.js';
-import { parseAsk, type Ask } from '../../shared/swairm-ask.js';
+import { parseAsk, type Ask } from '../../shared/avis.js';
 import { callDaemon, resolveTarget } from '../client.js';
 
 function montant(cout: number | null): string {
@@ -63,7 +63,7 @@ export async function runAvis(args: string[], paths: AidPaths): Promise<number> 
     const { status, json } = await callDaemon(
       resolveTarget(paths),
       'POST',
-      '/api/swairm/ask',
+      '/api/avis',
       {
         question,
         n: values.challenge ? modeles.length : Number(values.n),
