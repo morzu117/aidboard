@@ -145,6 +145,8 @@ Lancement avec modèle, échelons, revue chez l'autre fournisseur, vue, CLI et m
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/boucle/echelle-reglages.test.ts`, `echelle-service.test.ts`, `echelle-lancement.test.ts`, `echelle-preuve.test.ts`, `echelle-projections.test.ts`, `test/web/boucle-echelle.test.tsx` et `e2e/boucle-echelle.spec.ts` (nouveaux), avec des alignements dans `test/boucle/reglages.test.ts`, `test/boucle/mergeur-acceptation.test.ts` et `e2e/boucle-scenario.spec.ts` (une échelle à un échelon y donne `echelle_epuisee`). La règle de revue de DM106 change le défaut : un dev et une revue tous deux chez Claude font passer la revue chez Codex quand il est installé.
 
+_Révision._ Code écrit par des devs Codex distincts des testeurs, 08d85ed. Une première session s'est arrêtée sur deux tests contradictoires, d'où la révision 2 de DM105 et l'alignement des tests (4dbed05). La relecture du code a trouvé qu'un modèle lu dans `agent.yml` pouvait devenir une option de la CLI de l'agent, d'où la révision 3 de DM107, ses tests et ses bornes. Les cas de service ont un délai explicite de 20 s, comme `test/boucle/service.test.ts`. Gate complet vert (5 786 tests), e2e Boucle et Livraison 19/19.
+
 ### 73.5 Le report sur quota (DM106, DM107, DM110)
 
 Détection, report unique, escalade `quota`. Un e2e mène un dev bloqué par le quota et repris chez l'autre fournisseur.
