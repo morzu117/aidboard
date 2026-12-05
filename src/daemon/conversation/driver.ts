@@ -15,6 +15,7 @@ export interface ConversationDriverOptions {
   sessionId: string;
   resume: boolean;
   extraArgs?: string[];
+  modeleBoucle?: string;
   remonterTexteFinal?: boolean;
   releverQuotaCompte?: (pourcentage: number) => void;
   /** Chantier 16 (D67) : réglages au lancement ; absent = ceux de la CLI. */

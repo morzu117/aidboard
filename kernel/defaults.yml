@@ -31,11 +31,20 @@ routage:
 
 guardrails:
   redev_cap: 2
+  env_cap: 3
   max_price: '0.50'
 
 phases: [plan, dev, review, triage, retro]
 
 boucle:
+  echelle:
+    claude:
+      - { fournisseur: claude, modele: sonnet }
+      - { fournisseur: claude, modele: opus }
+      - { fournisseur: codex }
+    codex:
+      - { fournisseur: codex }
+      - { fournisseur: claude, modele: opus }
   livraison: humain
   strategie_merge: merge
   preparation:

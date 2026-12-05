@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -69,7 +69,11 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - L'échelle s'applique aux étapes `dev` et `acceptation`. Le plan et la revue ne montent pas.
 - Chaque échelon a droit à `redev_cap` échecs de fond. Au-delà, la boucle passe à l'échelon suivant et remet le compteur à zéro. Après le dernier échelon, elle escalade vers l'humain avec la raison `echelle_epuisee`.
 - **Un échec d'environnement ne compte jamais et ne fait jamais monter** : quota, délai dépassé, agent perdu, contrôle qui n'a pas pu tourner (DM108). Il garde son comportement actuel, ou le report de DM106.
-- **Les échecs d'environnement ont leur propre plafond** (lab, DM 116696, contrainte 2) : 3 par étape, réglable sous `guardrails.env_cap`. Au-delà, la boucle escalade vers l'humain avec la raison `environnement_repete`.
+- **Ce que fait chaque échec d'environnement** (révision 2, après l'arrêt du dev du 73.4 sur deux tests contradictoires) :
+  - le délai dépassé, l'agent perdu et le contrôle qui n'a pas pu tourner gardent leur comportement actuel : escalade immédiate vers l'humain, avec leur raison actuelle (`delai_depasse`, `cannot_evaluate`) ou `controle_impossible` (DM108). Une relance automatique après 90 minutes de dev perdues coûterait trop de quota sans humain devant ;
+  - la sortie de l'agent par un signal relance l'étape sur le même échelon, sans compter d'échec de fond ;
+  - le report sur quota de DM106 relance l'étape chez l'autre fournisseur.
+- **Les échecs d'environnement relancés ont leur propre plafond** (lab, DM 116696, contrainte 2) : sorties par signal et reports sur quota comptent ensemble, 3 par étape, réglable sous `guardrails.env_cap`. Au-delà, la boucle escalade vers l'humain avec la raison `environnement_repete`.
 - **Le daemon classe l'échec, jamais l'agent** (même contrainte) : code de sortie, signal, délai, mesure de quota, résultat d'exécution d'un contrôle. Ce que l'agent écrit sur son propre échec n'entre pas dans le classement.
 - Le lancement passe le modèle à l'agent (`--model` pour Claude, `-m` pour Codex). Un échelon sans modèle laisse celui de l'agent.
 - **La revue reste chez un autre fournisseur que le dev.** Si l'échelon du dev passe chez le fournisseur de la revue, la revue passe chez l'autre. Si un seul fournisseur est installé, la revue reste où elle est, et la vue le signale.
@@ -89,6 +93,8 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - Monter l'échelle ou reporter sur quota envoie le code du sujet à un autre fournisseur. Les deux fournisseurs sont déjà ceux que Julien utilise pour le dev et la revue : rien de neuf ne sort de la machine.
 - Un agent lancé par l'échelle ou par le report a exactement la même isolation, le même environnement et les mêmes montages qu'un agent lancé normalement. Un test le vérifie pour chaque genre.
 - `boucle.echelle` ne peut nommer que des fournisseurs connus d'A-I-D (`claude`, `codex`). Une valeur inconnue est refusée à la lecture de `agent.yml`.
+- **Le modèle d'un échelon vient du dépôt du sujet, donc il n'est pas fiable** (relecture du code du 73.4). Il est refusé à la lecture de `agent.yml` s'il ne suit pas `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$` : il ne peut ni commencer par un tiret ni porter d'espace, pour qu'il ne devienne jamais une option de la CLI de l'agent.
+- Les plafonds venus du dépôt sont bornés : au plus 6 échelons, et `guardrails.env_cap` entre 1 et 10. Au-delà, la lecture est refusée.
 
 ### DM108. Les barrières de preuve manquantes
 
@@ -138,6 +144,8 @@ Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes e
 Lancement avec modèle, échelons, revue chez l'autre fournisseur, vue, CLI et mesure. Un e2e mène deux échecs de fond, la montée, puis le succès sur l'échelon suivant.
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/boucle/echelle-reglages.test.ts`, `echelle-service.test.ts`, `echelle-lancement.test.ts`, `echelle-preuve.test.ts`, `echelle-projections.test.ts`, `test/web/boucle-echelle.test.tsx` et `e2e/boucle-echelle.spec.ts` (nouveaux), avec des alignements dans `test/boucle/reglages.test.ts`, `test/boucle/mergeur-acceptation.test.ts` et `e2e/boucle-scenario.spec.ts` (une échelle à un échelon y donne `echelle_epuisee`). La règle de revue de DM106 change le défaut : un dev et une revue tous deux chez Claude font passer la revue chez Codex quand il est installé.
+
+_Révision._ Code écrit par des devs Codex distincts des testeurs, 08d85ed. Une première session s'est arrêtée sur deux tests contradictoires, d'où la révision 2 de DM105 et l'alignement des tests (4dbed05). La relecture du code a trouvé qu'un modèle lu dans `agent.yml` pouvait devenir une option de la CLI de l'agent, d'où la révision 3 de DM107, ses tests et ses bornes. Les cas de service ont un délai explicite de 20 s, comme `test/boucle/service.test.ts`. Gate complet vert (5 786 tests), e2e Boucle et Livraison 19/19.
 
 ### 73.5 Le report sur quota (DM106, DM107, DM110)
 

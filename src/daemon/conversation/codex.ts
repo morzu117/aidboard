@@ -153,9 +153,13 @@ export interface CodexDriverOptions extends ConversationDriverOptions {
 /** D81 : `/compact` en file d'attente, reconnu par identité dans `startTurn` (jamais envoyé comme texte). */
 const COMPACTER: unknown[] = [];
 
-/** Construction des arguments : `app-server`, tout le reste passe par JSON-RPC sur stdio. */
+/** Construction des arguments : `-m` appartient à la commande principale de Codex. */
 export function buildCodexArgs(opts: ConversationDriverOptions): string[] {
-  return ['app-server', ...(opts.extraArgs ?? [])];
+  return [
+    ...(opts.modeleBoucle ? ['-m', opts.modeleBoucle] : []),
+    'app-server',
+    ...(opts.extraArgs ?? []),
+  ];
 }
 
 /** Pilote D61 : process long-vivant `codex app-server`, JSON-RPC ligne à ligne (sans champ `jsonrpc`). */
@@ -247,7 +251,12 @@ export class CodexDriver implements ConversationDriver {
             approvalPolicy,
             sandbox,
           })
-        : await this.sendRequest('thread/start', { cwd: this.opts.cwd, approvalPolicy, sandbox });
+        : await this.sendRequest('thread/start', {
+            cwd: this.opts.cwd,
+            approvalPolicy,
+            sandbox,
+            ...(this.opts.modeleBoucle && { model: this.opts.modeleBoucle }),
+          });
       if (this.exited) return;
       if (!this.opts.resume) {
         const thread = (result as { thread?: { id?: unknown } } | undefined)?.thread;
