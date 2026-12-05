@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AvisMeshService } from '../mesh/avis.js';
 import type { Porte } from '../confirmations/porte.js';
 import { AidHttpError } from '../errors.js';
-import { ID_ASK } from '../../shared/swairm-ask.js';
+import { ID_ASK } from '../../shared/avis.js';
 
 /** Uniquement enregistrées sur le serveur local ; jamais sur le serveur host. */
 export function registerAvisMeshRoutes(

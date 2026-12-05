@@ -1,4 +1,4 @@
-import type { AccordAsk, Ask, VerdictAsk } from '../../shared/swairm-ask.js';
+import type { AccordAsk, Ask, VerdictAsk } from '../../shared/avis.js';
 import type { SousQuestion } from './prompt.js';
 
 const verdicts: ReadonlySet<unknown> = new Set(['oui', 'non', 'nuance', 'ne_sait_pas']);

@@ -5,8 +5,8 @@ import { propositionsSwairm, releverEtatsSwairm } from '../swairm/propositions.j
 import type { BoardReader } from '../mesh/board.js';
 import { SwairmStatut } from '../swairm/statut.js';
 import { lireBoardSwairm } from '../swairm/board.js';
-import type { FastifyInstance } from 'fastify';
-import { ID_ASK } from '../../shared/swairm-ask.js';
+import type { FastifyInstance, RouteHandlerMethod } from 'fastify';
+import { ID_ASK } from '../../shared/avis.js';
 import { AidHttpError } from '../errors.js';
 import { AskOccupe, type ServiceAvis } from '../avis/service.js';
 
@@ -55,7 +55,27 @@ export function registerSwairmRoutes(
     ).run(new Date().toISOString(), id);
     return { ok: true };
   });
-  app.post('/api/swairm/ask', async (req) => {
+  function routeAvis(
+    method: 'GET' | 'POST',
+    url: string,
+    alias: string,
+    handler: RouteHandlerMethod,
+  ) {
+    app.route({ method, url, handler });
+    app.route({
+      method,
+      url: alias,
+      onRequest: async (req, reply) => {
+        const cible = url.endsWith('/:id')
+          ? `/api/avis/${encodeURIComponent((req.params as { id: string }).id)}`
+          : url;
+        reply.header('Deprecation', 'true').header('Link', `<${cible}>; rel="successor-version"`);
+      },
+      handler,
+    });
+  }
+
+  routeAvis('POST', '/api/avis', '/api/swairm/ask', async (req) => {
     if (req.headers['x-aid-confirm'] !== 'ask') throw new AidHttpError(403, 'confirmation absente');
     try {
       return await swairm.demander(req.body);
@@ -65,13 +85,13 @@ export function registerSwairmRoutes(
       throw err;
     }
   });
-  app.post('/api/swairm/ask/annuler', async () => {
+  routeAvis('POST', '/api/avis/annuler', '/api/swairm/ask/annuler', async () => {
     swairm.annuler();
     return swairm.etat();
   });
-  app.get('/api/swairm/ask/etat', async () => swairm.etat());
-  app.get('/api/swairm/asks', async () => swairm.liste());
-  app.get('/api/swairm/asks/:id', async (req) => {
+  routeAvis('GET', '/api/avis/etat', '/api/swairm/ask/etat', async () => swairm.etat());
+  routeAvis('GET', '/api/avis', '/api/swairm/asks', async () => swairm.liste());
+  routeAvis('GET', '/api/avis/:id', '/api/swairm/asks/:id', async (req) => {
     const { id } = req.params as { id: string };
     if (!ID_ASK.test(id)) throw new AidHttpError(400, 'identifiant invalide');
     return swairm.relire(id);

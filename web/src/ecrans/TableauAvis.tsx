@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { Ask, AskResult } from '../../../src/shared/swairm-ask.js';
+import type { Ask, AskResult } from '../../../src/shared/avis.js';
 
 const etats = {
   absent: 'Swairm absent',
