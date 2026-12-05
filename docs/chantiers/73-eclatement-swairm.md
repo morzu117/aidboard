@@ -125,6 +125,8 @@ Ce document.
 
 Formats, routes, CLI, écran visible sans Swairm. Les anciens formats et les anciens avis restent lus.
 
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/avis-formats.test.ts` (nouveau), `e2e/avis-sans-swairm.spec.ts` (nouveau), et des alignements dans `test/swairm-routes.test.ts`, `test/avis-demande.test.ts`, `test/cli-avis.test.ts`, `test/web/demander-avis.test.tsx` (le cas « bouton absent sans swairm » devient son contraire), `test/web/swarph-sans-mesh.test.tsx`, `test/web/tableau-avis.test.tsx` et `e2e/swairm-ask.spec.ts`. 22 cas rouges attendus avant le code.
+
 ### 73.3 Plus de binaire `swairm` (DM103, DM104)
 
 Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes et de l'adaptateur. Les fixtures `fake-swairm` qui ne servent plus sont retirées. Le gate et les e2e passent sans binaire `swairm` sur la machine.
