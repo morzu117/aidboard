@@ -1,7 +1,6 @@
 export const EVENT_SOURCES = [
   'hook:claude',
   'codex:json',
-  'swairm',
   'swarph',
   'github',
   'daemon',
@@ -50,7 +49,7 @@ export interface AidEvent<T = Record<string, unknown>> {
   v: 1;
   id: string;
   ts: string;
-  source: EventSource;
+  source: EventSource | 'swairm';
   workspaceId?: string;
   topicId?: string;
   runId?: string;

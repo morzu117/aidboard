@@ -37,7 +37,6 @@ export function EcrireAuMesh(props: ParametresFormulaire) {
 
 type ParametresFormulaire = {
   mesh: string;
-  propositionSwairm?: number;
   onEnvoye?: () => void;
   action: ActionEcriture;
   valeurs?: {
@@ -63,7 +62,6 @@ function FormulaireEcriture({
   choix = false,
   onClose,
   onRelire,
-  propositionSwairm,
   onEnvoye,
 }: ParametresFormulaire & { mesh: string }) {
   const client = useAidClient();
@@ -160,24 +158,12 @@ function FormulaireEcriture({
     const commun = { texte, kind };
     try {
       const r = await (action === 'carte.creer'
-        ? envoyerEcriture(action, creation, client, undefined, mesh)
+        ? envoyerEcriture(action, creation, client, mesh)
         : action === 'carte.note'
-          ? envoyerEcriture(
-              action,
-              { ...commun, carte: Number(carte), a: a || null },
-              client,
-              propositionSwairm,
-              mesh,
-            )
+          ? envoyerEcriture(action, { ...commun, carte: Number(carte), a: a || null }, client, mesh)
           : action === 'dm.envoyer'
-            ? envoyerEcriture(
-                action,
-                { ...commun, pair, fil: valeurs.fil ?? null },
-                client,
-                undefined,
-                mesh,
-              )
-            : envoyerEcriture(action, { ...commun, canal }, client, undefined, mesh));
+            ? envoyerEcriture(action, { ...commun, pair, fil: valeurs.fil ?? null }, client, mesh)
+            : envoyerEcriture(action, { ...commun, canal }, client, mesh));
       if ('confirmation' in r) setConfirmation(r.confirmation);
       else {
         setResultat(r);

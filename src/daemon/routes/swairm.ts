@@ -1,10 +1,6 @@
 import { liensSwairm } from '../../shared/swairm-board.js';
 import { SwairmPr } from '../swairm/pr.js';
-import type { Db } from '../db.js';
-import { propositionsSwairm, releverEtatsSwairm } from '../swairm/propositions.js';
 import type { BoardReader } from '../mesh/board.js';
-import { SwairmStatut } from '../swairm/statut.js';
-import { lireBoardSwairm } from '../swairm/board.js';
 import type { FastifyInstance, RouteHandlerMethod } from 'fastify';
 import { ID_ASK } from '../../shared/avis.js';
 import { AidHttpError } from '../errors.js';
@@ -15,15 +11,8 @@ export function registerSwairmRoutes(
   app: FastifyInstance,
   swairm: ServiceAvis,
   board: BoardReader | null = null,
-  statut = new SwairmStatut(),
-  db?: Db,
   pr = new SwairmPr(),
 ): void {
-  app.get('/api/swairm/board', async () => {
-    const lecture = await lireBoardSwairm(board, statut);
-    if (db) releverEtatsSwairm(db, lecture);
-    return lecture;
-  });
   app.get('/api/swairm/board/:carte/commits', async (req) => {
     const carte = Number((req.params as { carte: string }).carte);
     if (!Number.isSafeInteger(carte) || carte < 1) throw new AidHttpError(404, 'carte non reliée');
@@ -45,15 +34,6 @@ export function registerSwairmRoutes(
     )
       throw new AidHttpError(404, 'lien en conflit');
     return pr.lire(lien.projet, lien.id);
-  });
-  app.get('/api/swairm/propositions', async () => (db ? propositionsSwairm(db) : []));
-  app.delete('/api/swairm/propositions/:id', async (req) => {
-    const id = Number((req.params as { id: string }).id);
-    if (!Number.isSafeInteger(id) || id < 1) throw new AidHttpError(400, 'identifiant invalide');
-    db?.prepare(
-      "UPDATE swairm_propositions SET fermee_a = ? WHERE mesh = 'principal' AND id = ? AND fermee_a IS NULL",
-    ).run(new Date().toISOString(), id);
-    return { ok: true };
   });
   function routeAvis(
     method: 'GET' | 'POST',

@@ -173,7 +173,7 @@ export async function startDaemon(
       console.error('Préparation : nettoyage des copies orphelines impossible');
     }
     writeDefaultConfigIfAbsent(paths);
-    const config = { ...loadConfig(paths), ...opts.config };
+    const config = { ...loadConfig(paths, console.warn), ...opts.config };
     if (opts.config?.mesh && !opts.config.meshes)
       config.meshes = {
         principal: { ...config.mesh, home: config.mesh.home ?? process.env.HOME ?? homedir() },
@@ -549,14 +549,7 @@ export async function startDaemon(
       appairages: new Appairages(),
       webRoot,
       // D175 : l'état sans relire les branches (syncTopicBranches reste au Mac), puis masqué
-      etat: () =>
-        buildSnapshot(
-          opened,
-          structural,
-          false,
-          meshes.principal?.mesh ?? null,
-          !!config.swairm.bin,
-        ),
+      etat: () => buildSnapshot(opened, structural, false, meshes.principal?.mesh ?? null),
       signal: store,
       // D178 : un lecteur à part, 60 s ; les appareils partagent ses lectures, le Mac garde ses 5 s
       board: meshes.principal?.boardHost ?? null,

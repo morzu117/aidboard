@@ -6,7 +6,6 @@ import { liensSwairm } from '../../../src/shared/swairm-board.js';
 import type { LecturePrSwairm } from '../../../src/shared/swairm-trailers.js';
 import { cheminMesh, instantaneMesh, useMeshLecture } from '../data/meshLecture.js';
 import { useSwairmCommits } from '../data/swairm-commits.js';
-import { ErreursSwairm, SwairmCarte } from '../ui/SwairmBoard.js';
 import { ChangerEtat } from '../ui/ChangerEtat.js';
 import { EcrireAuMesh } from '../ui/EcrireAuMesh.js';
 import { useState, type ReactNode } from 'react';
@@ -510,8 +509,6 @@ export function Contenu({ cardId }: { cardId: number }) {
           {erreur}
         </p>
       )}
-      <ErreursSwairm />
-      <SwairmCarte carte={cardId} fiche />
       <ErreursAid />
       <AidCarte carte={cardId} fiche />
       {result?.card.ok && (
