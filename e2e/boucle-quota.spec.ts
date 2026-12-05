@@ -165,13 +165,19 @@ boucle:
       historique: expect.arrayContaining([
         expect.objectContaining({
           type: 'dev',
-          acteur: { genre: 'claude' },
-          mesures: { quotas: { rejected: { five_hour: { nombre: 1 } } } },
+          acteur: expect.objectContaining({ genre: 'claude' }),
+          mesures: expect.objectContaining({
+            quotas: expect.objectContaining({
+              rejected: expect.objectContaining({
+                five_hour: expect.objectContaining({ nombre: 1 }),
+              }),
+            }),
+          }),
         }),
       ]),
     });
     const historique = page.getByTestId('boucle-historique');
-    const trace = historique.getByText(/(?=.*quota)(?=.*codex)/i);
+    const trace = historique.getByText('Dev · Report sur quota vers codex', { exact: true });
     await expect(trace).toBeVisible();
     await capturerBoutons(page, 'quota-report', trace);
 
