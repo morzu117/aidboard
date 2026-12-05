@@ -9,6 +9,12 @@ import { EcartBrouillon, PanneauPreparation, type VuePreparation } from './Prepa
 import { useConfirmation } from '../ui/AttenteConfirmation.js';
 
 type VueBoucle = ReturnType<ServiceBoucle['lire']>;
+
+function libelleEchelon(echelon: NonNullable<VueBoucle['historique'][number]['echelle']>) {
+  return [`Échelon ${echelon.rang}`, echelon.fournisseur, echelon.modele]
+    .filter(Boolean)
+    .join(' · ');
+}
 const LIBELLES = {
   plan: 'Plan',
   attente_go: 'En attente du GO',
@@ -273,6 +279,14 @@ export function Boucle({ sujetId }: { sujetId: string }) {
               ))}
             </ul>
           ) : null}
+          {vue.changements?.map((changement, index) =>
+            changement.raison === 'agent_absent' ? (
+              <p key={index}>
+                Échelon {changement.rang} · {changement.fournisseur} indisponible
+              </p>
+            ) : null,
+          )}
+          {vue.revueFournisseurUnique && <p>Revue chez le seul fournisseur installé.</p>}
           {vue.etapeCourante && (
             <div>
               <p>
@@ -283,6 +297,16 @@ export function Boucle({ sujetId }: { sujetId: string }) {
                   </code>
                 )}
               </p>
+              {vue.etapeCourante.echelle && (
+                <p data-testid="boucle-echelon-courant">
+                  {libelleEchelon(vue.etapeCourante.echelle)}
+                </p>
+              )}
+              {vue.etapeCourante.acteur && (
+                <p>
+                  {vue.etapeCourante.acteur.genre} · {vue.etapeCourante.acteur.modele}
+                </p>
+              )}
               <button
                 type="button"
                 className="bouton bouton--danger"
@@ -304,6 +328,12 @@ export function Boucle({ sujetId }: { sujetId: string }) {
                   return (
                     <li key={`${etape.type}-${etape.tentative}`}>
                       {LIBELLES[etape.type]} · tentative {etape.tentative} · {etape.issue}{' '}
+                      {etape.echelle && <>· {libelleEchelon(etape.echelle)} </>}
+                      {etape.acteur && (
+                        <>
+                          · {etape.acteur.genre} · {etape.acteur.modele}{' '}
+                        </>
+                      )}
                       {etape.route && <>· {etape.route} </>}
                       {tete && <code title={tete}>{tete.slice(0, 12)}</code>}
                       <dl className="sujet-boucle-mesures-etape">

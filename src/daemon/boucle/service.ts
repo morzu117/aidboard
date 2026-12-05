@@ -54,10 +54,16 @@ import {
   type EtatBoucle,
   type EvenementBoucle,
   type Tentative,
+  type TraceLivraison,
 } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
 import { lirePerimetre } from './perimetre.js';
-import { bornerDelaiPreparation, budgetPreparationMs, lireReglagesBoucle } from './reglages.js';
+import {
+  bornerDelaiPreparation,
+  budgetPreparationMs,
+  lireReglagesBoucle,
+  type GenreAgent,
+} from './reglages.js';
 import {
   contexteConfigGitGlobale,
   lireManifesteBase,
@@ -96,7 +102,7 @@ type EvenementAgent =
       'usage' | 'durationMs' | 'costUsd'
     >)
   | Extract<ConversationEvent, { type: 'quota' }>
-  | { type: 'exit'; message?: string }
+  | { type: 'exit'; code?: number | null; signal?: string | null; message?: string }
   | { type: 'needs_input'; question: string }
   | { type: 'session'; sessionId: string; modele?: string };
 interface Sujet {
@@ -478,6 +484,10 @@ export class ServiceBoucle {
       etapeCourante:
         courante?.issue === null && courante.type === typeCourant ? etapePublique(courante) : null,
       historique,
+      ...(etat?.changements && { changements: etat.changements }),
+      ...(etat?.revueFournisseurUnique !== undefined && {
+        revueFournisseurUnique: etat.revueFournisseurUnique,
+      }),
       ...(courante?.type === 'merge' && { conditions: conditionsPubliques(courante) }),
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
@@ -530,6 +540,10 @@ export class ServiceBoucle {
     return couvrirDiff(diff, etat.perimetre, etat.optionsAcceptation?.chemins ?? []);
   }
 
+  private agentDisponible(genre: GenreAgent) {
+    return this.deps.agents.disponible?.(genre) ?? true;
+  }
+
   private async reglages(sujet: Sujet, tete: string) {
     const disponible = this.deps.agents.disponible;
     const reglages = await lireReglagesBoucle(
@@ -537,10 +551,10 @@ export class ServiceBoucle {
       tete,
       disponible?.('codex') ? 'codex' : undefined,
     );
-    for (const genre of new Set(Object.values(reglages.genres))) {
-      if (disponible && !disponible(genre))
-        throw new AidHttpError(422, `${genre} introuvable dans le PATH du daemon`);
-    }
+    if (!reglages.echelle.some(({ fournisseur }) => this.agentDisponible(fournisseur)))
+      throw new AidHttpError(422, 'Aucun agent de l’échelle n’est installé');
+    if (!this.agentDisponible(reglages.genres.plan))
+      throw new AidHttpError(422, `${reglages.genres.plan} introuvable dans le PATH du daemon`);
     const livraisonDemandee = reglages.livraison;
     if (livraisonDemandee === 'preuves') {
       // Le même profil bubblewrap protège les agents et le gate.
@@ -935,6 +949,8 @@ export class ServiceBoucle {
         sujetId,
         etat: {
           phase: 'plan',
+          changements: [],
+          revueFournisseurUnique: false,
           reglages,
           livraison: reglages.livraison,
           ...(livraisonRepli && { livraisonRepli }),
@@ -950,6 +966,9 @@ export class ServiceBoucle {
           etapes: [
             {
               type: 'plan',
+              echelle: null,
+              echecsFond: 0,
+              echecsEnvironnement: 0,
               tentative: 1,
               agentId: null,
               debut,
@@ -1208,6 +1227,50 @@ export class ServiceBoucle {
     };
   }
 
+  private choisirEchelon(
+    etat: EtatBoucle,
+    etape: Tentative,
+    echelle: NonNullable<EtatBoucle['reglages']>['echelle'],
+    rangMinimal: number,
+    memeEchelon = false,
+  ) {
+    if (etape.type !== 'dev' && etape.type !== 'acceptation') return;
+    const changements = (etat.changements ??= []);
+    const dernierRang = memeEchelon ? Math.min(rangMinimal, echelle.length) : echelle.length;
+    for (let rang = rangMinimal; rang <= dernierRang; rang++) {
+      const { fournisseur, modele = null } = echelle[rang - 1]!;
+      if (!this.agentDisponible(fournisseur)) {
+        changements.push({ etape: etape.type, raison: 'agent_absent', rang, fournisseur });
+        continue;
+      }
+      const precedente = etape.echelle;
+      etape.echelle = { rang, fournisseur, modele };
+      if (rang !== (precedente?.rang ?? 1)) {
+        etape.echecsFond = 0;
+        changements.push({ etape: etape.type, raison: 'echelle', ...etape.echelle });
+      }
+      return etape.echelle;
+    }
+  }
+
+  private choisirRevue(etat: EtatBoucle, prefere: GenreAgent) {
+    const dernierDev = etat.etapes.findLast(({ type, acteur }) => type === 'dev' && acteur);
+    const autre: GenreAgent = prefere === 'claude' ? 'codex' : 'claude';
+    const disponibles = [prefere, autre].filter((genre) => this.agentDisponible(genre));
+    const independant = disponibles.find((genre) => genre !== dernierDev?.acteur?.genre);
+    const fournisseur = independant ?? disponibles[0];
+    etat.revueFournisseurUnique = !!fournisseur && !independant;
+    const precedente = etat.etapes.findLast(({ type, acteur }) => type === 'revue' && acteur);
+    if (independant && independant !== (precedente?.acteur?.genre ?? prefere)) {
+      (etat.changements ??= []).push({
+        etape: 'revue',
+        raison: 'revue_independante',
+        fournisseur: independant,
+      });
+    }
+    return fournisseur;
+  }
+
   private async conduire(
     boucle: Boucle,
     sujet: Sujet,
@@ -1231,10 +1294,30 @@ export class ServiceBoucle {
       }
       const contexte = await this.contexte(boucle, sujet);
       const etape = boucle.etat.etapes.at(-1)!;
+      let fournisseur: GenreAgent | undefined;
       if (action.type === 'lancer_etape' || action.type === 'lancer_gate') {
         const type = action.type === 'lancer_gate' ? 'gate' : action.etape;
         etape.echeance = etape.debut + contexte.reglages.delais[type] * 60_000;
         if (action.type === 'lancer_etape') {
+          if (action.etape === 'dev' || action.etape === 'acceptation') {
+            const choix = this.choisirEchelon(
+              boucle.etat,
+              etape,
+              contexte.reglages.echelle ?? [
+                { fournisseur: contexte.reglages.genres[action.etape] },
+              ],
+              action.rangMinimal ?? etape.echelle?.rang ?? 1,
+              action.memeEchelon,
+            );
+            if (!choix) {
+              const raison = action.memeEchelon ? 'cannot_evaluate' : 'echelle_epuisee';
+              return await this.escalader(boucle, raison);
+            }
+            fournisseur = choix.fournisseur;
+          } else if (action.etape === 'revue') {
+            fournisseur = this.choisirRevue(boucle.etat, contexte.reglages.genres.review);
+            if (!fournisseur) return await this.escalader(boucle, 'revue_sans_fournisseur');
+          }
           const page = action.etape === 'dev' ? 'dev-handoff' : 'plan';
           if (action.etape !== 'revue')
             boucle.etat.revisionAttendue = this.pageMemoire(boucle.etat, sujet, page)?.revision;
@@ -1255,6 +1338,8 @@ export class ServiceBoucle {
         lancer: (options) =>
           this.deps.agents.lancer({
             ...options,
+            ...(fournisseur && { genre: fournisseur }),
+            ...(etape.echelle?.modele && { modele: etape.echelle.modele }),
             sujetId: sujet.id,
             consignerGroupe: contexte.gate.consignerGroupe,
           }),
@@ -1277,7 +1362,14 @@ export class ServiceBoucle {
           etape.acteur = acteur;
           this.sauver(boucle);
         },
-        escalader: (raison, constats) => this.escalader(boucle, raison, constats),
+        escalader: (raison, constats) =>
+          this.escalader(
+            boucle,
+            action.type === 'lancer_gate' && raison === 'cannot_evaluate'
+              ? 'controle_impossible'
+              : raison,
+            constats,
+          ),
         lancerGate: this.deps.lancerGate,
         gate: {
           isolation: () => {
@@ -1304,7 +1396,12 @@ export class ServiceBoucle {
         this.gates.delete(sujet.id);
         if (cause === 'arreter' || cause === 'fermer') return;
         if (await this.planChange(boucle, sujet)) return;
-        if (cause === 'tic') {
+        if (
+          cause === 'tic' ||
+          (boucle.etat.resultatGate?.issue === 'cannot_evaluate' &&
+            etape.echeance !== null &&
+            this.maintenant() >= etape.echeance)
+        ) {
           await this.appliquer(boucle, sujet, { type: 'tic' });
           return;
         }
@@ -1318,6 +1415,7 @@ export class ServiceBoucle {
           type: 'gate_termine',
           tete: resultat.tete,
           issue: resultat.issue,
+          codeSortie: resultat.codeSortie,
         });
       }
     } catch {
@@ -1434,7 +1532,13 @@ export class ServiceBoucle {
           }
           this.sauver(boucle);
         } else if (evenement.type === 'exit') {
-          await this.escalader(boucle, 'cannot_evaluate');
+          await this.deps.agents.arreter(sessionId);
+          if (boucle.etat.phaseSuspendue) {
+            boucle.etat.phase = boucle.etat.phaseSuspendue;
+            delete boucle.etat.phaseSuspendue;
+            delete boucle.etat.escalade;
+          }
+          await this.appliquer(boucle, sujet, { ...evenement, type: 'sortie_agent' });
         } else if (evenement.type === 'needs_input') {
           if (boucle.etat.phase === 'escalade') return;
           boucle.etat.phaseSuspendue = boucle.etat.phase;
@@ -1901,6 +2005,10 @@ export class ServiceBoucle {
       const [patchId] = (await gitBoucle(depot, ['patch-id', '--stable'], patch))
         .trim()
         .split(/\s+/);
+      const acteurEffectif = (type: 'dev' | 'revue'): TraceLivraison['dev'] => {
+        const { acteur } = etat.etapes.findLast((etape) => etape.type === type) ?? {};
+        return acteur ? { fournisseur: acteur.genre, modele: acteur.modele } : null;
+      };
       nomErreur = 'preuve';
       etape.preuve = construirePreuve(
         repo,
@@ -1913,6 +2021,11 @@ export class ServiceBoucle {
         faits.acceptation?.points.slice() ?? [],
         etat.resultatGate?.codeSortie ?? NaN,
         etat.interventions ?? 0,
+        {
+          dev: acteurEffectif('dev'),
+          revue: acteurEffectif('revue'),
+          changements: etat.changements ?? [],
+        },
       );
       etape.tentativeMerge = true;
       this.sauver(boucle);

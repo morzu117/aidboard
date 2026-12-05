@@ -46,7 +46,12 @@ interface LecturesArtefact {
 }
 
 interface DependancesConduite extends LecturesArtefact {
-  lancer(options: { depot: string; role: RoleEtape; genre: Acteur['genre'] }): Promise<Acteur>;
+  lancer(options: {
+    depot: string;
+    role: RoleEtape;
+    genre: Acteur['genre'];
+    modele?: string;
+  }): Promise<Acteur>;
   ecrire(sessionId: string, texte: string): Promise<void>;
   arreter(sessionId: string): Promise<void>;
   consignerActeur(acteur: Acteur & { role: RoleEtape }): Promise<void>;

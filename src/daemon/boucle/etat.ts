@@ -1,7 +1,7 @@
 import type { ConditionMerge } from './conditions-merge.js';
 import type { GroupeBoucle } from './groupes.js';
 import type { MesuresEtape } from './mesures.js';
-import type { ModeLivraison, ReglagesBoucle } from './reglages.js';
+import type { GenreAgent, ModeLivraison, ReglagesBoucle } from './reglages.js';
 
 const suiteMerge = {
   pousser: ['pr'],
@@ -18,6 +18,26 @@ type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
 export type Issue = 'pass' | 'fail' | 'cannot_evaluate' | 'skipped' | 'delai_depasse';
 
+export interface EchelonEffectif {
+  rang: number;
+  fournisseur: GenreAgent;
+  modele: string | null;
+}
+
+export interface ChangementBoucle {
+  etape: EtapeAgent;
+  raison: 'echelle' | 'agent_absent' | 'revue_independante';
+  fournisseur: GenreAgent;
+  rang?: number;
+  modele?: string | null;
+}
+
+export interface TraceLivraison {
+  dev: { fournisseur: string; modele: string } | null;
+  revue: { fournisseur: string; modele: string } | null;
+  changements: ChangementBoucle[];
+}
+
 export interface PreuveMerge {
   repo: string;
   head: string;
@@ -27,7 +47,7 @@ export interface PreuveMerge {
   outcomes: boolean[];
   closers: Record<string, string>;
   relationship: 'not-author';
-  aid: {
+  aid: Partial<TraceLivraison> & {
     version: 1;
     go: string;
     heure: number;
@@ -54,6 +74,9 @@ export interface Tentative {
   teteArrivee?: string;
   preuve?: { codeSortie?: number; comptes?: Record<string, number> } | PreuveMerge;
   modeleServi?: string;
+  echelle?: EchelonEffectif | null;
+  echecsFond?: number;
+  echecsEnvironnement?: number;
   verdictsMerge?: string[];
   conditionsMerge?: (ConditionMerge | ConditionRefusee)[];
   derniereCi?: number;
@@ -85,6 +108,8 @@ export interface EtatBoucle {
   reglages?: ReglagesBoucle;
   acceptation: boolean;
   redevCap: number;
+  changements?: ChangementBoucle[];
+  revueFournisseurUnique?: boolean;
   redevs: number;
   tete: string;
   empreintePlan: string | null;
@@ -99,7 +124,8 @@ export type EvenementBoucle =
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
   | { type: 'go' | 'tic' | 'tests_modifies' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
   | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string }
-  | { type: 'gate_termine'; tete: string; issue: Issue }
+  | { type: 'gate_termine'; tete: string; issue: Issue; codeSortie?: number | null }
+  | { type: 'sortie_agent'; code?: number | null; signal?: string | null }
   | { type: 'revue_terminee'; tete: string; issue?: 'pass' | 'fail' }
   | { type: 'tete_modifiee'; tete: string }
   | { type: 'triage_termine'; categories: string[] }
@@ -108,7 +134,8 @@ export type EvenementBoucle =
   | { type: 'merge_refuse'; conditions: ConditionRefusee[] };
 
 export type ActionBoucle =
-  | { type: 'lancer_etape' | 'relancer_etape'; etape: EtapeAgent }
+  | { type: 'lancer_etape'; etape: EtapeAgent; rangMinimal?: number; memeEchelon?: true }
+  | { type: 'relancer_etape'; etape: EtapeAgent }
   | { type: 'arreter_etape'; etape: Etape }
   | { type: 'lancer_gate' }
   | { type: 'escalader'; raison: string; conditions?: ConditionRefusee[] };
@@ -166,8 +193,8 @@ export function transition(
   }
 
   function lancer(phase: Etape, etatDepart = etat): ResultatTransition {
-    const tentative =
-      (etatDepart.etapes.findLast((etape) => etape.type === phase)?.tentative ?? 0) + 1;
+    const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+    const tentative = (precedente?.tentative ?? 0) + 1;
     const action: ActionBoucle =
       phase === 'gate' ? { type: 'lancer_gate' } : { type: 'lancer_etape', etape: phase };
     return {
@@ -184,6 +211,11 @@ export function transition(
             echeance: null,
             issue: null,
             teteDepart: etatDepart.tete,
+            ...(phase !== 'gate' && {
+              echelle: precedente?.echelle ?? null,
+              echecsFond: precedente?.echecsFond ?? 0,
+              echecsEnvironnement: precedente?.echecsEnvironnement ?? 0,
+            }),
           },
         ],
       },
@@ -192,6 +224,23 @@ export function transition(
   }
 
   function relancer(phase: 'dev' | 'acceptation', etatDepart = etat, actions: ActionBoucle[] = []) {
+    if (etatDepart.reglages?.echelle) {
+      const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+      const rang = precedente?.echelle?.rang ?? 1;
+      const echecsFond = (precedente?.echecsFond ?? 0) + 1;
+      const monte = echecsFond > etatDepart.redevCap;
+      if (monte && rang >= etatDepart.reglages.echelle.length)
+        return escalader('echelle_epuisee', etatDepart, actions);
+      const suite = lancer(phase, etatDepart);
+      const nouvelle = suite.etat.etapes.at(-1)!;
+      nouvelle.echecsFond = monte ? 0 : echecsFond;
+      suite.etat = { ...suite.etat, ...portes, redevs: etat.redevs + 1 };
+      suite.actions = [
+        ...actions,
+        { type: 'lancer_etape', etape: phase, rangMinimal: monte ? rang + 1 : rang },
+      ];
+      return suite;
+    }
     if (etatDepart.redevs >= etatDepart.redevCap)
       return escalader('redev_cap', etatDepart, actions);
     const suite = lancer(phase, etatDepart);
@@ -246,14 +295,20 @@ export function transition(
       if (evenement.tete !== etat.tete) {
         return lancer('gate', { ...etat, ...portes, etapes: clore('skipped', evenement.tete) });
       }
+      const issue = evenement.codeSortie === null ? 'cannot_evaluate' : evenement.issue;
       const fini = {
         ...etat,
-        gate: { tete: evenement.tete, issue: evenement.issue },
-        etapes: clore(evenement.issue),
+        gate: { tete: evenement.tete, issue },
+        etapes: clore(issue),
       };
-      if (evenement.issue === 'pass') return lancer('revue', fini);
-      if (evenement.issue === 'fail') return relancer('dev', fini);
-      return escalader(evenement.issue, fini);
+      if (issue === 'pass') return lancer('revue', fini);
+      if (issue === 'fail') return relancer('dev', fini);
+      return escalader(
+        issue === 'cannot_evaluate' && evenement.codeSortie !== undefined
+          ? 'controle_impossible'
+          : issue,
+        fini,
+      );
     },
     revue_terminee: () => {
       if (evenement.type !== 'revue_terminee' || etat.phase !== 'revue') return inchange;
@@ -313,7 +368,12 @@ export function transition(
       if (
         evenement.categories.every((categorie) => ['bug', 'test-gap', 'nit'].includes(categorie))
       ) {
-        return relancer('dev', consigner(etat.redevs >= etat.redevCap ? 'humain' : 'dev'));
+        const dev = etat.etapes.findLast(({ type }) => type === 'dev');
+        const echelle = etat.reglages?.echelle;
+        const epuisee = echelle
+          ? (dev?.echelle?.rang ?? 1) >= echelle.length && (dev?.echecsFond ?? 0) >= etat.redevCap
+          : etat.redevs >= etat.redevCap;
+        return relancer('dev', consigner(epuisee ? 'humain' : 'dev'));
       }
       return escalader('finding', consigner('humain'));
     },
@@ -391,6 +451,33 @@ export function transition(
           : inchange;
       }
       return escalader('delai_depasse', { ...etat, etapes: clore('delai_depasse') }, arreter());
+    },
+    sortie_agent: () => {
+      if (evenement.type !== 'sortie_agent' || !tentative) return inchange;
+      const phase = tentative.type;
+      if (phase === 'gate' || phase === 'merge' || phase === 'triage') return inchange;
+      if (tentative.echeance !== null && maintenant >= tentative.echeance)
+        return escalader('delai_depasse', { ...etat, etapes: clore('delai_depasse') });
+      if (evenement.signal) {
+        const echecsEnvironnement = (tentative.echecsEnvironnement ?? 0) + 1;
+        const fini = { ...etat, etapes: clore('cannot_evaluate') };
+        if (echecsEnvironnement > (etat.reglages?.envCap ?? 3))
+          return escalader('environnement_repete', fini);
+        const suite = lancer(phase, fini);
+        suite.etat.etapes.at(-1)!.echecsEnvironnement = echecsEnvironnement;
+        return {
+          etat: suite.etat,
+          actions: [{ type: 'lancer_etape', etape: phase, memeEchelon: true }],
+        };
+      }
+      if (
+        (phase === 'dev' || phase === 'acceptation') &&
+        evenement.code != null &&
+        evenement.code !== 0
+      ) {
+        return relancer(phase, { ...etat, etapes: clore('fail') });
+      }
+      return escalader('cannot_evaluate', { ...etat, etapes: clore('cannot_evaluate') });
     },
     etape_perdue: () => {
       if (!tentative) return inchange;

@@ -358,6 +358,7 @@ export class AgentManager {
     kind: SpawnKind;
     mesh?: string;
     roleBoucle?: RoleEtape;
+    modele?: string;
     consignerGroupe?: ConsignerGroupe;
   }): Agent {
     const boucleActive = this.boucleActive(o.topicId);
@@ -645,6 +646,7 @@ export class AgentManager {
     settings: AgentSettings;
     preparation?: LancementPreparation;
     roleBoucle?: RoleEtape;
+    modele?: string;
     consignerGroupe?: ConsignerGroupe;
   }): { stream: LiveStream; command: string[] } {
     const { paths, config, auth } = this.deps;
@@ -731,6 +733,7 @@ export class AgentManager {
       ...(o.roleBoucle && {
         remonterTexteFinal: true,
         extraArgs: o.kind === 'claude' ? ['--strict-mcp-config'] : [],
+        modeleBoucle: o.modele,
         sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
       }),
       releverQuotaCompte: (pourcentage: number) => this.releverQuotaCompte?.(o.kind, pourcentage),
@@ -822,6 +825,7 @@ export class AgentManager {
     preparation?: LancementPreparation;
     kind: 'claude' | 'codex';
     roleBoucle?: RoleEtape;
+    modele?: string;
     consignerGroupe?: ConsignerGroupe;
   }): Agent {
     const { db, store } = this.deps;
@@ -840,6 +844,7 @@ export class AgentManager {
     const agentId = `ag_${ulid()}`;
     const sessionId = o.kind === 'claude' ? randomUUID() : '';
     const settings = this.defaultSettings(o.kind);
+    if (o.modele) settings.model = o.modele;
     const role = o.roleBoucle ?? 'free';
     if (o.roleBoucle) settings.mode = role === 'dev' || role === 'acceptation' ? 'auto' : 'plan';
     const { stream, command } = this.createStream({
@@ -853,6 +858,7 @@ export class AgentManager {
       settings,
       preparation: o.preparation,
       roleBoucle: o.roleBoucle,
+      modele: o.modele,
       consignerGroupe: o.consignerGroupe,
     });
 

@@ -5,7 +5,12 @@ import { parse } from 'yaml';
 import { packageRoot } from '../../cli/version.js';
 import { gitBoucle } from './git.js';
 
-type GenreAgent = 'claude' | 'codex';
+export type GenreAgent = 'claude' | 'codex';
+export interface Echelon {
+  fournisseur: GenreAgent;
+  modele?: string;
+}
+
 export type RoleEtape = 'plan' | 'acceptation' | 'dev' | 'review';
 
 export type ModeLivraison = 'humain' | 'preuves';
@@ -16,6 +21,8 @@ export interface ReglagesBoucle {
   phases: string[];
   gate?: string;
   redevCap: number;
+  envCap: number;
+  echelle: Echelon[];
   genres: Record<RoleEtape, GenreAgent>;
   livraison: ModeLivraison;
   strategieMerge: StrategieMerge;
@@ -26,9 +33,10 @@ export interface ReglagesBoucle {
 interface Manifeste {
   phases?: string[];
   gates?: { gate?: string };
-  guardrails?: { redev_cap?: number };
+  guardrails?: { redev_cap?: number; env_cap?: number };
   capabilities?: { dev_agent?: unknown; review_agent?: unknown };
   boucle?: {
+    echelle?: unknown;
     livraison?: unknown;
     strategie_merge?: unknown;
     delais?: Partial<Delais>;
@@ -80,9 +88,10 @@ export async function lireReglagesBoucle(
   const projet = (parse(contenu) as Manifeste | null) ?? {};
   const defauts = parse(await readFile(join(packageRoot(), 'kernel/defaults.yml'), 'utf8')) as {
     phases: string[];
-    guardrails: { redev_cap: number };
+    guardrails: { redev_cap: number; env_cap: number };
     capabilities: { dev_agent: string; review_agent: string };
     boucle: {
+      echelle: Record<GenreAgent, Echelon[]>;
       livraison: ModeLivraison;
       strategie_merge: StrategieMerge;
       delais: Delais;
@@ -91,6 +100,32 @@ export async function lireReglagesBoucle(
   };
   const capacites = { ...defauts.capabilities, ...projet.capabilities };
   const dev = genre('dev_agent', capacites.dev_agent);
+  const echelle =
+    projet.boucle?.echelle === undefined ? defauts.boucle.echelle[dev] : projet.boucle.echelle;
+  if (!Array.isArray(echelle) || echelle.length === 0) {
+    throw new Error('boucle.echelle : liste d’échelons attendue');
+  }
+  if (echelle.length > 6) {
+    throw new Error('boucle.echelle : 6 échelons au maximum');
+  }
+  for (const [index, echelon] of echelle.entries()) {
+    if (
+      !echelon ||
+      (echelon.fournisseur !== 'claude' && echelon.fournisseur !== 'codex') ||
+      (echelon.modele !== undefined &&
+        (typeof echelon.modele !== 'string' ||
+          !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/.test(echelon.modele)))
+    ) {
+      throw new Error(`boucle.echelle[${index}] : fournisseur ou modèle invalide`);
+    }
+  }
+  const envCap =
+    projet.guardrails?.env_cap === undefined
+      ? defauts.guardrails.env_cap
+      : projet.guardrails.env_cap;
+  if (!Number.isSafeInteger(envCap) || envCap < 1 || envCap > 10) {
+    throw new Error('guardrails.env_cap : entier entre 1 et 10 attendu');
+  }
   const strategieMerge = projet.boucle?.strategie_merge ?? defauts.boucle.strategie_merge;
   if (strategieMerge !== 'merge' && strategieMerge !== 'squash') {
     throw new Error(`boucle.strategie_merge : stratégie refusée (${String(strategieMerge)})`);
@@ -114,6 +149,8 @@ export async function lireReglagesBoucle(
     phases: projet.phases ?? defauts.phases,
     gate: projet.gates?.gate,
     redevCap: projet.guardrails?.redev_cap ?? defauts.guardrails.redev_cap,
+    envCap,
+    echelle,
     genres: {
       plan: dev,
       acceptation: dev,

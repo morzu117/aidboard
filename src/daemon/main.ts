@@ -413,11 +413,12 @@ export async function startDaemon(
       },
       agents: {
         disponible: (genre) => Boolean(resolveOnPath(genre, process.env.PATH ?? '')),
-        async lancer({ sujetId, genre, role, consignerGroupe }) {
+        async lancer({ sujetId, genre, role, modele, consignerGroupe }) {
           const agent = agents.spawn({
             topicId: sujetId,
             kind: genre,
             roleBoucle: role,
+            modele,
             consignerGroupe,
           });
           const lectureSeule = role === 'plan' || role === 'review';
