@@ -231,31 +231,30 @@ describe('transition de boucle', () => {
     },
   );
 
-  it.each(['dev', 'acceptation'] as const)(
-    'escalade la troisième relance (vers %s) après un re-dev et un re-test',
-    (etape) => {
+  it.each(['gate', 'tests_modifies'] as const)(
+    'escalade au troisième échec de fond (%s) après un gate rouge et un refus d’empreinte',
+    (type) => {
       const gateEnEchec = { type: 'gate_termine', tete: TETE, issue: 'fail' } as const;
       const dev = avancer(lancerGate(), gateEnEchec, 'dev', [
         { type: 'lancer_etape', etape: 'dev' },
       ]);
       expect(dev.redevs).toBe(1);
-      const acceptation = avancer(dev, { type: 'tests_modifies' }, 'acceptation', [
+      const nouveauDev = avancer(dev, { type: 'tests_modifies' }, 'dev', [
         { type: 'arreter_etape', etape: 'dev' },
-        { type: 'lancer_etape', etape: 'acceptation' },
+        { type: 'lancer_etape', etape: 'dev' },
       ]);
-      expect(acceptation.redevs).toBe(2);
-      const nouveauDev = terminerAcceptation(acceptation);
       expect(nouveauDev.redevs).toBe(2);
+      expect(nouveauDev.etapes.filter(({ type }) => type === 'dev').at(-2)?.issue).toBe('fail');
       const [etat, evenement] =
-        etape === 'dev'
+        type === 'gate'
           ? [lancerGate(nouveauDev), gateEnEchec]
           : [nouveauDev, { type: 'tests_modifies' } as const];
 
       const resultat = transition(etat, evenement, MAINTENANT);
       expect(resultat.etat).toMatchObject({ phase: 'escalade', redevs: 2 });
       expect(resultat.actions).toContainEqual({ type: 'escalader', raison: 'redev_cap' });
-      expect(resultat.actions).not.toContainEqual({ type: 'lancer_etape', etape });
-      expect(resultat.actions).not.toContainEqual({ type: 'relancer_etape', etape });
+      expect(resultat.actions).not.toContainEqual({ type: 'lancer_etape', etape: 'dev' });
+      expect(resultat.actions).not.toContainEqual({ type: 'relancer_etape', etape: 'dev' });
     },
   );
 

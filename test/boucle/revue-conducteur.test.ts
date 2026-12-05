@@ -128,16 +128,15 @@ describe('lecture de la réponse finale et triage dans la machine', () => {
     expect(resultat.actions).toEqual([{ type: 'escalader', raison: 'ambiguity' }]);
   });
 
-  it('escalade redev_cap sur un nouveau bug après un re-dev et un re-test', () => {
+  it('escalade redev_cap sur un nouveau bug après un re-dev et un refus d’empreinte', () => {
     const premier = lireFinDeRevue(reponseRevue(['bug']));
     verifierEvenementsValides(premier, ['bug']);
     const dev = appliquerEvenements(etatEnRevue(), premier);
     expect(dev.etat).toMatchObject({ phase: 'dev', redevs: 1 });
 
-    const retest = transition(dev.etat, { type: 'tests_modifies' }, MAINTENANT);
-    expect(retest.etat).toMatchObject({ phase: 'acceptation', redevs: 2 });
-    const nouvelleRevue = appliquerEvenements(retest.etat, [
-      { type: 'etape_terminee', etape: 'acceptation', tete: TETE },
+    const refus = transition(dev.etat, { type: 'tests_modifies' }, MAINTENANT);
+    expect(refus.etat).toMatchObject({ phase: 'dev', redevs: 2 });
+    const nouvelleRevue = appliquerEvenements(refus.etat, [
       { type: 'etape_terminee', etape: 'dev', tete: TETE },
       { type: 'gate_termine', tete: TETE, issue: 'pass' },
     ]);

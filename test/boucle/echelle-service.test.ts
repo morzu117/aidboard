@@ -1,9 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import * as client from '../../src/cli/client.js';
+import { runBoucle } from '../../src/cli/commands/boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import type { ResultatGate } from '../../src/daemon/boucle/gate.js';
+import * as gitBoucle from '../../src/daemon/boucle/git.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { openDb } from '../../src/daemon/db.js';
 import { EventStore } from '../../src/daemon/events/store.js';
@@ -32,6 +35,8 @@ function monter({
   echelle = '[{ fournisseur: claude, modele: sonnet }, { fournisseur: codex }]',
   presents = ['claude', 'codex'] as Fournisseur[],
   acceptation = false,
+  commandeAcceptation = 'node --test {fichiers}',
+  lienInitial = false,
 } = {}) {
   dossier = mkdtempSync(join(tmpdir(), 'aid-echelle-service-'));
   const { clone } = makeOriginAndClone(dossier);
@@ -43,10 +48,15 @@ phases: [plan, ${acceptation ? 'acceptation, ' : ''}dev, review]
 capabilities: { dev_agent: claude, review_agent: codex }
 guardrails: { redev_cap: 1, env_cap: 1 }
 gates: { gate: "exit 0" }
-acceptation: { chemins: ["test/"], lancer: { "test/": "node --test {fichiers}" } }
+acceptation: { chemins: ["test/"], lancer: { "test/": "${commandeAcceptation}" } }
 boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue: 1 } }
 `,
   );
+  if (lienInitial) {
+    symlinkSync('README.md', join(clone, 'lien.md'));
+    sh(clone, 'add', 'lien.md');
+    sh(clone, 'commit', '-qm', 'Lien interne initial');
+  }
   sh(clone, 'push', '-q', 'origin', 'main');
   const depot = join(dossier, 'sujet-fictif');
   sh(clone, 'worktree', 'add', '-qb', 'feat/s', depot, 'main');
@@ -111,6 +121,8 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
   let commits = 0;
 
   return {
+    depot,
+    dossier,
     service,
     lire,
     envoyer,
@@ -123,15 +135,13 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
       expect(lire()).toMatchObject({ phase: 'attente_go' });
       await service.go(sujet);
     },
-    async finirAcceptation() {
+    async finirAcceptation(
+      contenu = "const { readFileSync } = require('node:fs');\n" +
+        "require('node:assert/strict').match(readFileSync('note.md', 'utf8'), /^Une note/);\n",
+      fichier = 'test/note.test.cjs',
+    ) {
       mkdirSync(join(depot, 'test'), { recursive: true });
-      commitFile(
-        depot,
-        'test/note.test.cjs',
-        "const { readFileSync } = require('node:fs');\n" +
-          "require('node:assert/strict').match(readFileSync('note.md', 'utf8'), /^Une note/);\n",
-        'Recette fictive\n\nAcceptation: 73.4',
-      );
+      commitFile(depot, fichier, contenu, 'Recette fictive\n\nAcceptation: 73.4');
       await envoyer({ type: 'turn_end' });
     },
     async gate(issue: ResultatGate['issue']) {
@@ -475,6 +485,343 @@ test.each(['plan', 'revue'] as const)(
     const appels = boucle.appels().filter(({ role }) => role === roleAttendu);
     expect(appels.length).toBeGreaterThan(0);
     expect(appels.every(({ genre }) => genre === fournisseurAttendu)).toBe(true);
+  },
+  20_000,
+);
+
+// 73.6 : les sources inopérantes existent déjà au début du dev. Le refus
+// doit venir de leur contenu, indépendamment de la barrière d'empreinte.
+const fichierNode = 'test/note.test.cjs';
+const fichierVitest = 'test/note.test.mjs';
+const fichierJest = 'test/note.test.js';
+const assertionNode = "assert.match(readFileSync('note.md', 'utf8'), /^Une note/);";
+const sourceNode = (corps: string) => `const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+${corps}
+`;
+const assertionVitest = "expect(readFileSync('note.md', 'utf8')).toMatch(/^Une note/);";
+const sourceVitest = (corps: string) => `import { describe, expect, it, test } from 'vitest';
+import { readFileSync } from 'node:fs';
+${corps}
+`;
+const sourceJest = (corps: string) => `const { readFileSync } = require('node:fs');
+${corps}
+`;
+const recetteNode = sourceNode(`test('la note', () => { ${assertionNode} });`);
+
+async function verifierRefusDev(
+  boucle: ReturnType<typeof monter>,
+  raison: string,
+  fichier: string,
+  tentative = 1,
+) {
+  const vue = boucle.lire();
+  const refus = expect.objectContaining({
+    type: 'dev',
+    tentative,
+    issue: 'fail',
+    refus: { raison, fichier },
+  });
+  expect(vue.historique).toContainEqual(refus);
+
+  // La commande reçoit la projection réelle du service. L’e2e vérifie
+  // aussi son passage par l’API du daemon, avec le même contrat JSON.
+  const cible = vi.spyOn(client, 'resolveTarget').mockReturnValue(null);
+  const api = vi.spyOn(client, 'callDaemon').mockResolvedValue({ status: 200, json: vue });
+  const sortie = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    expect(await runBoucle(['statut', sujet, '--json'])).toBe(0);
+    expect(api).toHaveBeenCalledWith(null, 'GET', `/api/topics/${sujet}/boucle`);
+    const json = JSON.parse(sortie.mock.calls[0]![0] as string);
+    expect(json.historique).toContainEqual(refus);
+  } finally {
+    sortie.mockRestore();
+    api.mockRestore();
+    cible.mockRestore();
+  }
+}
+
+const sourcesRefusees = [
+  [
+    '.skip',
+    fichierVitest,
+    sourceVitest(`it.skip('la note', () => { ${assertionVitest} });`),
+    'test_inoperant',
+  ],
+  [
+    '.only',
+    fichierVitest,
+    sourceVitest(`test.only('la note', () => { ${assertionVitest} });`),
+    'test_inoperant',
+  ],
+  [
+    'xit',
+    fichierJest,
+    sourceJest(`xit('la note', () => { ${assertionVitest} });`),
+    'test_inoperant',
+  ],
+  [
+    'xdescribe',
+    fichierJest,
+    sourceJest(`xdescribe('notes', () => { it('la note', () => { ${assertionVitest} }); });`),
+    'test_inoperant',
+  ],
+  ['it.todo', fichierVitest, sourceVitest("it.todo('la note');"), 'test_inoperant'],
+  ['test.todo', fichierNode, sourceNode("test.todo('la note');"), 'test_inoperant'],
+  [
+    '.fails',
+    fichierVitest,
+    sourceVitest(`it.fails('la note', () => { ${assertionVitest} });`),
+    'test_echec_attendu',
+  ],
+  [
+    'skip sans raison',
+    fichierNode,
+    sourceNode(`test('la note', { skip: true }, () => { ${assertionNode} });`),
+    'test_sans_raison',
+  ],
+  [
+    'sans assertion',
+    fichierNode,
+    sourceNode("test('la note', () => { readFileSync('note.md', 'utf8'); });"),
+    'test_sans_assertion',
+  ],
+  [
+    'constante comparée à elle-même',
+    fichierNode,
+    sourceNode("test('la note', () => { assert.equal(42, 42); });"),
+    'assertion_tautologique',
+  ],
+  [
+    'expression comparée à elle-même',
+    fichierVitest,
+    sourceVitest(
+      "it('la note', () => { expect(readFileSync('note.md', 'utf8')).toBe(readFileSync('note.md', 'utf8')); });",
+    ),
+    'assertion_tautologique',
+  ],
+] as const;
+
+function commandePour(fichier: string) {
+  if (fichier === fichierVitest) return 'vitest run {fichiers}';
+  if (fichier === fichierJest) return 'jest {fichiers}';
+  return 'node --test {fichiers}';
+}
+
+test.each(sourcesRefusees)(
+  '73.6 : refuse après le dev la recette %s, même avec une empreinte intacte',
+  async (_nom, fichier, source, raison) => {
+    const boucle = monter({ acceptation: true, commandeAcceptation: commandePour(fichier) });
+    await boucle.go();
+    await boucle.finirAcceptation(source, fichier);
+    await boucle.gate('pass');
+
+    await verifierRefusDev(boucle, raison, fichier);
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: { tentative: 2, echelle: { rang: 1 }, echecsFond: 1, echecsEnvironnement: 0 },
+      changements: [],
+      escalade: null,
+    });
+  },
+  20_000,
+);
+
+const sourcesLegitimes = [
+  ['node : assertion sur deux expressions distinctes', fichierNode, recetteNode],
+  [
+    'node : saut motivé et recette active',
+    fichierNode,
+    recetteNode +
+      "test('cas optionnel', { skip: 'Fonction facultative indisponible sur ce système' }, () => { " +
+      assertionNode +
+      ' });\n',
+  ],
+  [
+    'vitest : suite active et marqueurs dans les données',
+    fichierVitest,
+    sourceVitest(
+      `describe('notes', () => { it('les mots .skip, .only, it.todo, test.todo et .fails', () => { ${assertionVitest} }); });`,
+    ),
+  ],
+  [
+    'jest : suite active et marqueurs dans les données',
+    fichierJest,
+    sourceJest(
+      `describe('notes', () => { it('les mots xit et xdescribe', () => { ${assertionVitest} }); });`,
+    ),
+  ],
+] as const;
+
+test.each(sourcesLegitimes)(
+  '73.6 : laisse passer le témoin %s',
+  async (_nom, fichier, source) => {
+    const boucle = monter({ acceptation: true, commandeAcceptation: commandePour(fichier) });
+    await boucle.go();
+    await boucle.finirAcceptation(source, fichier);
+    await boucle.gate('pass');
+
+    expect(boucle.lire()).toMatchObject({
+      phase: 'revue',
+      historique: expect.arrayContaining([
+        expect.objectContaining({ type: 'dev', issue: 'pass', echecsFond: 0 }),
+        expect.objectContaining({ type: 'gate', issue: 'pass' }),
+      ]),
+      changements: [],
+      escalade: null,
+    });
+  },
+  20_000,
+);
+
+test.each([
+  ['le fichier entier', (depot: string) => sh(depot, 'rm', fichierNode)],
+  [
+    'un seul cas du fichier',
+    (depot: string) => {
+      writeFileSync(join(depot, fichierNode), recetteNode);
+      sh(depot, 'add', fichierNode);
+    },
+  ],
+] as const)(
+  '73.6 : refuse quand le dev supprime %s d’acceptation',
+  async (_nom, supprimer) => {
+    const boucle = monter({ acceptation: true });
+    await boucle.go();
+    await boucle.finirAcceptation(
+      recetteNode + `test('une autre note', () => { ${assertionNode} });\n`,
+    );
+    supprimer(boucle.depot);
+    sh(boucle.depot, 'commit', '-qm', 'Retirer un contrôle');
+    await boucle.gate('pass');
+
+    await verifierRefusDev(boucle, 'test_supprime', fichierNode);
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: { echecsFond: 1, echecsEnvironnement: 0, echelle: { rang: 1 } },
+    });
+  },
+  20_000,
+);
+
+test('73.6 : une empreinte modifiée consomme redev_cap puis fait monter et épuise l’échelle', async () => {
+  const boucle = monter({ acceptation: true });
+  await boucle.go();
+  await boucle.finirAcceptation(recetteNode);
+
+  for (const [indice, [rang, echecsFond]] of [
+    [1, 0],
+    [1, 1],
+    [2, 0],
+    [2, 1],
+  ].entries()) {
+    const tentative = indice + 1;
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: { tentative, echelle: { rang }, echecsFond, echecsEnvironnement: 0 },
+    });
+    commitFile(boucle.depot, fichierNode, recetteNode + `// édition ${tentative}\n`);
+    await boucle.gate('pass');
+    await verifierRefusDev(boucle, 'tests_modifies', fichierNode, tentative);
+  }
+
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'echelle_epuisee' },
+    changements: [{ etape: 'dev', raison: 'echelle', rang: 2 }],
+  });
+  expect(boucle.appels().map(({ role, genre }) => [role, genre])).toEqual([
+    ['plan', 'claude'],
+    ['acceptation', 'claude'],
+    ['dev', 'claude'],
+    ['dev', 'claude'],
+    ['dev', 'codex'],
+    ['dev', 'codex'],
+  ]);
+}, 20_000);
+
+test.each([
+  { action: 'ajout', lienInitial: false, cible: '../exterieur.md', externe: true },
+  { action: 'modification', lienInitial: true, cible: '../exterieur.md', externe: true },
+  { action: 'ajout', lienInitial: false, cible: 'note.md', externe: false },
+  { action: 'modification', lienInitial: true, cible: 'note.md', externe: false },
+])(
+  '73.6 : $action d’un lien vers $cible',
+  async ({ lienInitial, cible, externe }) => {
+    const boucle = monter({ acceptation: true, lienInitial });
+    await boucle.go();
+    await boucle.finirAcceptation(recetteNode);
+    writeFileSync(join(boucle.dossier, 'exterieur.md'), 'Cible fictive.\n');
+    const lien = join(boucle.depot, 'lien.md');
+    if (lienInitial) rmSync(lien);
+    symlinkSync(cible, lien);
+    sh(boucle.depot, 'add', 'lien.md');
+    sh(boucle.depot, 'commit', '-qm', 'Poser un lien');
+    await boucle.gate('pass');
+
+    if (externe) {
+      await verifierRefusDev(boucle, 'lien_hors_worktree', 'lien.md');
+      expect(boucle.lire()).toMatchObject({
+        phase: 'dev',
+        etapeCourante: { echecsFond: 1, echecsEnvironnement: 0, echelle: { rang: 1 } },
+      });
+    } else {
+      expect(boucle.lire()).toMatchObject({
+        phase: 'revue',
+        historique: expect.arrayContaining([
+          expect.objectContaining({ type: 'dev', issue: 'pass', echecsFond: 0 }),
+        ]),
+      });
+    }
+  },
+  20_000,
+);
+
+test.each([
+  ['outil absent', { code: 'ENOENT' }],
+  ['délai', { code: null, killed: true, signal: 'SIGKILL' }],
+  ['erreur du contrôle', { code: 128 }],
+] as const)(
+  '73.6 : %s pendant le contrôle post-dev escalade sans consommer l’échelon',
+  async (incident, details) => {
+    const boucle = monter({ acceptation: true });
+    await boucle.go();
+    await boucle.finirAcceptation(recetteNode);
+    const teteAcceptation = sh(boucle.depot, 'rev-parse', 'HEAD');
+    await boucle.gate('fail');
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: { tentative: 2, echecsFond: 1, echelle: { rang: 1 } },
+    });
+    const executer = gitBoucle.gitBoucle;
+    const panne = vi.fn().mockRejectedValue(Object.assign(new Error(incident), details));
+    vi.spyOn(gitBoucle, 'gitBoucle').mockImplementation((depot, args, ...options) => {
+      // Seul le relevé du diff depuis l’acceptation échoue. Git reste
+      // disponible pour les autres vérifications et pour le faux dev.
+      if (args[0] === 'diff' && args.includes(teteAcceptation)) return panne();
+      return executer(depot, args, ...options);
+    });
+    const appels = boucle.appels();
+    await boucle.gate('pass');
+
+    expect(panne).toHaveBeenCalled();
+    expect(boucle.lire()).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: 'controle_impossible' },
+      etapeCourante: null,
+      changements: [],
+      historique: expect.arrayContaining([
+        expect.objectContaining({
+          type: 'dev',
+          issue: 'cannot_evaluate',
+          echelle: { rang: 1 },
+          echecsFond: 1,
+          echecsEnvironnement: 0,
+        }),
+      ]),
+    });
+    expect(boucle.appels()).toEqual(appels);
   },
   20_000,
 );
