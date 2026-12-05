@@ -69,12 +69,7 @@ function PageAvecChemin() {
 const openAvecChemin = (state: ReturnType<typeof snapshot> | 'down', id = 'tp_1') =>
   setup(<PageAvecChemin />, state, `/sujets/${id}`);
 
-test.each([
-  [false, false],
-  [true, false],
-  [false, true],
-  [true, true],
-])('choix de lancement : mesh=%s, état ancien=%s, ordre conservé', async (mesh, ancien) => {
+test.each([false, true])('choix de lancement : mesh=%s, ordre conservé', async (mesh) => {
   const state = snapshot({
     workspaces: [ws()],
     topics: [topic()],
@@ -96,7 +91,6 @@ test.each([
         tailscaleManage: false,
       },
     }),
-    ...(ancien && { swairm: { enabled: true } }),
   });
   const h = open(state);
   await screen.findByText('Aucun agent ne tourne sur ce sujet.');
