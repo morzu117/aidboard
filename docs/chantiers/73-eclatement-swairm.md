@@ -127,6 +127,8 @@ Formats, routes, CLI, écran visible sans Swairm. Les anciens formats et les anc
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/avis-formats.test.ts` (nouveau), `e2e/avis-sans-swairm.spec.ts` (nouveau), et des alignements dans `test/swairm-routes.test.ts`, `test/avis-demande.test.ts`, `test/cli-avis.test.ts`, `test/web/demander-avis.test.tsx` (le cas « bouton absent sans swairm » devient son contraire), `test/web/swarph-sans-mesh.test.tsx`, `test/web/tableau-avis.test.tsx` et `e2e/swairm-ask.spec.ts`. 22 cas rouges attendus avant le code.
 
+_Révision._ Code écrit par un dev Codex distinct du testeur, 5611e82 : `src/shared/swairm-ask.ts` renommé en `src/shared/avis.ts`, routes `/api/avis*` et alias obsolètes, CLI et web sur les routes canoniques, écran des avis sans condition sur Swairm. `e2e/audit-essai.spec.ts` aligné par un second testeur (a667eea). Gate complet vert (5 744 tests).
+
 ### 73.3 Plus de binaire `swairm` (DM103, DM104)
 
 Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes et de l'adaptateur. Les fixtures `fake-swairm` qui ne servent plus sont retirées. Le gate et les e2e passent sans binaire `swairm` sur la machine.
@@ -134,6 +136,8 @@ Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes e
 ### 73.4 L'échelle de modèles (DM105, DM107, DM110)
 
 Lancement avec modèle, échelons, revue chez l'autre fournisseur, vue, CLI et mesure. Un e2e mène deux échecs de fond, la montée, puis le succès sur l'échelon suivant.
+
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/boucle/echelle-reglages.test.ts`, `echelle-service.test.ts`, `echelle-lancement.test.ts`, `echelle-preuve.test.ts`, `echelle-projections.test.ts`, `test/web/boucle-echelle.test.tsx` et `e2e/boucle-echelle.spec.ts` (nouveaux), avec des alignements dans `test/boucle/reglages.test.ts`, `test/boucle/mergeur-acceptation.test.ts` et `e2e/boucle-scenario.spec.ts` (une échelle à un échelon y donne `echelle_epuisee`). La règle de revue de DM106 change le défaut : un dev et une revue tous deux chez Claude font passer la revue chez Codex quand il est installé.
 
 ### 73.5 Le report sur quota (DM106, DM107, DM110)
 
