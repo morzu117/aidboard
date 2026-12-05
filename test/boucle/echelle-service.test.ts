@@ -219,39 +219,61 @@ test('une sortie de fond en acceptation monte malgré le texte de l’agent', as
   });
 });
 
-test.each(['délai', 'signal', 'agent perdu', 'contrôle impossible'] as const)(
-  'le daemon compte %s séparément et escalade au deuxième incident avec env_cap=1',
-  async (incident) => {
-    const boucle = monter();
-    await boucle.go();
-    await boucle.gate('fail');
-    const provoquer = () => {
-      if (incident === 'délai') return boucle.delai();
-      if (incident === 'agent perdu') return boucle.service.reprendre();
-      if (incident === 'contrôle impossible') return boucle.gate('cannot_evaluate');
-      const sortie = { type: 'exit', code: null, signal: 'SIGTERM' } as const;
-      return boucle.envoyer(sortie);
-    };
-    await provoquer();
-    expect(boucle.lire()).toMatchObject({
-      phase: 'dev',
-      etapeCourante: { echelle: { rang: 1 }, echecsFond: 1, echecsEnvironnement: 1 },
-      changements: [],
-    });
-    await provoquer();
-    expect(boucle.lire()).toMatchObject({
-      phase: 'escalade',
-      escalade: { raison: 'environnement_repete' },
-      changements: [],
-    });
-    expect(boucle.appels().map(({ genre }) => genre)).toEqual([
-      'claude',
-      'claude',
-      'claude',
-      'claude',
-    ]);
-  },
-);
+test.each([
+  ['délai', 'delai_depasse'],
+  ['agent perdu', 'cannot_evaluate'],
+  ['contrôle impossible', 'controle_impossible'],
+] as const)('le daemon escalade immédiatement après %s sans montée', async (incident, raison) => {
+  const boucle = monter();
+  await boucle.go();
+  await boucle.gate('fail');
+  const tentative = {
+    type: 'dev',
+    echelle: { rang: 1, fournisseur: 'claude', modele: 'sonnet' },
+    echecsFond: 1,
+    echecsEnvironnement: 0,
+  };
+  const avant = boucle.lire();
+  const appels = boucle.appels();
+  if (incident === 'délai') await boucle.delai();
+  if (incident === 'agent perdu') await boucle.service.reprendre();
+  if (incident === 'contrôle impossible') await boucle.gate('cannot_evaluate');
+  const vue = boucle.lire();
+  expect(vue).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison },
+    etapeCourante: null,
+    changements: [],
+  });
+  expect(vue.historique.findLast(({ type }) => type === 'dev')).toMatchObject(tentative);
+  expect(avant).toMatchObject({ phase: 'dev', etapeCourante: tentative });
+  expect(boucle.appels()).toEqual(appels);
+});
+
+test('une sortie par signal relance le dev au même échelon, puis escalade avec env_cap=1', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await boucle.gate('fail');
+  const sortie = { type: 'exit', code: null, signal: 'SIGTERM' } as const;
+  await boucle.envoyer(sortie);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { echelle: { rang: 1 }, echecsFond: 1, echecsEnvironnement: 1 },
+    changements: [],
+  });
+  await boucle.envoyer(sortie);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'environnement_repete' },
+    changements: [],
+  });
+  expect(boucle.appels().map(({ genre }) => genre)).toEqual([
+    'claude',
+    'claude',
+    'claude',
+    'claude',
+  ]);
+});
 
 test('la revue change de fournisseur après la montée et le modèle servi reste distinct du choix', async () => {
   const boucle = monter();
@@ -345,7 +367,7 @@ test('vérifie les fournisseurs disponibles au lancement de la revue', async () 
 });
 
 test.each(['plan', 'revue'] as const)(
-  'un incident en %s ne déclenche aucune montée',
+  'une sortie par signal en %s relance sans montée, puis escalade avec env_cap=1',
   async (etape) => {
     const boucle = monter({ echelle: '[{ fournisseur: codex, modele: modele-fictif }]' });
     if (etape === 'plan') {
@@ -358,12 +380,18 @@ test.each(['plan', 'revue'] as const)(
     const verifier = (echecsEnvironnement: number) =>
       expect(boucle.lire()).toMatchObject({
         phase: etape,
-        etapeCourante: { echelle: null, echecsEnvironnement, acteur: { genre: 'claude' } },
+        etapeCourante: {
+          echelle: null,
+          echecsFond: 0,
+          echecsEnvironnement,
+          acteur: { genre: 'claude' },
+        },
       });
+    const sortie = { type: 'exit', code: null, signal: 'SIGTERM' } as const;
     verifier(0);
-    await boucle.delai();
+    await boucle.envoyer(sortie);
     verifier(1);
-    await boucle.delai();
+    await boucle.envoyer(sortie);
     expect(boucle.lire()).toMatchObject({
       phase: 'escalade',
       escalade: { raison: 'environnement_repete' },
