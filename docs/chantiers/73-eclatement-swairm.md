@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 5 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le plan est envoyé au lab avant le premier point. |
+| État | **Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -69,6 +69,8 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - L'échelle s'applique aux étapes `dev` et `acceptation`. Le plan et la revue ne montent pas.
 - Chaque échelon a droit à `redev_cap` échecs de fond. Au-delà, la boucle passe à l'échelon suivant et remet le compteur à zéro. Après le dernier échelon, elle escalade vers l'humain avec la raison `echelle_epuisee`.
 - **Un échec d'environnement ne compte jamais et ne fait jamais monter** : quota, délai dépassé, agent perdu, contrôle qui n'a pas pu tourner (DM108). Il garde son comportement actuel, ou le report de DM106.
+- **Les échecs d'environnement ont leur propre plafond** (lab, DM 116696, contrainte 2) : 3 par étape, réglable sous `guardrails.env_cap`. Au-delà, la boucle escalade vers l'humain avec la raison `environnement_repete`.
+- **Le daemon classe l'échec, jamais l'agent** (même contrainte) : code de sortie, signal, délai, mesure de quota, résultat d'exécution d'un contrôle. Ce que l'agent écrit sur son propre échec n'entre pas dans le classement.
 - Le lancement passe le modèle à l'agent (`--model` pour Claude, `-m` pour Codex). Un échelon sans modèle laisse celui de l'agent.
 - **La revue reste chez un autre fournisseur que le dev.** Si l'échelon du dev passe chez le fournisseur de la revue, la revue passe chez l'autre. Si un seul fournisseur est installé, la revue reste où elle est, et la vue le signale.
 - Un échelon dont l'agent n'est pas installé est sauté, et la vue le signale. Une échelle qui ne contient aucun échelon installé est refusée au lancement de la boucle.
@@ -79,7 +81,7 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - Une étape de boucle (plan, acceptation, dev, revue) est bloquée par le quota quand son agent s'arrête et que la mesure relevée pendant l'étape dit `rejected` pour Claude, ou une fenêtre de Codex à 100 %. Le testeur fixe aussi le motif de fin de session de chaque pilote.
 - Une étape bloquée repart une fois chez l'autre fournisseur, dans le même worktree, avec la même consigne. Ce report ne compte pas d'échec et ne fait pas monter l'échelle.
 - Si l'autre fournisseur est aussi bloqué, absent, ou déjà utilisé comme report dans cette étape, la boucle escalade avec la raison `quota`.
-- Le report garde la règle de DM105 : la revue ne passe jamais chez le fournisseur du dev de la même tentative. Si c'est impossible, escalade `quota`.
+- **La revue n'est jamais chez le fournisseur du dernier dev effectif** (lab, DM 116696, contrainte 1). Le daemon le vérifie au moment de lancer chaque revue, après une montée comme après un report, et pas seulement par construction. Si aucun fournisseur valide n'est disponible, la boucle escalade avec la raison `revue_sans_fournisseur`. Un test couvre le cas d'une revue bloquée par le quota alors que le dev a déjà basculé chez l'autre fournisseur.
 - Le report est un événement de la boucle, visible dans la vue et dans la mesure du sujet.
 
 ### DM107. Le fournisseur qui reçoit le code
@@ -93,9 +95,18 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - Après le dev, le daemon refuse comme échec de fond :
   - un test d'acceptation supprimé ou rendu inopérant (`.skip`, `.only`, `xit`, `xdescribe`, `todo`) ;
   - un test d'acceptation sans assertion ;
-  - un lien symbolique ajouté ou modifié dont la cible sort du worktree.
+  - un lien symbolique ajouté ou modifié dont la cible sort du worktree ;
+- un test d'acceptation marqué attendu en échec (`.fails`, `xfail`) ou sauté sans raison écrite (lab, DM 116696, contrainte 4) ;
+- une assertion toujours vraie : une constante comparée à elle-même, ou une expression comparée à elle-même (même contrainte) ;
+- un fichier d'acceptation dont l'empreinte change pendant l'étape dev (même contrainte). L'événement actuel « test d'acceptation modifié » devient un refus.
 - Un contrôle qui n'a pas pu tourner (outil absent, délai, erreur d'exécution) est un échec d'environnement : il ne compte pas, ne fait pas monter l'échelle, et escalade avec la raison `controle_impossible`.
 - Les bornes de taille par pas ne sont pas reprises ici : elles dépendent du planificateur (hors-périmètre).
+
+### DM110. La traçabilité de chaque étape (lab, DM 116696, contrainte 3)
+
+- Chaque étape de boucle enregistre le fournisseur et le modèle effectifs, et la raison d'un changement : `echelle` avec le rang de l'échelon, ou `quota`.
+- La preuve de livraison (`aid-preuve/1`, chantier 71) nomme le fournisseur et le modèle du dernier dev et de la dernière revue, et la liste des changements.
+- Un avis (`aid-avis/1`) enregistre le fournisseur et le modèle qui ont répondu, comme aujourd'hui.
 
 ### DM109. L'archive de Swairm
 
@@ -118,17 +129,17 @@ Formats, routes, CLI, écran visible sans Swairm. Les anciens formats et les anc
 
 Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes et de l'adaptateur. Les fixtures `fake-swairm` qui ne servent plus sont retirées. Le gate et les e2e passent sans binaire `swairm` sur la machine.
 
-### 73.4 L'échelle de modèles (DM105, DM107)
+### 73.4 L'échelle de modèles (DM105, DM107, DM110)
 
 Lancement avec modèle, échelons, revue chez l'autre fournisseur, vue, CLI et mesure. Un e2e mène deux échecs de fond, la montée, puis le succès sur l'échelon suivant.
 
-### 73.5 Le report sur quota (DM106, DM107)
+### 73.5 Le report sur quota (DM106, DM107, DM110)
 
 Détection, report unique, escalade `quota`. Un e2e mène un dev bloqué par le quota et repris chez l'autre fournisseur.
 
 ### 73.6 Les barrières de preuve (DM108)
 
-Les trois refus et le classement environnement contre fond.
+Les refus et le classement environnement contre fond.
 
 ### 73.7 L'archive de Swairm (DM109)
 
@@ -145,7 +156,8 @@ Hors du dépôt aidboard : worktrees retirés, README du dépôt Swairm. Julien 
 ## 6. Pièges
 
 - **Ne jamais faire monter l'échelle sur un échec d'environnement.** C'est la règle de Swairm, et c'est ce qui évite de brûler opus sur une panne de réseau.
-- **Ne jamais faire relire un dev par son propre fournisseur** après une montée ou un report.
+- **Ne jamais faire relire un dev par son propre fournisseur** après une montée ou un report. Le contrôle se fait au lancement de la revue.
+- **Ne jamais laisser un échec d'environnement tourner sans fin.** Il a son propre plafond.
 - **Ne pas casser les cartes du board.** La ligne `Swairm: projet#id` est un format du mesh.
 - **Ne rien effacer.** Les tables et les anciens avis restent.
 - **Un échelon absent n'est pas un échec.** Il est sauté, pas compté.
