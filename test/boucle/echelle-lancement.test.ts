@@ -87,7 +87,7 @@ exec ${citer(process.execPath)} ${citer(script)} "$@"
               .map((ligne) => JSON.parse(ligne) as Lancement)
           : [];
       const options = { topicId: sujet, kind: genre, roleBoucle: 'dev' } as const;
-      const modele = 'modele-fictif';
+      const modele = 'org/modele:tag';
       const normal = daemon.d.agents.spawn(options);
       await waitFor(() => lire().length === 1);
       const choix = { ...options, modele };
@@ -115,6 +115,18 @@ exec ${citer(process.execPath)} ${citer(script)} "$@"
       expect(avant.commande).not.toContain(option);
       expect(apres.commande.filter((argument) => argument === option)).toHaveLength(1);
       expect(apres.commande[apres.commande.indexOf(option) + 1]).toBe(modele);
+      const position = apres.commande.indexOf(option);
+      const sansModele = [
+        ...apres.commande.slice(0, position),
+        ...apres.commande.slice(position + 2),
+      ];
+      const normaliserCommande = (commande: string[], agent: typeof normal) =>
+        normaliser(commande, agent.id).map((argument) =>
+          argument === agent.sessionId ? '<session>' : argument,
+        );
+      expect(normaliserCommande(sansModele, avecModele)).toEqual(
+        normaliserCommande(avant.commande, normal),
+      );
     } finally {
       await daemon.d.stop();
     }

@@ -79,3 +79,40 @@ test.each(['inconnu', 'claude-dev', 'codex-revue'])(
 test.each(['0', '-1', '1.5', '"3"'])('refuse env_cap=%s à la lecture', async (plafond) => {
   await expect(regler(`guardrails: { env_cap: ${plafond} }`)).rejects.toThrow(/env_cap/);
 });
+
+test.each(['-modele', '--modele', 'modele fictif', 'modele=tag', 'modele\n', 'a'.repeat(65)])(
+  'refuse le modèle %j à la lecture du manifeste',
+  async (modele) => {
+    await expect(
+      regler(`boucle: { echelle: [{ fournisseur: claude, modele: ${JSON.stringify(modele)} }] }`),
+    ).rejects.toThrow(/boucle\.echelle/);
+  },
+);
+
+test('refuse une échelle de sept échelons à la lecture du manifeste', async () => {
+  const echelle = Array.from({ length: 7 }, () => ({ fournisseur: 'claude' }));
+  await expect(regler(`boucle: { echelle: ${JSON.stringify(echelle)} }`)).rejects.toThrow(
+    /boucle\.echelle/,
+  );
+});
+
+test('refuse env_cap=11 à la lecture du manifeste', async () => {
+  await expect(regler('guardrails: { env_cap: 11 }')).rejects.toThrow(/env_cap/);
+});
+
+test('accepte six échelons, les modèles autorisés et env_cap=10', async () => {
+  const echelle = [
+    { fournisseur: 'claude', modele: 'claude-opus-5' },
+    { fournisseur: 'codex', modele: 'gpt-5.5' },
+    { fournisseur: 'codex', modele: 'org/modele:tag' },
+    { fournisseur: 'claude', modele: 'a'.repeat(64) },
+    { fournisseur: 'claude' },
+    { fournisseur: 'codex' },
+  ];
+  expect(
+    await regler(`
+guardrails: { env_cap: 10 }
+boucle: { echelle: ${JSON.stringify(echelle)} }
+`),
+  ).toMatchObject({ envCap: 10, echelle });
+});
