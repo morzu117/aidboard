@@ -10,6 +10,7 @@ const bac = utiliserBac();
 const sujet = 'tp_1';
 
 interface Lancement {
+  agentId: string;
   argv: string[];
   env: Record<string, string>;
 }
@@ -45,10 +46,11 @@ boucle: { echelle: [{ fournisseur: ${premier} }, { fournisseur: ${report} }] }
       temoin,
       `import { appendFileSync } from 'node:fs';
 const env = { ...process.env };
+const agentId = env.AID_AGENT;
 for (const cle of ['AID_AGENT', 'AID_TOKEN', 'AID_RUN']) {
   if (cle in env) env[cle] = '<valeur par lancement>';
 }
-appendFileSync(${JSON.stringify(journal)}, JSON.stringify({ argv: process.argv.slice(2), env }) + '\\n');
+appendFileSync(${JSON.stringify(journal)}, JSON.stringify({ agentId, argv: process.argv.slice(2), env }) + '\\n');
 `,
     );
     writeFileSync(
@@ -151,7 +153,7 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         phase: 'plan',
       });
       await vi.waitFor(
-        () => expect(lire()[0], 'Le plan doit passer par le témoin bwrap').toBeDefined(),
+        () => expect(lire().length, 'Le plan doit passer par le témoin bwrap').toBeGreaterThan(0),
         { timeout: 2_000, interval: 100 },
       );
       await vi.waitFor(
@@ -171,9 +173,20 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         kind: report,
         roleBoucle: 'plan',
       });
-      await waitFor(() => lire().length === 3, 4_000, 'le témoin bwrap du lancement normal');
-      const [, lancementReporte, lancementNormal] = lire() as [Lancement, Lancement, Lancement];
       const vue = (await daemon.d.app.inject(route)).json();
+      const agentReporte = vue.etapeCourante.agentId;
+      const { lancementReporte, lancementNormal } = await waitFor(
+        () => {
+          const lancements = lire();
+          const lancementReporte = lancements.find(({ agentId }) => agentId === agentReporte);
+          const lancementNormal = lancements.find(({ agentId }) => agentId === agentNormal.id);
+          if (lancements.length === 3 && lancementReporte && lancementNormal) {
+            return { lancementReporte, lancementNormal };
+          }
+        },
+        4_000,
+        'les entrées bwrap du report et du lancement normal',
+      );
       const profil = ({ argv }: Lancement, agentId: string) => {
         const separateur = argv.indexOf('--');
         expect(separateur).toBeGreaterThan(0);
@@ -184,7 +197,7 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         return args.map((argument) => argument.replaceAll(agentId, '<agent>'));
       };
       expect(agentNormal.isole).toBe(true);
-      expect(profil(lancementReporte, vue.etapeCourante.agentId)).toEqual(
+      expect(profil(lancementReporte, agentReporte)).toEqual(
         profil(lancementNormal, agentNormal.id),
       );
       expect(lancementNormal.env).toMatchObject({ HOME: process.env.HOME, AID_TOPIC: sujet });
