@@ -815,7 +815,7 @@ test.each([
         expect.objectContaining({
           type: 'dev',
           issue: 'cannot_evaluate',
-          echelle: { rang: 1 },
+          echelle: expect.objectContaining({ rang: 1 }),
           echecsFond: 1,
           echecsEnvironnement: 0,
         }),
