@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement.** Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -69,7 +69,11 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - L'échelle s'applique aux étapes `dev` et `acceptation`. Le plan et la revue ne montent pas.
 - Chaque échelon a droit à `redev_cap` échecs de fond. Au-delà, la boucle passe à l'échelon suivant et remet le compteur à zéro. Après le dernier échelon, elle escalade vers l'humain avec la raison `echelle_epuisee`.
 - **Un échec d'environnement ne compte jamais et ne fait jamais monter** : quota, délai dépassé, agent perdu, contrôle qui n'a pas pu tourner (DM108). Il garde son comportement actuel, ou le report de DM106.
-- **Les échecs d'environnement ont leur propre plafond** (lab, DM 116696, contrainte 2) : 3 par étape, réglable sous `guardrails.env_cap`. Au-delà, la boucle escalade vers l'humain avec la raison `environnement_repete`.
+- **Ce que fait chaque échec d'environnement** (révision 2, après l'arrêt du dev du 73.4 sur deux tests contradictoires) :
+  - le délai dépassé, l'agent perdu et le contrôle qui n'a pas pu tourner gardent leur comportement actuel : escalade immédiate vers l'humain, avec leur raison actuelle (`delai_depasse`, `cannot_evaluate`) ou `controle_impossible` (DM108). Une relance automatique après 90 minutes de dev perdues coûterait trop de quota sans humain devant ;
+  - la sortie de l'agent par un signal relance l'étape sur le même échelon, sans compter d'échec de fond ;
+  - le report sur quota de DM106 relance l'étape chez l'autre fournisseur.
+- **Les échecs d'environnement relancés ont leur propre plafond** (lab, DM 116696, contrainte 2) : sorties par signal et reports sur quota comptent ensemble, 3 par étape, réglable sous `guardrails.env_cap`. Au-delà, la boucle escalade vers l'humain avec la raison `environnement_repete`.
 - **Le daemon classe l'échec, jamais l'agent** (même contrainte) : code de sortie, signal, délai, mesure de quota, résultat d'exécution d'un contrôle. Ce que l'agent écrit sur son propre échec n'entre pas dans le classement.
 - Le lancement passe le modèle à l'agent (`--model` pour Claude, `-m` pour Codex). Un échelon sans modèle laisse celui de l'agent.
 - **La revue reste chez un autre fournisseur que le dev.** Si l'échelon du dev passe chez le fournisseur de la revue, la revue passe chez l'autre. Si un seul fournisseur est installé, la revue reste où elle est, et la vue le signale.
