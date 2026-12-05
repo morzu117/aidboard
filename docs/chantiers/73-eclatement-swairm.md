@@ -153,6 +153,8 @@ _Révision._ Code écrit par des devs Codex distincts des testeurs, 08d85ed. Une
 
 Détection, report unique, escalade `quota`. Un e2e mène un dev bloqué par le quota et repris chez l'autre fournisseur.
 
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/boucle/quota-service.test.ts`, `quota-lancement.test.ts`, `quota-preuve.test.ts` et `e2e/boucle-quota.spec.ts` (nouveaux), sans ligne existante modifiée. Le relevé qui qualifie un quota : pour Claude, `rate_limit_event` au statut `rejected` ; pour Codex, une fenêtre à 100 % ou le refus structuré `usageLimitExceeded`, suivis d'une fin de session ou d'un tour en échec. Le texte de l'agent ne qualifie jamais un quota. Sur la base, un dev Claude bloqué par le quota comptait deux échecs de fond et montait l'échelle : c'est ce que le point corrige.
+
 ### 73.6 Les barrières de preuve (DM108)
 
 Les refus et le classement environnement contre fond.
