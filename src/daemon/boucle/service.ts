@@ -29,6 +29,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
+import { verifierBarrieres } from '../../acceptation/barrieres.js';
 import { verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
@@ -1696,20 +1697,24 @@ export class ServiceBoucle {
       await this.escalader(boucle, 'scope', changementsDepot);
       return;
     }
-    let testsModifies = false;
-    if (etape.type === 'dev' && tests) {
-      const touches = (
-        await this.git(sujet, 'diff', '--name-only', '-z', tests.tete, tete, '--')
-      ).split('\0');
-      const chemins = contexte.gate.acceptation?.chemins ?? [];
-      testsModifies = touches.some(
-        (fichier) =>
-          tests.fichiers.includes(fichier) ||
-          chemins.some((chemin) => fichier.startsWith(chemin.replace(/\/+$/, '') + '/')),
-      );
+    let refusDev;
+    if (etape.type === 'dev') {
+      try {
+        refusDev = await verifierBarrieres({
+          depot: sujet.worktree,
+          base: tests?.tete ?? contexte.teteDepart,
+          tete,
+          fichiers: tests?.fichiers ?? [],
+          chemins: tests ? (contexte.gate.acceptation?.chemins ?? []) : [],
+          lireGit: gitBoucle,
+        });
+      } catch {
+        await this.appliquer(boucle, sujet, { type: 'controle_impossible', tete });
+        return;
+      }
     }
     // Le relevé d’entrée du gate couvre aussi la sortie d’un dev qui lui passe la main.
-    const versGate = etape.type === 'dev' && artefact && !testsModifies;
+    const versGate = etape.type === 'dev' && artefact && !refusDev;
     if (!versGate) {
       const changements = empreinte
         ? comparerEmpreintes(
@@ -1730,9 +1735,8 @@ export class ServiceBoucle {
       await this.appliquer(boucle, sujet, { type: 'tete_modifiee', tete });
       return;
     }
-    if (testsModifies) {
-      boucle.etat.tete = tete;
-      await this.appliquer(boucle, sujet, { type: 'tests_modifies' });
+    if (refusDev) {
+      await this.appliquer(boucle, sujet, { type: 'tests_modifies', tete, refus: refusDev });
       return;
     }
     if (!artefact) {

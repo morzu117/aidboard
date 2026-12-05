@@ -1,3 +1,4 @@
+import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
 import type { GroupeBoucle } from './groupes.js';
 import type { MesuresEtape } from './mesures.js';
@@ -67,6 +68,7 @@ export interface Tentative {
   debut: number;
   echeance: number | null;
   issue: Issue | null;
+  refus?: RefusAcceptation;
   fin?: number;
   relance?: boolean;
   acteur?: { genre: string; modele: string; role: string; sessionId: string };
@@ -125,7 +127,9 @@ export interface EtatBoucle {
 
 export type EvenementBoucle =
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
-  | { type: 'go' | 'tic' | 'tests_modifies' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
+  | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
+  | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
+  | { type: 'controle_impossible'; tete: string }
   | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string }
   | { type: 'gate_termine'; tete: string; issue: Issue; codeSortie?: number | null }
   | {
@@ -164,7 +168,7 @@ export function transition(
   evenement: EvenementBoucle,
   maintenant: number,
 ): ResultatTransition {
-  if ('tete' in evenement && evenement.tete.length !== 40) {
+  if ('tete' in evenement && evenement.tete !== undefined && evenement.tete.length !== 40) {
     throw new Error('Une tête de commit doit compter 40 caractères');
   }
 
@@ -437,8 +441,36 @@ export function transition(
       ]);
     },
     tests_modifies: () => {
-      if (!etat.acceptation || etat.phase !== 'dev') return inchange;
-      return relancer('acceptation', { ...etat, etapes: clore('skipped') }, arreter());
+      if (evenement.type !== 'tests_modifies' || tentative?.type !== 'dev') return inchange;
+      const tete = evenement.tete ?? etat.tete;
+      return relancer(
+        'dev',
+        {
+          ...etat,
+          ...portes,
+          tete,
+          etapes: etapes({
+            issue: 'fail',
+            fin: maintenant,
+            teteArrivee: tete,
+            refus: evenement.refus,
+          }),
+        },
+        arreter(),
+      );
+    },
+    controle_impossible: () => {
+      if (evenement.type !== 'controle_impossible' || tentative?.type !== 'dev') return inchange;
+      return escalader(
+        'controle_impossible',
+        {
+          ...etat,
+          ...portes,
+          tete: evenement.tete,
+          etapes: clore('cannot_evaluate', evenement.tete),
+        },
+        arreter(),
+      );
     },
     artefact_manquant: () => {
       if (tentative?.type === 'triage' || tentative?.type === 'merge') return inchange;

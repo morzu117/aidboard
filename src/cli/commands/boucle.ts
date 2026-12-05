@@ -1,3 +1,4 @@
+import { libellesRefusAcceptation } from '../../shared/refus-acceptation.js';
 import { parseArgs } from 'node:util';
 import type { MesuresSujet } from '../../daemon/boucle/mesures-sujet.js';
 import type { ServiceBoucle } from '../../daemon/boucle/service.js';
@@ -123,6 +124,8 @@ export async function runBoucle(args: string[]): Promise<number> {
           etape.acteur?.genre,
           etape.modeleServi ?? etape.acteur?.modele,
           etape.issue,
+          etape.refus &&
+            `Refus · ${libellesRefusAcceptation[etape.refus.raison]} · ${etape.refus.fichier}`,
         ];
         console.log(details.filter(Boolean).join(' · '));
       }

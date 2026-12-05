@@ -1,3 +1,4 @@
+import { libellesRefusAcceptation } from '../../../src/shared/refus-acceptation.js';
 import { Link } from 'react-router';
 import type { MesuresSujet } from '../../../src/daemon/boucle/mesures-sujet.js';
 import { lignesEtape, lignesSujet } from '../../../src/shared/affichage-mesures-boucle.js';
@@ -343,6 +344,12 @@ export function Boucle({ sujetId }: { sujetId: string }) {
                       )}
                       {etape.route && <>· {etape.route} </>}
                       {tete && <code title={tete}>{tete.slice(0, 12)}</code>}
+                      {etape.refus && (
+                        <div>
+                          Refus · {libellesRefusAcceptation[etape.refus.raison]} ·{' '}
+                          <code>{etape.refus.fichier}</code>
+                        </div>
+                      )}
                       <dl className="sujet-boucle-mesures-etape">
                         {lignesEtape(etape.mesures).map(([libelle, valeur]) => (
                           <div key={libelle}>
