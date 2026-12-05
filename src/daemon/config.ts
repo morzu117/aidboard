@@ -40,7 +40,6 @@ export interface AidConfig {
   structural: StructuralConfig;
   mesh: MeshConfig;
   meshes: Record<string, ConfigMeshNomme>;
-  swairm: SwairmConfig;
   github: { bin: string };
   agents: AgentsConfig;
   artefacts: ArtefactsConfig;
@@ -70,11 +69,6 @@ export interface ModeHostConfig {
   push: boolean;
   actif: boolean;
   port: number | null;
-}
-
-/** Cell Swairm (14.1, D43) : binaire vide = désactivée. */
-export interface SwairmConfig {
-  bin: string;
 }
 
 export interface MemoryConfig {
@@ -134,7 +128,6 @@ export const DEFAULT_TAILSCALE_BIN =
 export const DEFAULT_CONFIG: AidConfig = {
   avatars: {},
   meshes: {},
-  swairm: { bin: '' },
   github: { bin: '' },
   agents: { transport: 'stream', isolation: 'off' },
   host: '127.0.0.1',
@@ -203,7 +196,7 @@ function stringList(v: unknown, name: string): string[] {
   return v as string[];
 }
 
-export function parseConfig(text: string): AidConfig {
+export function parseConfig(text: string, avertir?: (message: string) => void): AidConfig {
   const doc: unknown = text.trim() === '' ? {} : parse(text);
   if (doc === null || doc === undefined) return structuredClone(DEFAULT_CONFIG);
   if (!isRecord(doc)) throw new ConfigError('config.yaml : un objet est attendu à la racine');
@@ -268,7 +261,7 @@ export function parseConfig(text: string): AidConfig {
     rejectUnknown(doc.github, ['bin'], 'github.');
     if (doc.github.bin !== undefined) cfg.github.bin = strOrEmpty(doc.github.bin, 'github.bin');
   }
-  if (doc.swairm !== undefined) parseSwairm(doc.swairm, cfg.swairm);
+  if (Object.hasOwn(doc, 'swairm')) avertir?.('Section swairm ignorée dans config.yaml');
   if (doc.agents !== undefined) parseAgents(doc.agents, cfg.agents);
   if (doc.artefacts !== undefined) {
     if (!isRecord(doc.artefacts))
@@ -590,12 +583,6 @@ function lireMeshes(doc: Raw, cfg: AidConfig): void {
   if (cfg.meshes.principal) Object.assign(cfg.mesh, cfg.meshes.principal);
 }
 
-function parseSwairm(raw: unknown, cfg: SwairmConfig): void {
-  if (!isRecord(raw)) throw new ConfigError('config.yaml : swairm doit être un objet');
-  rejectUnknown(raw, ['bin'], 'swairm.');
-  if (raw.bin !== undefined) cfg.bin = strOrEmpty(raw.bin, 'swairm.bin');
-}
-
 function parseAgents(raw: unknown, cfg: AgentsConfig): void {
   if (!isRecord(raw)) throw new ConfigError('config.yaml : agents doit être un objet');
   rejectUnknown(raw, ['transport', 'isolation'], 'agents.');
@@ -724,9 +711,9 @@ export function ecrireModeHostCode(p: AidPaths, actif: boolean): void {
   ecrireConfig(p, texte);
 }
 
-export function loadConfig(p: AidPaths): AidConfig {
+export function loadConfig(p: AidPaths, avertir?: (message: string) => void): AidConfig {
   if (!existsSync(p.config)) return structuredClone(DEFAULT_CONFIG);
-  return parseConfig(readFileSync(p.config, 'utf8'));
+  return parseConfig(readFileSync(p.config, 'utf8'), avertir);
 }
 
 const DEFAULT_FILE = `# Configuration d'A-I-D. Tout est facultatif : ce sont les valeurs par défaut.
@@ -774,9 +761,6 @@ const DEFAULT_FILE = `# Configuration d'A-I-D. Tout est facultatif : ce sont les
 #   tailscale:
 #     manage: false        # true : A-I-D lance tailscale up/down à la connexion ; false : il le lit seulement
 #     bin: /Applications/Tailscale.app/Contents/MacOS/Tailscale   # tailscale sous Linux
-# swairm:
-#   bin: ""                # vide = désactivé ; préférer un chemin absolu, le PATH du daemon diffère du shell
-#                          # ex. /Users/vous/.local/bin/swairm
 # github:
 #   bin: ""                # vide = gh dans le PATH ; sinon chemin du binaire GitHub CLI
 # agents:

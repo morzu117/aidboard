@@ -91,7 +91,6 @@ export function envoyerEcriture<A extends ActionEcriture>(
   action: A,
   params: ParametresEcriture[A],
   client: AidClient,
-  propositionSwairm: number | undefined,
   mesh: string,
 ): Promise<{ confirmation: string } | ResultatEnvoi> {
   return client
@@ -99,7 +98,6 @@ export function envoyerEcriture<A extends ActionEcriture>(
       mesh,
       action,
       params,
-      ...(propositionSwairm === undefined ? {} : { propositionSwairm }),
     })
     .catch((e: unknown) => {
       if (e instanceof AidApiError && e.status === 409 && e.body.error === 'proxy_lecture_seule')

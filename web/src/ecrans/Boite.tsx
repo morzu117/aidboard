@@ -2,7 +2,6 @@ import { AvatarCell } from '../ui/AvatarCell.js';
 import { useMeshes } from '../data/meshes.js';
 import { instantaneMesh } from '../data/meshLecture.js';
 import { PropositionAidVue, usePropositionsAid } from '../ui/PropositionsAid.js';
-import { PropositionSwairmVue, usePropositionsSwairm } from '../ui/PropositionsSwairm.js';
 import { EntretienMemoire } from '../ui/EntretienMemoire.js';
 import { EcrireAuMesh } from '../ui/EcrireAuMesh.js';
 import { type ReactNode, useState } from 'react';
@@ -542,7 +541,6 @@ function Contenu() {
   const [filtreMesh, setFiltreMesh] = useState('');
   const [resultatDeplacement, setResultatDeplacement] = useState('');
   const propositionsAid = usePropositionsAid();
-  const propositionsSwairm = usePropositionsSwairm();
   const { state, daemon, retry, appareil } = useAid();
   const { openNewTopic } = useLayout();
   const [filtre, setFiltre] = useState<string | null>(null);
@@ -560,9 +558,6 @@ function Contenu() {
         {resultatDeplacement && <p role="status">{resultatDeplacement}</p>}
         {propositionsAid.erreur && (
           <p role="alert">Propositions A-I-D : {propositionsAid.erreur}</p>
-        )}
-        {propositionsSwairm.erreur && (
-          <p role="alert">Propositions Swairm : {propositionsSwairm.erreur}</p>
         )}
       </div>
       {filtres}
@@ -675,7 +670,6 @@ function Contenu() {
   };
   const comptes = compterNatures([
     ...propositionsAid.propositions.map(() => 'decision' as const),
-    ...propositionsSwairm.propositions.map(() => 'decision' as const),
     ...elements.map((e) => e.nature),
     ...dms.map((d) => natureDm(d)!),
   ]);
@@ -809,14 +803,6 @@ function Contenu() {
               annoncer={setResultatDeplacement}
               proposition={p}
               relire={() => void propositionsAid.relire()}
-            />
-          ))}
-        {n === 'decision' &&
-          propositionsSwairm.propositions.map((p) => (
-            <PropositionSwairmVue
-              key={`swairm-${p.id}`}
-              proposition={p}
-              relire={() => void propositionsSwairm.relire()}
             />
           ))}
         {dmsPar[n].map((d) => (

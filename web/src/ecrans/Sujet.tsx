@@ -53,7 +53,7 @@ function libelleEvenement(e: StoredEvent): string {
 }
 
 const LIVE = ['starting', 'working', 'needs_input', 'idle'];
-type Kind = 'claude' | 'codex' | 'shell' | 'swarph-cell' | 'swairm-cell';
+type Kind = 'claude' | 'codex' | 'shell' | 'swarph-cell';
 const KINDS: Array<{ kind: Kind; label: string }> = [
   { kind: 'claude', label: 'Lancer claude' },
   { kind: 'codex', label: 'Lancer codex' },
@@ -61,7 +61,6 @@ const KINDS: Array<{ kind: Kind; label: string }> = [
 ];
 // 12.6 : la cell swarph ne se propose que si `mesh.cell` est configuré (le snapshot porte alors `mesh`)
 const KIND_CELL = { kind: 'swarph-cell' as const, label: 'Ouvrir la cell swarph' };
-const KIND_SWAIRM_CELL = { kind: 'swairm-cell' as const, label: 'Ouvrir la cell Swairm' };
 
 // review D : seule fonction qui décide si l'écran affiche la vue complète (agents toujours
 // visibles, grille trois colonnes) — partagée par Sujet() et Contenu pour qu'elles ne
@@ -344,11 +343,7 @@ function Contenu({
   const etapes = etapesPhase(topic.phase);
   const enAttente = agents.some((a) => a.pending);
   const prochaine = prochaineChose(etapes ? { ...topic, phase: null } : topic, agents);
-  const kinds = [
-    ...KINDS,
-    ...(state.mesh ? [KIND_CELL] : []),
-    ...(state.swairm ? [KIND_SWAIRM_CELL] : []),
-  ];
+  const kinds = [...KINDS, ...(state.mesh ? [KIND_CELL] : [])];
 
   async function launch(kind: Kind) {
     setErreur(null);

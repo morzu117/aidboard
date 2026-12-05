@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm.** Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -50,7 +50,7 @@ Le relevé du code (5 décembre) montre ce qui reste.
 ### DM103. Plus de binaire `swairm`
 
 - Retirés : `src/daemon/swairm/statut.ts` et `/api/swairm/board`, le badge Swairm des cartes, la liste « sans carte », les propositions Swairm de la Boîte, le terminal `swairm cell` et son bouton, la vérification de `aid doctor`.
-- Les tables `swairm_etats` et `swairm_propositions` restent en base, sans lecture ni écriture. Aucune migration ne les supprime (Julien, §5).
+- Les tables `swairm_etats` et `swairm_propositions` restent en base, sans lecture ni écriture par une fonction d'A-I-D. Aucune migration ne les supprime (Julien, §5). Seule exception : l'archivage d'un mesh (`src/daemon/mesh/identite.ts`) continue de renommer la colonne `mesh` de leurs lignes, comme pour toutes les tables par mesh, pour que l'historique reste rattaché au bon mesh (révision 4, après l'arrêt du dev du 73.3).
 - Les trailers `Swairm-*` restent lus dans la chronologie d'une carte : c'est de l'historique git.
 - Une section `swairm` encore présente dans `config.yaml` est ignorée, avec un avertissement unique au démarrage et dans `aid doctor`.
 - `kernel/adapters/swairm.md` est retiré. `dev_agent: swairm` dans un `agent.yml` est refusé avec un message clair.
@@ -140,6 +140,8 @@ _Révision._ Code écrit par un dev Codex distinct du testeur, 5611e82 : `src/sh
 Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes et de l'adaptateur. Les fixtures `fake-swairm` qui ne servent plus sont retirées. Le gate et les e2e passent sans binaire `swairm` sur la machine.
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/acceptation-sans-swairm.test.ts` et `e2e/sans-swairm.spec.ts` (nouveaux), avec un témoin qui laisse une trace s'il est lancé. Sont supprimés, parce qu'ils ne testaient que les fonctions retirées : `e2e/board-swairm.spec.ts`, `e2e/cell-swairm.spec.ts`, `test/web/swairm-board.test.tsx`, `test/web/swairm-propositions.test.tsx` et `test/fixtures/fake-swairm.sh`, ainsi que des cas de `test/config.test.ts`, `doctor.test.ts`, `agents-routes.test.ts`, `pty-spawn.test.ts`, `reprise.test.ts`, `state.test.ts`, `swairm-board.test.ts` et `swairm-propositions.test.ts`. Le rapport du testeur liste ce que chacun vérifiait. Les garanties encore utiles sont reprises : chronologie des commits d'une carte, création de carte et ligne D285, alias d'avis, tables et événements anciens lisibles, refus du port des appareils.
+
+_Révision._ Code écrit par un dev Codex en trois sessions. La première s'est arrêtée sur l'archivage d'un mesh, tranché par la révision 4. La deuxième s'est arrêtée sur un test qui exigeait une table d'agents vide, alors que sa préparation crée un agent : un testeur l'a corrigé pour comparer avant et après. Le même testeur a retiré des fixtures l'ancien champ `swairm`, la sonde de doctor et l'argument booléen de `buildSnapshot`, et la troisième session a retiré du code les tolérances correspondantes. Résultat : 28 fichiers, 928 lignes retirées, 26 ajoutées, aucune ligne hors du chantier. Vérifié par le manager : gate 5 710 verts (un délai intermittent de `echelle-service.test.ts:172` sous charge, vert seul), e2e complets 206 sur 206.
 
 ### 73.4 L'échelle de modèles (DM105, DM107, DM110)
 

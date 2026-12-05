@@ -165,7 +165,6 @@ test('boîtes, marques et instantané séparés ; alias principal', async () => 
     new StructuralService({ engine: 'off' }),
     false,
     null,
-    false,
     c.registre,
   );
   expect(snapshot.mesh).toEqual(snapshot.meshes?.principal);

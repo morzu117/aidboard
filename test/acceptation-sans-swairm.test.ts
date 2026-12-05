@@ -56,12 +56,15 @@ test('daemon : aucun appel au binaire configuré, même par les anciennes routes
     url: '/api/swairm/propositions/1',
     headers,
   });
+  const agents = daemon.db.prepare('SELECT id FROM agents ORDER BY id');
+  const agentsAvant = agents.all();
   const terminal = await app.inject({
     method: 'POST',
     url: '/api/agents',
     headers,
     payload: { topicId: 'tp_1', kind: 'swairm-cell' },
   });
+  const agentsApres = agents.all();
   const etat = await app.inject({ url: '/api/state', headers });
 
   expect.soft(existsSync(journal) ? readFileSync(journal, 'utf8') : '').toBe('');
@@ -72,7 +75,7 @@ test('daemon : aucun appel au binaire configuré, même par les anciennes routes
   expect.soft(etat.statusCode).toBe(200);
   expect.soft(etat.json()).not.toHaveProperty('swairm');
   expect(etat.body).not.toContain(join(dossier, 'swairm'));
-  expect(daemon.db.prepare('SELECT id FROM agents').all()).toEqual([]);
+  expect(agentsApres).toEqual(agentsAvant);
 });
 
 test('daemon : un seul avertissement au démarrage pour la section ignorée', async () => {

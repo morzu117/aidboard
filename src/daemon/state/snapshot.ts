@@ -30,7 +30,6 @@ export async function buildSnapshot(
   engine: StructuralService,
   all = false,
   mesh: MeshService | null = null,
-  swairmEnabled = false,
   meshes?: MeshRegistry,
 ): Promise<StateSnapshot> {
   if (meshes) mesh = meshes.principal?.mesh ?? null;
@@ -141,7 +140,6 @@ export async function buildSnapshot(
     runs,
     agents,
     actions,
-    ...(swairmEnabled && { swairm: { enabled: true as const } }),
     // 12.4 : présent seulement quand une cell est configurée (D39)
     ...(mesh && {
       mesh: {

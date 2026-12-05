@@ -35,7 +35,7 @@ export async function gracefulInterrupt(
   const live = agents.liveAgents();
   const results = await Promise.all(
     live.map(async (a): Promise<RepriseEntry | null> => {
-      if (a.kind === 'shell' || a.kind === 'swairm-cell') {
+      if (a.kind === 'shell') {
         await agents.stop(a.id, 'daemon_stop');
         return null;
       }
@@ -64,9 +64,9 @@ export async function gracefulInterrupt(
  */
 export async function resumeFromManifest(agents: AgentManager, paths: AidPaths): Promise<void> {
   if (!existsSync(paths.repriseJson)) return;
-  let entries: RepriseEntry[];
+  let entries: (Omit<RepriseEntry, 'kind'> & { kind: SpawnKind | 'swairm-cell' })[];
   try {
-    entries = JSON.parse(readFileSync(paths.repriseJson, 'utf8')) as RepriseEntry[];
+    entries = JSON.parse(readFileSync(paths.repriseJson, 'utf8')) as typeof entries;
   } catch {
     return;
   } finally {

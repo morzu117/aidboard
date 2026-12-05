@@ -223,7 +223,6 @@ describe('OpenSSH dans aid doctor', () => {
       structural: async () => null,
       install: () => ({ mode: 'repo', version: null }),
       mesh: async () => null,
-      swairm: async () => null,
       modeHost: async () => null,
     };
     await runDoctor(resolvePaths(join(home, 'aid')), sondes, (ligne) => sortie.push(ligne));

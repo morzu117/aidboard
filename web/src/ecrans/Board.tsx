@@ -1,7 +1,6 @@
 import { CartesReliees } from '../ui/CartesReliees.js';
 import { AvatarCell } from '../ui/AvatarCell.js';
 import { AidCarte, ErreursAid } from '../ui/AidBoard.js';
-import { SansCarteSwairm, SwairmCarte } from '../ui/SwairmBoard.js';
 import { instantaneMesh, useMeshLecture } from '../data/meshLecture.js';
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router';
@@ -193,7 +192,6 @@ function CarteResume({ c, slug }: { c: BoardCardSummary; slug: string }) {
           {slug} · #{c.id}
         </span>
         <span className="board-carte-titre">{c.title ?? 'sans titre'}</span>
-        <SwairmCarte carte={c.id} />
         <AidCarte carte={c.id} />
         <span className="board-carte-meta">
           <span>
@@ -417,7 +415,6 @@ export function Contenu({ cell }: { cell: string }) {
           {projet.title ? ` · ${projet.title}` : ''}
         </p>
       )}
-      <SansCarteSwairm />
       <CartesReliees />
       <ErreursAid />
       {projet && <Cartes key={projet.id} projet={projet} onLecture={setCartes} />}

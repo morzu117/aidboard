@@ -32,7 +32,6 @@ const good: Probes = {
   structural: async () => null,
   install: () => ({ mode: 'repo', version: null }),
   mesh: async () => null,
-  ...{ swairm: async () => null },
   modeHost: async () => null,
 };
 
