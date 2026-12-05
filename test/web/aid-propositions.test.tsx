@@ -25,7 +25,6 @@ async function ouvrir(code = 'succes', status = 200, refusal?: string) {
   };
   const h = setup(<Boite />, etat, '/boite', {
     'GET /api/nav': json(200, { groups: [], placements: [], prefs: { reduit: false } }),
-    'GET /api/swairm/propositions': json(200, []),
     'GET /api/aid/propositions': () => json(200, propositions)(),
     'DELETE /api/aid/propositions/1': () => {
       propositions = [];

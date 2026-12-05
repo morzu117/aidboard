@@ -25,7 +25,6 @@ import { EcrireAuMesh } from '../../web/src/ui/EcrireAuMesh.js';
 import { FormulaireAvisMesh } from '../../web/src/ui/FormulaireAvisMesh.js';
 import { DemandesAvisMesh } from '../../web/src/ui/DemandesAvisMesh.js';
 import { PropositionAidVue } from '../../web/src/ui/PropositionsAid.js';
-import { PropositionSwairmVue } from '../../web/src/ui/PropositionsSwairm.js';
 import { cleDm, dmsFusionnes } from '../../web/src/ui/boiteVue.js';
 import { FakeSocket, json, setup, snapshot, type Harness } from './helpers.js';
 
@@ -70,7 +69,6 @@ const routes = {
   'GET /api/meshes': json(200, meshes),
   'GET /api/nav': json(200, { groups: [], placements: [], prefs: { reduit: false } }),
   'GET /api/aid/propositions': json(200, []),
-  'GET /api/swairm/propositions': json(200, []),
 };
 const apercu = {
   ok: true,
@@ -483,55 +481,23 @@ test.each([1, 3, 4])(
   },
 );
 
-test('propositions : le mesh renvoyé par le daemon est celui des deux écritures', async () => {
+test('propositions : le mesh renvoyé par le daemon est celui de l’écriture', async () => {
   const p = { id: 1, mesh: 'perso', sujet: 's', carte: 12, etape: 'review' as const };
-  const h = setup(
-    <>
-      <PropositionAidVue proposition={p} relire={() => {}} />
-      <PropositionSwairmVue
-        proposition={{
-          id: 2,
-          mesh: 'perso',
-          projet: 'exemple',
-          sujet: 's',
-          carte: 12,
-          titre: 'Note perso',
-          etat: 'merged',
-        }}
-        relire={() => {}}
-      />
-    </>,
-    etat(),
-    '/',
-    {
-      ...routes,
-      'GET /api/aid/propositions/1/apercu': json(200, {
-        mesh: 'perso',
-        params: { carte: 12 },
-        resume: 'Déplacement perso',
-      }),
-      'POST /api/swarph/etat/envoyer': json(202, { confirmation: 'deplacement' }),
-      'POST /api/swarph/ecrire/apercu': json(200, apercu),
-      'POST /api/swarph/ecrire/envoyer': json(202, { confirmation: 'note' }),
-    },
-  );
+  const h = setup(<PropositionAidVue proposition={p} relire={() => {}} />, etat(), '/', {
+    ...routes,
+    'GET /api/aid/propositions/1/apercu': json(200, {
+      mesh: 'perso',
+      params: { carte: 12 },
+      resume: 'Déplacement perso',
+    }),
+    'POST /api/swarph/etat/envoyer': json(202, { confirmation: 'deplacement' }),
+  });
   await joindre();
-  fireEvent.click(screen.getAllByText('Ouvrir')[0]!);
+  fireEvent.click(screen.getByText('Ouvrir'));
   await screen.findByText('Déplacement perso');
   fireEvent.click(screen.getByText('Envoyer'));
   await waitFor(() =>
     expect(posts(h)[0]?.body).toMatchObject({ mesh: 'perso', propositionAid: 1 }),
-  );
-  fireEvent.click(screen.getByText('Fermer'));
-  fireEvent.click(screen.getAllByText('Ouvrir')[1]!);
-  fireEvent.click(screen.getByText("Voir l'aperçu"));
-  await screen.findByText('Résumé exact');
-  fireEvent.click(screen.getByText('Envoyer'));
-  await waitFor(() =>
-    expect(posts(h).find((c) => c.url === '/api/swarph/ecrire/envoyer')?.body).toMatchObject({
-      mesh: 'perso',
-      propositionSwairm: 2,
-    }),
   );
 });
 

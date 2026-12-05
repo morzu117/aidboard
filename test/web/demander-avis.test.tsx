@@ -106,7 +106,7 @@ test('bouton actif et écran des avis accessibles sans binaire Swairm', async ()
   expect(h.calls.some(({ method }) => method === 'POST')).toBe(false);
 });
 test('historique en lecture et ouverture sans nouvel appel', async () => {
-  const h = setup(<Swarph />, snapshot({ swairm: { enabled: true } }), '/', {
+  const h = setup(<Swarph />, snapshot(), '/', {
     'GET /api/avis/etat': json(200, etat),
     'GET /api/avis': json(200, {
       ok: true,

@@ -152,9 +152,7 @@ else process.exit(8);
     familles:
       peer-d: claude
       peer-a: gemini
-      peer-b: gpt
-swairm:
-  bin: ${join(fixtures, 'fake-swairm.sh')}`,
+      peer-b: gpt`,
         `${faux}:${join(fixtures, 'bin')}:${process.env.PATH}`,
       );
       home = instance.home;

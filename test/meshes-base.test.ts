@@ -9,7 +9,6 @@ import { EventStore } from '../src/daemon/events/store.js';
 import { DEFAULT_CONFIG } from '../src/daemon/config.js';
 import { MeshService } from '../src/daemon/mesh/service.js';
 import { propositionsAid, creerReleveAid } from '../src/daemon/aid/propositions.js';
-import { propositionsSwairm } from '../src/daemon/swairm/propositions.js';
 
 const lignes = {
   mesh_inbox: {
@@ -190,7 +189,9 @@ test('archiverMesh : les six tables changent de nom, les données et les autres 
   expect(db.prepare('SELECT nom FROM meshes_connus').all()).toEqual([{ nom: 'perso' }]);
   expect(activerMesh(db, 'principal', 'nouvelle')).toBe('nouveau');
   expect(propositionsAid(db)).toEqual([]);
-  expect(propositionsSwairm(db)).toEqual([]);
+  expect(db.prepare("SELECT * FROM swairm_propositions WHERE mesh = 'principal'").all()).toEqual(
+    [],
+  );
 });
 
 test('archiverMesh : une collision de clé annule la transaction entière', () => {

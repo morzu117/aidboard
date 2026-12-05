@@ -148,10 +148,6 @@
     "raison": "Aucun clic e2e du gate attribuable avec certitude à cet identifiant ; présent dans le relevé d’audit."
   },
   {
-    "node": "1-2.barre.nouveau-sujet",
-    "raison": "Aucun clic e2e du gate attribuable avec certitude à cet identifiant ; présent dans le relevé d’audit."
-  },
-  {
     "node": "1-2.barre.recherche",
     "raison": "Aucun clic e2e du gate attribuable avec certitude à cet identifiant ; présent dans le relevé d’audit."
   },

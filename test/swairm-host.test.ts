@@ -20,7 +20,7 @@ const tailnet: TailscaleExec = async (_bin, args) =>
         code: null,
       }
     : { stdout: '', code: null };
-test('les cinq routes ask sont absentes du serveur host, même authentifié', async () => {
+test('les routes historiques Swairm et les alias ask restent absents du port des appareils', async () => {
   t = await startTestDaemon(undefined, { tailscaleExec: tailnet });
   await t.d.app.inject({
     method: 'PUT',
@@ -33,6 +33,8 @@ test('les cinq routes ask sont absentes du serveur host, même authentifié', as
   for (const [method, url] of [
     ['GET', '/api/swairm/board'],
     ['GET', '/api/swairm/board/1/commits'],
+    ['GET', '/api/swairm/propositions'],
+    ['DELETE', '/api/swairm/propositions/1'],
     ['POST', '/api/swairm/ask'],
     ['POST', '/api/swairm/ask/annuler'],
     ['GET', '/api/swairm/ask/etat'],
@@ -53,4 +55,6 @@ test('les cinq routes ask sont absentes du serveur host, même authentifié', as
     });
     expect(r.statusCode, url).toBe(404);
   }
+  expect(t.db.prepare('SELECT * FROM swairm_etats').all()).toEqual([]);
+  expect(t.db.prepare('SELECT * FROM swairm_propositions').all()).toEqual([]);
 });

@@ -41,7 +41,7 @@ for (const [indice, mode] of ['ok', 'refus', 'hôte privé', 'aucun', 'vérifica
     const refus = mode === 'refus' || mode === 'hôte privé';
     writeFileSync(
       join(dossier, 'config.yaml'),
-      `port: ${port}\nswairm:\n  bin: ${join(fixtures, 'fake-swairm.sh')}\nagents:\n  transport: pty\nhotesPrives: [example.com]\n`,
+      `port: ${port}\nagents:\n  transport: pty\nhotesPrives: [example.com]\n`,
       { mode: 0o600 },
     );
     writeFileSync(

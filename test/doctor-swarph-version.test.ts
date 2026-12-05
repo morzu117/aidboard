@@ -35,7 +35,7 @@ const probes = (swarph: string | null): Probes => ({
   structural: async () => null,
   install: () => ({ mode: 'repo', version: null }),
   mesh: async () => meshOk,
-  swairm: async () => null,
+  ...{ swairm: async () => null },
   modeHost: async () => null,
 });
 

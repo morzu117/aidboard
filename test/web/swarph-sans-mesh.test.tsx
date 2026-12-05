@@ -13,7 +13,7 @@ import { FakeSocket, json, setup, snapshot } from './helpers.js';
 afterEach(cleanup);
 
 test('Swairm sans mesh : /swarph garde son contenu et la demande locale après la lecture des meshes', async () => {
-  const h = setup(<Swarph />, snapshot({ swairm: { enabled: true } }), '/swarph', {
+  const h = setup(<Swarph />, snapshot(), '/swarph', {
     'GET /api/meshes': json(200, [
       { nom: 'principal', cell: '', actif: false, erreur: null, etat: null, ecriture: false },
     ]),
@@ -64,7 +64,6 @@ for (const noms of [['principal'], ['principal', 'secondaire']]) {
     const h = setup(
       <Swarph />,
       snapshot({
-        swairm: { enabled: true },
         mesh: boite,
         meshes: Object.fromEntries(noms.map((nom) => [nom, boite])),
       }),

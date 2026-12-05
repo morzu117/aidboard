@@ -6,7 +6,6 @@ import { type Ctx, makeTopic, setupWorkspace } from './helpers/topics.js';
 import { vi } from 'vitest';
 import type { IPty } from 'node-pty';
 import { getPty } from '../src/daemon/pty/native.js';
-import type { LiveAgent } from '../src/daemon/pty/manager.js';
 
 const BIN = join(import.meta.dirname, 'fixtures/bin');
 const saved = { PATH: process.env.PATH };
@@ -130,11 +129,10 @@ test('un shell n’est jamais estimé', async () => {
   ).toHaveLength(0);
 });
 
-// 14.3 : sorties PTY déterministes, sans lancer le CLI Swairm.
-async function spawnHeuristicCell() {
-  c = await setupWorkspace({
-    config: { swairm: { bin: join(import.meta.dirname, 'fixtures/fake-swairm.sh') } },
-  });
+// Sorties PTY déterministes, sans lancer le fournisseur.
+async function simulerPtyClaude() {
+  process.env.PATH = `${BIN}${delimiter}${saved.PATH}`;
+  c = await setupWorkspace({ config: { agents: { transport: 'pty' } } });
   c.t.d.agents.dispose(); // les ticks sont explicitement horodatés dans ces tests
   const topic = await makeTopic(c);
   let output!: (chunk: string) => void;
@@ -153,7 +151,7 @@ async function spawnHeuristicCell() {
   const spawn = vi.spyOn(getPty(), 'spawn').mockReturnValue(fakePty);
   let agent;
   try {
-    agent = c.t.d.agents.spawn({ topicId: topic.topicId, kind: 'swairm-cell' });
+    agent = c.t.d.agents.spawn({ topicId: topic.topicId, kind: 'claude' });
   } finally {
     spawn.mockRestore();
   }
@@ -180,20 +178,20 @@ async function spawnHeuristicCell() {
   return { agent, live, finish, emit, events, tick, status };
 }
 
-test('swairm> : invite ordinaire, seuils inchangés et motif résiduel sur huit lignes non vides', () => {
-  const screen = ['swairm> '];
+test('agent> : invite ordinaire, seuils inchangés et motif résiduel sur huit lignes non vides', () => {
+  const screen = ['agent> '];
   expect(promptDetected(screen)).toBe(false);
   expect(estimate(0, screen, null)).toEqual({
     status: 'working',
     promptDetected: false,
-    lastLine: 'swairm>',
+    lastLine: 'agent>',
   });
   for (const silence of [5000, 12_000, 29_999])
     expect(estimate(silence, screen, 'working')).toBeNull();
   expect(estimate(30_000, screen, 'working')).toEqual({
     status: 'idle',
     promptDetected: false,
-    lastLine: 'swairm>',
+    lastLine: 'agent>',
   });
   const residual = ['Continuer ? (y/n)', '', ...Array<string>(6).fill('information'), ...screen];
   expect(promptDetected(residual)).toBe(true);
@@ -201,17 +199,17 @@ test('swairm> : invite ordinaire, seuils inchangés et motif résiduel sur huit 
   expect(promptDetected([...residual, 'information'])).toBe(false);
 });
 
-test('cell Swairm : transitions estimées, silence, nouvel octet et question à 3 s', async () => {
-  const a = await spawnHeuristicCell();
+test('PTY : transitions estimées, silence, nouvel octet et question à 3 s', async () => {
+  const a = await simulerPtyClaude();
   try {
     const t0 = Date.now();
-    await a.emit('swairm> ', t0);
+    await a.emit('agent> ', t0);
     a.tick(t0);
     expect(a.events()).toHaveLength(1);
     expect(a.events()[0]).toMatchObject({
       source: 'heuristic',
       agentId: a.agent.id,
-      data: { status: 'working', silenceMs: 0, lastLine: 'swairm>', promptDetected: false },
+      data: { status: 'working', silenceMs: 0, lastLine: 'agent>', promptDetected: false },
     });
     expect(a.status()).toEqual({ status: 'working', status_source: 'heuristic' });
     for (const silence of [1000, 5000, 12_000, 29_999]) a.tick(t0 + silence);
@@ -219,7 +217,7 @@ test('cell Swairm : transitions estimées, silence, nouvel octet et question à 
     a.tick(t0 + 30_000);
     expect(a.events().at(-1)).toMatchObject({
       source: 'heuristic',
-      data: { status: 'idle', silenceMs: 30_000, lastLine: 'swairm>', promptDetected: false },
+      data: { status: 'idle', silenceMs: 30_000, lastLine: 'agent>', promptDetected: false },
     });
     expect(a.status()).toEqual({ status: 'idle', status_source: 'heuristic' });
     a.tick(t0 + 60_000);
@@ -250,25 +248,25 @@ test('cell Swairm : transitions estimées, silence, nouvel octet et question à 
   }
 });
 
-test('cell Swairm : le redessin réinitialise le silence, le motif résiduel prime sur idle', async () => {
-  const a = await spawnHeuristicCell();
+test('PTY : le redessin réinitialise le silence, le motif résiduel prime sur idle', async () => {
+  const a = await simulerPtyClaude();
   try {
     const t0 = Date.now();
-    await a.emit('swairm> ', t0);
+    await a.emit('agent> ', t0);
     a.tick(t0);
-    await a.emit('\r\x1b[2Kswairm> ', t0 + 29_000);
+    await a.emit('\r\x1b[2Kagent> ', t0 + 29_000);
     a.tick(t0 + 30_000);
     a.tick(t0 + 58_999);
     expect(a.events()).toHaveLength(1);
     a.tick(t0 + 59_000);
     expect(a.events().at(-1)!.data).toMatchObject({ status: 'idle', silenceMs: 30_000 });
-    await a.emit('\r\nContinuer ? (y/n)\r\n\r\ninformation\r\nswairm> ', t0 + 60_000);
+    await a.emit('\r\nContinuer ? (y/n)\r\n\r\ninformation\r\nagent> ', t0 + 60_000);
     a.tick(t0 + 60_000);
     a.tick(t0 + 90_000);
     expect(a.events().at(-1)!.data).toMatchObject({
       status: 'needs_input',
       silenceMs: 30_000,
-      lastLine: 'swairm>',
+      lastLine: 'agent>',
       promptDetected: true,
     });
   } finally {
@@ -276,18 +274,17 @@ test('cell Swairm : le redessin réinitialise le silence, le motif résiduel pri
   }
 });
 
-test('heuristique : seuls Claude, Codex et la cell Swairm sont admis ; pause, hooks et sortie exclus', async () => {
-  const a = await spawnHeuristicCell();
+test('heuristique : seuls Claude et Codex sont admis ; pause, hooks et sortie exclus', async () => {
+  const a = await simulerPtyClaude();
   try {
     const t0 = Date.now();
-    await a.emit('swairm> ', t0);
-    for (const kind of ['shell', 'swarph-cell', 'swairm-drone', 'swairm-queen']) {
-      // Les genres distants ne sont pas lançables en PTY : éprouver la garde défensivement.
-      a.live.kind = kind as LiveAgent['kind'];
+    await a.emit('agent> ', t0);
+    for (const kind of ['shell', 'swarph-cell'] as const) {
+      a.live.kind = kind;
       a.tick(t0 + 30_000);
       expect(a.events(), kind).toHaveLength(0);
     }
-    a.live.kind = 'swairm-cell';
+    a.live.kind = 'claude';
     for (const source of ['daemon', 'hook:claude', 'codex:json'] as const) {
       c!.t.store.append({
         source,
@@ -300,16 +297,16 @@ test('heuristique : seuls Claude, Codex et la cell Swairm sont admis ; pause, ho
       a.live.paused = false;
       a.live.hooked = false;
     }
-    for (const kind of ['claude', 'codex', 'swairm-cell'] as const) {
+    for (const kind of ['claude', 'codex'] as const) {
       a.live.kind = kind;
       a.live.estimated = null;
       a.tick(t0 + 30_000);
       expect(a.events().at(-1)).toMatchObject({ source: 'heuristic', data: { status: 'idle' } });
     }
-    expect(a.events().filter((e) => e.source === 'heuristic')).toHaveLength(3);
+    expect(a.events().filter((e) => e.source === 'heuristic')).toHaveLength(2);
     a.finish();
     a.tick(t0);
-    expect(a.events().filter((e) => e.source === 'heuristic')).toHaveLength(3);
+    expect(a.events().filter((e) => e.source === 'heuristic')).toHaveLength(2);
   } finally {
     a.finish();
   }
