@@ -1,0 +1,159 @@
+# Chantier 73 : éclater Swairm, A-I-D garde l'échelle de modèles et le report sur quota
+
+| Champ | Valeur |
+|---|---|
+| État | **Révision 0, 5 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le plan est envoyé au lab avant le premier point. |
+| Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
+| Base | `main` |
+| Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
+| Dépend de | 66 (les avis), 67 (le testeur), 69 (la boucle), 70 (la mesure) et 72, tous mergés. |
+| Validation | Le gate à chaque point, puis des e2e de scénario avec le faux agent de la boucle. Pas de recette manuelle (Julien, 26 novembre). Merge sur le oui de Julien et CI verte. Le lab relit l'échelle et le report sur quota, qui changent le fournisseur qui reçoit le code d'un sujet. |
+
+## 1. Pourquoi
+
+La note le dit : « laisser mourir Swairm et ne récupérer que les bouts de code utiles ». Une partie est déjà reprise : les avis multi-fournisseurs (66), la preuve rouge puis vert du testeur (67), le filtrage des secrets.
+
+Le relevé du code (5 décembre) montre ce qui reste.
+- **A-I-D dépend encore du binaire `swairm`** : le statut des cartes (`swairm status --json`, `/api/swairm/board`), le terminal « cell Swairm », et `aid doctor`. Sans le binaire, tout se dégrade sans casser, sauf un piège : l'écran des avis, natif d'A-I-D, est caché quand `swairm.bin` est vide (`web/src/ecrans/Swarph.tsx:57`).
+- **Les avis d'A-I-D portent encore des noms Swairm** : formats `swairm-ask/1` et `swairm-asks/1`, routes `/api/swairm/ask*`.
+- **Des valeurs mortes** : `RunMode 'swairm'`, `AgentKind 'swairm-drone'` et `'swairm-queen'`, `EventSource 'swairm'`, la section `swairm` de `config.yaml`, l'adaptateur `kernel/adapters/swairm.md` qu'aucun `agent.yml` n'utilise.
+- **Deux mécanismes de Swairm n'ont pas d'équivalent dans la boucle.**
+  - L'échelle de modèles (`overmind/ladder.py`) : après deux échecs de fond sur un échelon, Swairm monte d'un échelon. Un échec d'environnement ne compte jamais. Dans A-I-D, après `redev_cap` échecs, la boucle appelle l'humain avec le même agent.
+  - Le report sur quota (`spawning_pool/quota.py`) : un pas bloqué par le quota est relancé une fois chez un autre fournisseur. Dans A-I-D, le quota est mesuré (70), mais un pas bloqué finit en escalade.
+- **Des barrières de preuve manquent** par rapport à `spawning_pool/proof.py` : tests supprimés ou sautés, tests sans assertion, liens symboliques, et le classement environnement contre fond.
+
+## 2. Cible et hors-périmètre
+
+**Cible.**
+- A-I-D ne lance plus jamais le binaire `swairm` et ne l'exige nulle part.
+- Les avis ont des noms A-I-D. Les anciens formats et les anciens avis restent lisibles.
+- La boucle monte d'un échelon après des échecs de fond, avant d'appeler l'humain : modèle supérieur, puis l'autre fournisseur.
+- Un pas bloqué par le quota repart une fois chez l'autre fournisseur, sans compter d'échec.
+- Les barrières de preuve manquantes sont ajoutées, et un contrôle qui n'a pas pu tourner est un échec d'environnement.
+- Le dépôt Swairm est marqué archivé.
+
+**Hors-périmètre.**
+- Le planificateur de Swairm (plan structuré, contrôle de faisabilité, bornes par pas, relances) : chantier à part (Julien, §5).
+- La ligne `Swairm: projet#id` des cartes du board. C'est un format du mesh (D285), partagé avec le lab : on n'y touche pas ici.
+- Toute suppression de données existantes (Julien, §5).
+- Le choix d'un échelon par la difficulté du sujet. L'échelle ne monte que sur échec.
+
+## 3. Décisions
+
+### DM102. Les avis sans Swairm
+
+- Les formats écrits deviennent `aid-avis/1` et `aid-avis-liste/1`. La lecture accepte aussi `swairm-ask/1` et `swairm-asks/1`, et les avis de `~/.swairm/asks` restent lus.
+- Les routes deviennent `/api/avis*`. Les routes `/api/swairm/ask*` restent des alias de lecture et d'écriture, marqués obsolètes dans la réponse. `aid avis` appelle les nouvelles routes.
+- L'écran des avis s'affiche quand les avis sont disponibles, que Swairm soit configuré ou non. Le test qui assure le contraire est réécrit.
+- `src/shared/swairm-ask.ts` devient `src/shared/avis.ts`. La référence au fichier d'origine de Swairm reste en commentaire.
+
+### DM103. Plus de binaire `swairm`
+
+- Retirés : `src/daemon/swairm/statut.ts` et `/api/swairm/board`, le badge Swairm des cartes, la liste « sans carte », les propositions Swairm de la Boîte, le terminal `swairm cell` et son bouton, la vérification de `aid doctor`.
+- Les tables `swairm_etats` et `swairm_propositions` restent en base, sans lecture ni écriture. Aucune migration ne les supprime (Julien, §5).
+- Les trailers `Swairm-*` restent lus dans la chronologie d'une carte : c'est de l'historique git.
+- Une section `swairm` encore présente dans `config.yaml` est ignorée, avec un avertissement unique au démarrage et dans `aid doctor`.
+- `kernel/adapters/swairm.md` est retiré. `dev_agent: swairm` dans un `agent.yml` est refusé avec un message clair.
+- Les valeurs de type mortes sont retirées. Un événement ancien de source `swairm` reste lisible.
+
+### DM104. Ce qui reste nommé Swairm
+
+- La ligne `Swairm: projet#id`, la colonne `cartes_en_vol.ligne_swairm` et `src/shared/swairm-board.ts` gardent leur nom : ils suivent le format du board du mesh (D285).
+- `test/noms-neutres.test.ts` n'est pas concerné : Swairm est le nom d'un composant, pas d'une cell ni d'un hôte.
+
+### DM105. L'échelle de modèles (Julien, §5)
+
+- Une échelle est une liste ordonnée d'échelons `{ fournisseur, modele }`. Elle se règle dans `agent.yml` sous `boucle.echelle`, avec une valeur par défaut dans `kernel/defaults.yml` :
+  - dev Claude : `claude/sonnet`, puis `claude/opus`, puis `codex` (son modèle par défaut) ;
+  - dev Codex : `codex`, puis `claude/opus`.
+- L'échelle s'applique aux étapes `dev` et `acceptation`. Le plan et la revue ne montent pas.
+- Chaque échelon a droit à `redev_cap` échecs de fond. Au-delà, la boucle passe à l'échelon suivant et remet le compteur à zéro. Après le dernier échelon, elle escalade vers l'humain avec la raison `echelle_epuisee`.
+- **Un échec d'environnement ne compte jamais et ne fait jamais monter** : quota, délai dépassé, agent perdu, contrôle qui n'a pas pu tourner (DM108). Il garde son comportement actuel, ou le report de DM106.
+- Le lancement passe le modèle à l'agent (`--model` pour Claude, `-m` pour Codex). Un échelon sans modèle laisse celui de l'agent.
+- **La revue reste chez un autre fournisseur que le dev.** Si l'échelon du dev passe chez le fournisseur de la revue, la revue passe chez l'autre. Si un seul fournisseur est installé, la revue reste où elle est, et la vue le signale.
+- Un échelon dont l'agent n'est pas installé est sauté, et la vue le signale. Une échelle qui ne contient aucun échelon installé est refusée au lancement de la boucle.
+- La vue Boucle, `aid boucle statut` et la mesure du 70 montrent l'échelon de chaque étape. Le modèle servi reste celui relevé par la mesure.
+
+### DM106. Le report sur quota (Julien, §5)
+
+- Une étape de boucle (plan, acceptation, dev, revue) est bloquée par le quota quand son agent s'arrête et que la mesure relevée pendant l'étape dit `rejected` pour Claude, ou une fenêtre de Codex à 100 %. Le testeur fixe aussi le motif de fin de session de chaque pilote.
+- Une étape bloquée repart une fois chez l'autre fournisseur, dans le même worktree, avec la même consigne. Ce report ne compte pas d'échec et ne fait pas monter l'échelle.
+- Si l'autre fournisseur est aussi bloqué, absent, ou déjà utilisé comme report dans cette étape, la boucle escalade avec la raison `quota`.
+- Le report garde la règle de DM105 : la revue ne passe jamais chez le fournisseur du dev de la même tentative. Si c'est impossible, escalade `quota`.
+- Le report est un événement de la boucle, visible dans la vue et dans la mesure du sujet.
+
+### DM107. Le fournisseur qui reçoit le code
+
+- Monter l'échelle ou reporter sur quota envoie le code du sujet à un autre fournisseur. Les deux fournisseurs sont déjà ceux que Julien utilise pour le dev et la revue : rien de neuf ne sort de la machine.
+- Un agent lancé par l'échelle ou par le report a exactement la même isolation, le même environnement et les mêmes montages qu'un agent lancé normalement. Un test le vérifie pour chaque genre.
+- `boucle.echelle` ne peut nommer que des fournisseurs connus d'A-I-D (`claude`, `codex`). Une valeur inconnue est refusée à la lecture de `agent.yml`.
+
+### DM108. Les barrières de preuve manquantes
+
+- Après le dev, le daemon refuse comme échec de fond :
+  - un test d'acceptation supprimé ou rendu inopérant (`.skip`, `.only`, `xit`, `xdescribe`, `todo`) ;
+  - un test d'acceptation sans assertion ;
+  - un lien symbolique ajouté ou modifié dont la cible sort du worktree.
+- Un contrôle qui n'a pas pu tourner (outil absent, délai, erreur d'exécution) est un échec d'environnement : il ne compte pas, ne fait pas monter l'échelle, et escalade avec la raison `controle_impossible`.
+- Les bornes de taille par pas ne sont pas reprises ici : elles dépendent du planificateur (hors-périmètre).
+
+### DM109. L'archive de Swairm
+
+- Le dépôt Swairm est propre et tout est poussé (relevé du 5 décembre).
+- Ses quatre worktrees locaux sous `~/work/aid-wt/` sont retirés, après vérification qu'ils sont propres.
+- Son README dit qu'il est archivé et renvoie vers A-I-D. Julien archive le dépôt sur GitHub lui-même.
+- Rien de Swairm n'est copié dans aidboard au-delà de ce que DM105 et DM108 réécrivent.
+
+## 4. Points
+
+### 73.1 Le plan
+
+Ce document.
+
+### 73.2 Les avis sans Swairm (DM102)
+
+Formats, routes, CLI, écran visible sans Swairm. Les anciens formats et les anciens avis restent lus.
+
+### 73.3 Plus de binaire `swairm` (DM103, DM104)
+
+Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes et de l'adaptateur. Les fixtures `fake-swairm` qui ne servent plus sont retirées. Le gate et les e2e passent sans binaire `swairm` sur la machine.
+
+### 73.4 L'échelle de modèles (DM105, DM107)
+
+Lancement avec modèle, échelons, revue chez l'autre fournisseur, vue, CLI et mesure. Un e2e mène deux échecs de fond, la montée, puis le succès sur l'échelon suivant.
+
+### 73.5 Le report sur quota (DM106, DM107)
+
+Détection, report unique, escalade `quota`. Un e2e mène un dev bloqué par le quota et repris chez l'autre fournisseur.
+
+### 73.6 Les barrières de preuve (DM108)
+
+Les trois refus et le classement environnement contre fond.
+
+### 73.7 L'archive de Swairm (DM109)
+
+Hors du dépôt aidboard : worktrees retirés, README du dépôt Swairm. Julien archive.
+
+## 5. Réponses de Julien (5 décembre)
+
+- **Périmètre : retrait, échelle, quota.** Le planificateur devient un chantier à part.
+- **L'échelle (DM105) :** modèle supérieur, puis l'autre fournisseur, puis l'humain.
+- **Les données (DM103) :** lire l'ancien, écrire le neuf. Rien n'est supprimé.
+- **Swairm est archivé à la fin (DM109).**
+- **Pas d'observation strace** du vrai CLI Claude dans le bac (suite du 72) pour l'instant.
+
+## 6. Pièges
+
+- **Ne jamais faire monter l'échelle sur un échec d'environnement.** C'est la règle de Swairm, et c'est ce qui évite de brûler opus sur une panne de réseau.
+- **Ne jamais faire relire un dev par son propre fournisseur** après une montée ou un report.
+- **Ne pas casser les cartes du board.** La ligne `Swairm: projet#id` est un format du mesh.
+- **Ne rien effacer.** Les tables et les anciens avis restent.
+- **Un échelon absent n'est pas un échec.** Il est sauté, pas compté.
+
+## 7. Fini quand
+
+- Le gate et les e2e passent sur une machine sans binaire `swairm`.
+- L'écran des avis s'affiche sans Swairm.
+- Un e2e mène la montée de l'échelle, et un autre le report sur quota, avec de vrais clics.
+- Chaque échec d'environnement a un test qui montre qu'il ne fait pas monter l'échelle.
+- Le lab a relu l'échelle et le report.
