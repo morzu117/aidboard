@@ -1,0 +1,517 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import type { ResultatGate } from '../../src/daemon/boucle/gate.js';
+import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
+import { openDb } from '../../src/daemon/db.js';
+import { EventStore } from '../../src/daemon/events/store.js';
+import { MemoryMirror } from '../../src/daemon/memory/mirror.js';
+import { MemoryService } from '../../src/daemon/memory/service.js';
+import { MemoryStore } from '../../src/daemon/memory/store.js';
+import { seedTopic } from '../helpers/daemon.js';
+import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
+import { poserOrigineBoucle, poserTemoinGitBoucle } from './temoin-git.js';
+
+const sujet = 'tp_1';
+type Fournisseur = 'claude' | 'codex';
+type Agents = NonNullable<ConstructorParameters<typeof ServiceBoucle>[0]['agents']>;
+type Evenement = Parameters<ServiceBoucle['traiterEvenementAgent']>[1];
+type ReleveCodex = { type: 'quota_compte'; usedPercent: number };
+type FinEnErreur = { type: 'turn_end'; ok: false; error?: string };
+let dossier: string;
+let db: ReturnType<typeof openDb> | undefined;
+let service: ServiceBoucle | undefined;
+
+afterEach(async () => {
+  await service?.fermer();
+  db?.close();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  rmSync(dossier, { recursive: true, force: true });
+});
+
+function monter({
+  echelle = '[{ fournisseur: claude, modele: sonnet }, { fournisseur: codex }]',
+  presents = ['claude', 'codex'] as Fournisseur[],
+  acceptation = false,
+  plan = 'claude' as Fournisseur,
+  envCap = 3,
+} = {}) {
+  dossier = mkdtempSync(join(tmpdir(), 'aid-quota-service-'));
+  const home = join(dossier, 'home');
+  mkdirSync(home);
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('AID_HOME', join(dossier, 'aid'));
+  const { clone } = makeOriginAndClone(dossier);
+  commitFile(
+    clone,
+    'agent.yml',
+    `project: { namespace: aid }
+phases: [plan, ${acceptation ? 'acceptation, ' : ''}dev, review]
+capabilities: { dev_agent: ${plan}, review_agent: codex }
+guardrails: { redev_cap: 1, env_cap: ${envCap} }
+gates: { gate: "exit 0" }
+acceptation: { chemins: ["test/"], lancer: { "test/": "node --test {fichiers}" } }
+boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue: 1 } }
+`,
+  );
+  sh(clone, 'push', '-q', 'origin', 'main');
+  const depot = join(dossier, 'sujet-fictif');
+  sh(clone, 'worktree', 'add', '-qb', 'feat/s', depot, 'main');
+  poserOrigineBoucle(depot);
+  vi.stubEnv('PATH', poserTemoinGitBoucle(dossier, depot).chemin);
+  const base = openDb(join(dossier, 'etat.db'));
+  db = base;
+  seedTopic(base);
+  base.prepare('DELETE FROM agents').run();
+  base.prepare('DELETE FROM runs').run();
+  base.prepare('UPDATE workspaces SET root = ?, worktrees_dir = ?').run(clone, dossier);
+  base.prepare('UPDATE topics SET worktree = ? WHERE id = ?').run(depot, sujet);
+  const mirror = new MemoryMirror(join(dossier, 'memoire'));
+  vi.spyOn(mirror, 'scheduleCommit').mockImplementation(() => {});
+  const memoire = new MemoryService({
+    store: new MemoryStore(base),
+    mirror,
+    events: new EventStore(base),
+    queue: new WorkspaceQueue(),
+  });
+  const installes = new Set(presents);
+  let sessions = 0;
+  const lancer = vi.fn<Agents['lancer']>(async ({ role, genre }) => {
+    if (!installes.has(genre)) throw new Error('Agent fictif absent');
+    return {
+      role,
+      genre,
+      modele: 'modele-annonce',
+      sessionId: `agent-${++sessions}`,
+    };
+  });
+  let issueGate: ResultatGate['issue'] = 'pass';
+  const ecrire = vi.fn<Agents['ecrire']>();
+  const boucle = new ServiceBoucle({
+    db: base,
+    memory: memoire,
+    agents: {
+      lancer,
+      ecrire,
+      arreter: vi.fn(),
+      disponible: (genre) => installes.has(genre),
+    },
+    maintenant: () => 1_000,
+    lancerGate: async ({ tete }) => ({
+      tete,
+      issue: issueGate,
+      codeSortie: issueGate === 'pass' ? 0 : issueGate === 'fail' ? 1 : null,
+      dureeMs: 10,
+      journal: '',
+    }),
+  });
+  service = boucle;
+  const lire = () => boucle.lire(sujet);
+  const envoyer = (evenement: Evenement | ReleveCodex | FinEnErreur) => {
+    const vue = lire();
+    expect(vue, `Une étape agent doit recevoir ${evenement.type}`).toMatchObject({
+      etapeCourante: { agentId: expect.any(String) },
+    });
+    // Le relevé par fenêtre est le seul nouveau message d’entrée.
+    return Reflect.apply(boucle.traiterEvenementAgent, boucle, [
+      vue.etapeCourante!.agentId!,
+      evenement,
+    ]) as Promise<void>;
+  };
+  const page = (type: 'plan' | 'dev-handoff', texte: string) =>
+    memoire.put(`aid/${type}/s`, texte, { kind: 'append' }, { author: 'test' });
+  const finirPlan = async () => {
+    await page('plan', '## 73.5 — Note fictive\nModifier la note.');
+    await envoyer({ type: 'turn_end' });
+    expect(lire()).toMatchObject({ phase: 'attente_go' });
+  };
+  let commits = 0;
+
+  return {
+    service: boucle,
+    consignes: () => ecrire.mock.calls.map(([, texte]) => texte),
+    lire,
+    envoyer,
+    installes,
+    appels: () => lancer.mock.calls.map(([appel]) => appel),
+    async go() {
+      await boucle.lancer(sujet);
+      await finirPlan();
+      await boucle.go(sujet);
+    },
+    finirPlan,
+    async gate(issue: ResultatGate['issue']) {
+      expect(lire()).toMatchObject({ phase: 'dev' });
+      issueGate = issue;
+      commitFile(depot, 'note.md', `Une note ${++commits}.\n`);
+      await page('dev-handoff', 'Note ajoutée.');
+      await envoyer({ type: 'turn_end' });
+    },
+  };
+}
+
+const rejet = {
+  type: 'quota',
+  statut: 'rejected',
+  kind: 'five_hour',
+  resetsAt: null,
+} as const;
+const sortie = { type: 'exit', code: 1, signal: null } as const;
+const signal = { type: 'exit', code: null, signal: 'SIGTERM' } as const;
+const finErreur = { type: 'turn_end', ok: false } as const;
+const report = { etape: 'dev', raison: 'quota', fournisseur: 'codex' };
+
+async function bloquerClaude(boucle: ReturnType<typeof monter>) {
+  await boucle.envoyer(rejet);
+  await boucle.envoyer(sortie);
+}
+
+test.each(['plan', 'acceptation', 'dev'] as const)(
+  'le quota Claude relance %s une fois chez Codex avec la même consigne et le même dépôt',
+  async (etape) => {
+    const boucle = monter({ acceptation: etape === 'acceptation' });
+    if (etape === 'plan') await boucle.service.lancer(sujet);
+    else await boucle.go();
+    const avant = boucle.lire();
+    const appel = boucle.appels().at(-1);
+    const consigne = boucle.consignes().at(-1);
+    expect(avant).toMatchObject({ phase: etape, etapeCourante: { acteur: { genre: 'claude' } } });
+
+    await boucle.envoyer(rejet);
+    expect(boucle.lire().etapeCourante?.agentId).toBe(avant.etapeCourante?.agentId);
+    expect(boucle.appels().at(-1)).toBe(appel);
+    await boucle.envoyer(sortie);
+
+    expect(boucle.lire()).toMatchObject({
+      phase: etape,
+      etapeCourante: {
+        type: etape,
+        tentative: 2,
+        acteur: { genre: 'codex' },
+        echelle: avant.etapeCourante?.echelle,
+        echecsFond: 0,
+        echecsEnvironnement: 1,
+      },
+      changements: [{ etape, raison: 'quota', fournisseur: 'codex' }],
+    });
+    expect(boucle.lire().etapeCourante?.agentId).not.toBe(avant.etapeCourante?.agentId);
+    expect(boucle.appels()).toHaveLength(etape === 'plan' ? 2 : 3);
+    expect(boucle.appels().at(-1)).toMatchObject({ depot: appel?.depot, role: etape });
+    expect(boucle.appels().at(-1)?.modele).toBeUndefined();
+    expect(boucle.consignes().at(-1)).toBe(consigne);
+  },
+  20_000,
+);
+
+test.each([
+  ['une fenêtre Codex à 100 % et la sortie', { type: 'quota_compte', usedPercent: 100 }, sortie],
+  [
+    'une fenêtre Codex à 100 % et un tour en erreur',
+    { type: 'quota_compte', usedPercent: 100 },
+    finErreur,
+  ],
+  [
+    'un refus structuré de Codex et un tour en erreur',
+    { ...rejet, kind: 'usageLimitExceeded' },
+    finErreur,
+  ],
+] as const)(
+  '%s permettent le report Codex vers Claude',
+  async (_cas, mesure, fin) => {
+    const boucle = monter({ echelle: '[{ fournisseur: codex }, { fournisseur: claude }]' });
+    await boucle.go();
+    await boucle.envoyer(mesure);
+    expect(boucle.lire()).toMatchObject({ phase: 'dev', etapeCourante: { tentative: 1 } });
+    await boucle.envoyer(fin);
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: {
+        tentative: 2,
+        acteur: { genre: 'claude' },
+        echecsFond: 0,
+        echecsEnvironnement: 1,
+      },
+      changements: [{ ...report, fournisseur: 'claude' }],
+    });
+  },
+  20_000,
+);
+
+test('un résultat Claude en erreur après rejected suffit sans attendre la sortie du processus', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await boucle.envoyer(rejet);
+  await boucle.envoyer(finErreur);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 2, acteur: { genre: 'codex' } },
+    changements: [report],
+  });
+}, 20_000);
+
+test.each([
+  ['claude', undefined],
+  ['claude', { ...rejet, statut: 'allowed_warning' }],
+  ['codex', { type: 'quota_compte', usedPercent: 99 }],
+] as const)(
+  'une sortie %s sans refus reste un échec de fond (%j)',
+  async (genre, mesure) => {
+    const boucle = monter({ echelle: `[{ fournisseur: ${genre} }]` });
+    await boucle.go();
+    if (mesure) await boucle.envoyer(mesure);
+    await boucle.envoyer({
+      ...sortie,
+      message: 'Quota épuisé, usageLimitExceeded, rejected, 100 %.',
+    });
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: { tentative: 2, acteur: { genre }, echecsFond: 1, echecsEnvironnement: 0 },
+      changements: [],
+    });
+  },
+  20_000,
+);
+
+test.each(['claude', 'codex'] as const)(
+  'un tour %s en erreur avec un motif en texte libre ne suffit pas',
+  async (genre) => {
+    const boucle = monter({ echelle: `[{ fournisseur: ${genre} }]`, plan: genre });
+    await boucle.service.lancer(sujet);
+    const agent = boucle.lire().etapeCourante?.agentId;
+    expect(agent).toEqual(expect.any(String));
+    await boucle.envoyer({ ...finErreur, error: 'usageLimitExceeded : quota à 100 %' });
+    expect(boucle.lire()).toMatchObject({
+      phase: 'plan',
+      etapeCourante: { agentId: agent, acteur: { genre } },
+      changements: [],
+    });
+    expect(boucle.appels()).toHaveLength(1);
+  },
+  20_000,
+);
+
+test('un rejet de la session précédente ne qualifie pas la sortie du nouvel agent', async () => {
+  const boucle = monter();
+  await boucle.service.lancer(sujet);
+  const plan = boucle.lire().etapeCourante!.agentId!;
+  await boucle.envoyer(rejet);
+  // Le plan est bien terminé, via son artefact de mémoire, malgré le relevé.
+  await boucle.finirPlan();
+  await boucle.service.go(sujet);
+  await boucle.service.traiterEvenementAgent(plan, rejet);
+  await boucle.envoyer(sortie);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 2, acteur: { genre: 'claude' }, echecsFond: 1 },
+    changements: [],
+  });
+}, 20_000);
+
+test('sans autre fournisseur installé, le premier blocage escalade quota', async () => {
+  const boucle = monter({ presents: ['claude'] });
+  await boucle.go();
+  await bloquerClaude(boucle);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    changements: [],
+  });
+  expect(boucle.appels()).toHaveLength(2);
+}, 20_000);
+
+test('si le fournisseur du report est bloqué à son tour, la boucle ne revient pas au premier', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await bloquerClaude(boucle);
+  expect(boucle.lire().etapeCourante?.acteur?.genre).toBe('codex');
+  await boucle.envoyer({ type: 'quota_compte', usedPercent: 100 });
+  await boucle.envoyer(sortie);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    changements: [report],
+  });
+  expect(boucle.appels()).toHaveLength(3);
+}, 20_000);
+
+test('un signal après le report conserve son fournisseur et ne rend pas un second report possible', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await bloquerClaude(boucle);
+  await boucle.envoyer(signal);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: {
+      acteur: { genre: 'codex' },
+      echelle: { rang: 1 },
+      echecsEnvironnement: 2,
+      echecsFond: 0,
+    },
+    changements: [report],
+  });
+  await boucle.envoyer({ type: 'quota_compte', usedPercent: 100 });
+  await boucle.envoyer(sortie);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    changements: [report],
+  });
+  expect(boucle.appels()).toHaveLength(4);
+}, 20_000);
+
+test('une sortie par signal et un report partagent env_cap et conservent les échecs de fond', async () => {
+  const boucle = monter({ envCap: 2 });
+  await boucle.go();
+  await boucle.gate('fail');
+  await boucle.envoyer(signal);
+  expect(boucle.lire().etapeCourante).toMatchObject({ echecsFond: 1, echecsEnvironnement: 1 });
+  await bloquerClaude(boucle);
+  expect(boucle.lire().etapeCourante).toMatchObject({
+    acteur: { genre: 'codex' },
+    echelle: { rang: 1 },
+    echecsEnvironnement: 2,
+    echecsFond: 1,
+  });
+  const appels = boucle.appels().length;
+  await boucle.envoyer(signal);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'environnement_repete' },
+    changements: [report],
+  });
+  expect(boucle.appels()).toHaveLength(appels);
+}, 20_000);
+
+test('au-delà du plafond déjà consommé par un signal, le quota ne lance aucun report', async () => {
+  const boucle = monter({ envCap: 1 });
+  await boucle.go();
+  await boucle.envoyer(signal);
+  await bloquerClaude(boucle);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'environnement_repete' },
+    changements: [],
+  });
+  expect(boucle.appels()).toHaveLength(3);
+}, 20_000);
+
+test.each([
+  ['aucun fournisseur', 'revue_sans_fournisseur', []],
+  ['le dernier dev seulement', 'quota', ['codex']],
+  ['les deux fournisseurs', 'quota', ['claude', 'codex']],
+] as const)(
+  'la revue bloquée après un report du dev ne retourne pas chez son auteur (%s)',
+  async (_cas, raison, presents) => {
+    const boucle = monter();
+    await boucle.go();
+    await bloquerClaude(boucle);
+    await boucle.gate('pass');
+    expect(boucle.lire()).toMatchObject({
+      phase: 'revue',
+      etapeCourante: { acteur: { genre: 'claude' } },
+      changements: expect.arrayContaining([report]),
+    });
+    boucle.installes.clear();
+    for (const fournisseur of presents) boucle.installes.add(fournisseur);
+    await bloquerClaude(boucle);
+    expect(boucle.lire()).toMatchObject({ phase: 'escalade', escalade: { raison } });
+    expect(
+      boucle
+        .appels()
+        .filter(({ role }) => role === 'review')
+        .map(({ genre }) => genre),
+    ).toEqual(['claude']);
+  },
+  20_000,
+);
+
+test('la revue Codex ne se reporte pas chez Claude après un dev Claude', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await boucle.gate('pass');
+  expect(boucle.lire()).toMatchObject({
+    phase: 'revue',
+    etapeCourante: { acteur: { genre: 'codex' } },
+  });
+  await boucle.envoyer({ type: 'quota_compte', usedPercent: 100 });
+  await boucle.envoyer(finErreur);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    changements: [],
+  });
+  expect(boucle.appels()).toHaveLength(3);
+}, 20_000);
+
+test.each([
+  ['seul Codex reste installé', 'quota', ['codex']],
+  ['aucun agent ne reste installé', 'revue_sans_fournisseur', []],
+] as const)(
+  'après le report du dev, la première revue exige une voix indépendante (%s)',
+  async (_cas, raison, presents) => {
+    const boucle = monter();
+    await boucle.go();
+    await bloquerClaude(boucle);
+    expect(boucle.lire().etapeCourante?.acteur?.genre).toBe('codex');
+    boucle.installes.clear();
+    for (const fournisseur of presents) boucle.installes.add(fournisseur);
+    await boucle.gate('pass');
+    expect(boucle.lire()).toMatchObject({ phase: 'escalade', escalade: { raison } });
+    expect(boucle.appels()).toHaveLength(3);
+  },
+  20_000,
+);
+
+test('une revue à fournisseur unique peut se reporter vers une voix indépendante devenue disponible', async () => {
+  const boucle = monter({ presents: ['claude'] });
+  await boucle.go();
+  await boucle.gate('pass');
+  expect(boucle.lire()).toMatchObject({
+    phase: 'revue',
+    revueFournisseurUnique: true,
+    etapeCourante: { acteur: { genre: 'claude' } },
+  });
+  const consigne = boucle.consignes().at(-1);
+  const depot = boucle.appels().at(-1)?.depot;
+  boucle.installes.add('codex');
+  await bloquerClaude(boucle);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'revue',
+    revueFournisseurUnique: false,
+    etapeCourante: {
+      tentative: 2,
+      acteur: { genre: 'codex' },
+      echelle: null,
+      echecsEnvironnement: 1,
+      echecsFond: 0,
+    },
+    changements: expect.arrayContaining([{ ...report, etape: 'revue' }]),
+  });
+  expect(boucle.appels().at(-1)).toMatchObject({ role: 'review', depot });
+  expect(boucle.consignes().at(-1)).toBe(consigne);
+}, 20_000);
+
+test('le dev a son propre plafond et son propre droit au report après celui du plan', async () => {
+  const boucle = monter({ envCap: 1 });
+  await boucle.service.lancer(sujet);
+  await bloquerClaude(boucle);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'plan',
+    etapeCourante: { acteur: { genre: 'codex' }, echecsEnvironnement: 1 },
+  });
+  await boucle.finirPlan();
+  await boucle.service.go(sujet);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { acteur: { genre: 'claude' }, echecsEnvironnement: 0 },
+  });
+  await bloquerClaude(boucle);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { acteur: { genre: 'codex' }, echecsEnvironnement: 1 },
+    changements: [{ ...report, etape: 'plan' }, report],
+  });
+}, 20_000);
