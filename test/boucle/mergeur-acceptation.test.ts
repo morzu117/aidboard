@@ -651,6 +651,11 @@ function verifierPreuve(montage: Montage, appel: string[], tete: string) {
   expect(Object.values(preuve.closers as Record<string, unknown>)).not.toHaveLength(0);
   expect(JSON.stringify(preuve.aid)).toContain('71.4');
   expect(JSON.stringify(preuve.aid)).toContain(montage.base);
+  expect(preuve.aid).toMatchObject({
+    dev: { fournisseur: 'claude', modele: 'claude-modele-fictif' },
+    revue: { fournisseur: 'codex', modele: 'codex-modele-fictif' },
+    changements: [],
+  });
   for (const interdit of [textePrive, montage.dossier, 'example.com', 'aid-e2e.ts.net'])
     expect(bloc).not.toContain(interdit);
   expect(bloc).not.toMatch(/"\/(?!")|[a-z]:\\\\|https?:\/\//i);

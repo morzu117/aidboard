@@ -143,6 +143,7 @@ const test = base.extend<{
           'phases: [plan, acceptation, dev, review]',
           'capabilities: { dev_agent: claude, review_agent: codex }',
           'guardrails: { redev_cap: 1 }',
+          ...(mode === 'gate-rouge' ? ['boucle: { echelle: [{ fournisseur: claude }] }'] : []),
           'gates: { gate: "sh gate.sh" }',
           'acceptation:',
           '  chemins: [test/]',
@@ -292,14 +293,14 @@ for (const [mode, role, raison] of [
 
 test.describe('gate rouge', () => {
   test.use({ mode: 'gate-rouge' });
-  test('fait un re-dev puis affiche redev_cap', async ({ scenario }) => {
+  test('fait un re-dev puis affiche echelle_epuisee', async ({ scenario }) => {
     const { page, lire, gate, traces } = scenario;
     await cliquer(page, 'go');
     await expect(phase(page)).toHaveText('Escalade');
     await capturerBoutons(page, 'scenario-gate-rouge', phase(page));
-    await expect(page.getByText('redev_cap', { exact: true })).toBeVisible();
+    await expect(page.getByText('echelle_epuisee', { exact: true })).toBeVisible();
     const vue = await lire();
-    expect(vue.escalade?.raison).toBe('redev_cap');
+    expect(vue.escalade?.raison).toBe('echelle_epuisee');
     expect(vue.mesures.redevs).toBe(1);
     expect(traces('dev', 'lancement')).toHaveLength(2);
     const gates = vue.historique.filter(({ type }) => type === 'gate');

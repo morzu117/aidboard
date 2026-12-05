@@ -80,6 +80,12 @@ boucle:
       phases: ['plan', 'dev', 'review', 'triage', 'retro'],
       gate: undefined,
       redevCap: 2,
+      envCap: 3,
+      echelle: [
+        { fournisseur: 'claude', modele: 'sonnet' },
+        { fournisseur: 'claude', modele: 'opus' },
+        { fournisseur: 'codex' },
+      ],
       genres: { plan: 'claude', acceptation: 'claude', dev: 'claude', review: 'claude' },
       delais: { plan: 30, acceptation: 60, dev: 90, gate: 30, revue: 30, merge: 10, ci: 60 },
       livraison: 'humain',
