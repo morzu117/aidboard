@@ -139,6 +139,8 @@ _Révision._ Code écrit par un dev Codex distinct du testeur, 5611e82 : `src/sh
 
 Retrait du statut, du terminal, de la vérification doctor, des valeurs mortes et de l'adaptateur. Les fixtures `fake-swairm` qui ne servent plus sont retirées. Le gate et les e2e passent sans binaire `swairm` sur la machine.
 
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/acceptation-sans-swairm.test.ts` et `e2e/sans-swairm.spec.ts` (nouveaux), avec un témoin qui laisse une trace s'il est lancé. Sont supprimés, parce qu'ils ne testaient que les fonctions retirées : `e2e/board-swairm.spec.ts`, `e2e/cell-swairm.spec.ts`, `test/web/swairm-board.test.tsx`, `test/web/swairm-propositions.test.tsx` et `test/fixtures/fake-swairm.sh`, ainsi que des cas de `test/config.test.ts`, `doctor.test.ts`, `agents-routes.test.ts`, `pty-spawn.test.ts`, `reprise.test.ts`, `state.test.ts`, `swairm-board.test.ts` et `swairm-propositions.test.ts`. Le rapport du testeur liste ce que chacun vérifiait. Les garanties encore utiles sont reprises : chronologie des commits d'une carte, création de carte et ligne D285, alias d'avis, tables et événements anciens lisibles, refus du port des appareils.
+
 ### 73.4 L'échelle de modèles (DM105, DM107, DM110)
 
 Lancement avec modèle, échelons, revue chez l'autre fournisseur, vue, CLI et mesure. Un e2e mène deux échecs de fond, la montée, puis le succès sur l'échelon suivant.
