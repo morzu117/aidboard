@@ -161,6 +161,8 @@ _Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/bo
 
 Les refus et le classement environnement contre fond.
 
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) : 25 cas dans `test/boucle/echelle-service.test.ts` sur de vrais diffs Git, `e2e/boucle-barrieres.spec.ts` (nouveau), et des alignements dans `test/boucle/etat.test.ts` et `revue-conducteur.test.ts` : l'ancien « test d'acceptation modifié » renvoyait en acceptation, il devient un refus. Le refus clôt le dev en échec et porte `refus: { raison, fichier }`, avec les raisons `test_supprime`, `test_inoperant`, `test_echec_attendu`, `test_sans_raison`, `test_sans_assertion`, `assertion_tautologique`, `tests_modifies` et `lien_hors_worktree`. La lecture du diff en panne donne `controle_impossible`. Les lanceurs couverts sont Vitest, Jest et `node --test`. L'acceptation ne lance pas pytest aujourd'hui : `xfail` n'a donc pas de cas.
+
 ### 73.7 L'archive de Swairm (DM109)
 
 Hors du dépôt aidboard : worktrees retirés, README du dépôt Swairm. Julien archive.
