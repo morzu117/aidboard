@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement.** Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -93,6 +93,8 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - Monter l'échelle ou reporter sur quota envoie le code du sujet à un autre fournisseur. Les deux fournisseurs sont déjà ceux que Julien utilise pour le dev et la revue : rien de neuf ne sort de la machine.
 - Un agent lancé par l'échelle ou par le report a exactement la même isolation, le même environnement et les mêmes montages qu'un agent lancé normalement. Un test le vérifie pour chaque genre.
 - `boucle.echelle` ne peut nommer que des fournisseurs connus d'A-I-D (`claude`, `codex`). Une valeur inconnue est refusée à la lecture de `agent.yml`.
+- **Le modèle d'un échelon vient du dépôt du sujet, donc il n'est pas fiable** (relecture du code du 73.4). Il est refusé à la lecture de `agent.yml` s'il ne suit pas `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$` : il ne peut ni commencer par un tiret ni porter d'espace, pour qu'il ne devienne jamais une option de la CLI de l'agent.
+- Les plafonds venus du dépôt sont bornés : au plus 6 échelons, et `guardrails.env_cap` entre 1 et 10. Au-delà, la lecture est refusée.
 
 ### DM108. Les barrières de preuve manquantes
 
