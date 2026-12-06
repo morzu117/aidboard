@@ -635,7 +635,7 @@ test.each([
   20_000,
 );
 
-test('74.4 : le gate de code 1 rend fail et le re-dev reçoit le passage de triage', async () => {
+test('74.4 : le gate de code 1 rend fail et le re-dev reçoit son passage', async () => {
   const montage = monter({ gateRouge: true });
   await montage.go();
   await montage.livrerRecette();
@@ -646,13 +646,8 @@ test('74.4 : le gate de code 1 rend fail et le re-dev reçoit le passage de tria
   const gate = passage(montage, 'gate');
   expect(gate).toMatchObject({ action: 'aid.gate.rendre', outcome: 'fail', tete: montage.tete() });
   expect(gate.evidence).toContain(`validated-head=${montage.tete()}`);
-  const triage = passage(montage, 'triage');
-  expect(triage).toMatchObject({
-    action: 'aid.triage.router',
-    outcome: 'pass',
-    aid: { route: 'dev' },
-  });
-  expect(passagesDuMessage(message)).toEqual([triage]);
+  expect(montage.etapes().map(({ type }) => type)).not.toContain('triage');
+  expect(passagesDuMessage(message)).toEqual([gate]);
 
   const pageDev = await montage.livrerDev('Note fictive corrigée.\n');
   expect(montage.lire().phase).toBe('revue');
