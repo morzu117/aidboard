@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 6, 6 décembre 2026 : la relecture du lab sur 73.4 et 73.5 (DM 116880), six corrections en DM111, point 73.9.** Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8. Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 7, 6 décembre 2026 : les restes non bloquants de la dernière relecture du lab (DM 116926) en DM112, point 73.10, après le merge de #220 (oui de Julien).** Révision 6, 6 décembre 2026 : la relecture du lab sur 73.4 et 73.5 (DM 116880), six corrections en DM111, point 73.9. Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8. Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -100,6 +100,17 @@ Le lab a relu 73.4 et 73.5 à 02575e8 : aucun constat bloquant, six corrections,
 6. **Le fournisseur de report suit les tentatives suivantes de la même étape** (relance après un gate rouge, par exemple), jusqu'à la prochaine montée d'échelle. La montée applique l'échelon suivant et écrit son changement comme d'habitude. Les échecs de fond pendant le report comptent sur l'échelon courant, dont le rang ne change pas.
 
 Ajouts de tests demandés en note par le lab : une preuve construite par la boucle après une montée et après un report (et non une trace fabriquée), et l'isolation du report pour le rôle dev (lecture-écriture), en plus du rôle plan.
+
+### DM112. Les restes de la relecture du lab (DM 116926, révision 7)
+
+Le lab a relu 02575e8..fc94545 sans constat bloquant, et #220 a été mergée. Julien a dit oui pour corriger ses restes dans un point de suite.
+
+1. **La fenêtre Codex à 100 % est un niveau, pas un drapeau.** Seule une nouvelle lecture `account/rateLimits/updated` la met à jour. Un tour réussi ne l'efface plus. Une fenêtre à 100 % suivie d'un échec reste un quota, même sans le code `usageLimitExceeded`. Le test « un tour réussi rend le quota précédent caduc » est aligné pour Codex. Pour Claude, le statut `rejected` reste effacé par un tour réussi.
+2. **Un `allowed` n'efface que le refus de sa propre fenêtre.** La tentative garde l'ensemble des fenêtres refusées (`five_hour`, `seven_day`…). Un `allowed` d'une fenêtre retire seulement celle-là. Le quota bloque tant qu'une fenêtre reste refusée.
+3. **Une sortie précoce a une borne de durée.** Une sortie sans tour réussi plus de 10 minutes après le début de la tentative n'est plus une `erreur_lancement` : elle suit le chemin de l'agent perdu, une escalade immédiate. Une panne de lancement survient en secondes. Un plantage tardif ne doit pas coûter jusqu'à `env_cap` délais neufs.
+4. **Le fournisseur de report survit à un re-GO.** Le lancement qui suit un changement de plan reprend `fournisseurReport` comme une relance, jusqu'à la prochaine montée.
+5. **Le relais des `allowed` de Claude vers la boucle** (`src/daemon/main.ts`) a un test qui passe par le daemon, pas par une injection directe dans `traiterEvenementAgent`.
+6. **La décision de report s'appuie sur l'ensemble figé au GO.** Un fournisseur du GO absent au moment du quota escalade `fournisseur_absent`, et non `quota`.
 
 ### DM107. Le fournisseur qui reçoit le code
 
@@ -202,6 +213,10 @@ Les six corrections de DM111 et les deux ajouts de tests.
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) dans `test/boucle/echelle-service.test.ts`, `quota-service.test.ts`, `quota-lancement.test.ts` et `mergeur-acceptation.test.ts` : 13 cas rouges sur la base, un ou plusieurs par correction. Les tests qui faisaient le choix inverse sont alignés, dont `echelle-service.test.ts:207`. Une sortie avant tout tour réussi clôt la tentative en `erreur_lancement`. Les deux preuves construites par la boucle et l'isolation du report pour le rôle dev passaient déjà sur la base.
 
 _Révision._ Code écrit par un dev Codex distinct (7b94dd0) : 65 lignes ajoutées, 8 modifiées, dans `etat.ts`, `service.ts` et `main.ts`. Il s'est arrêté deux fois, à raison. La première fois, l'issue `erreur_lancement` était refusée par la contrainte de la migration 041 : tranché en DM111 point 1 (`cannot_evaluate` avec un motif). La seconde, une assertion comparait l'acteur à l'identique : alignée par un testeur. Vérifié par le manager sur la branche entière : gate 5 784 verts, e2e complets 208 sur 208.
+
+### 73.10 Les restes de la relecture du lab (DM112, révision 7)
+
+Les six points de DM112.
 
 ## 5. Réponses de Julien (5 décembre)
 
