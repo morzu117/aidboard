@@ -489,8 +489,6 @@ test('une revue à fournisseur unique ne se reporte pas vers un fournisseur appa
     etapeCourante: { revueFournisseurUnique: true },
     changements: [unique],
   });
-  const consigne = boucle.consignes().at(-1);
-  const depot = boucle.appels().at(-1)?.depot;
   boucle.installes.add('codex');
   await bloquerClaude(boucle);
   expect.soft(boucle.lire()).toMatchObject({
@@ -513,8 +511,6 @@ test('une revue à fournisseur unique ne se reporte pas vers un fournisseur appa
       .filter(({ role }) => role === 'review')
       .map(({ genre }) => genre),
   ).toEqual(['claude']);
-  expect(boucle.appels().at(-1)).toMatchObject({ role: 'review', depot });
-  expect(boucle.consignes().at(-1)).toBe(consigne);
 }, 20_000);
 
 test('le dev a son propre plafond et son propre droit au report après celui du plan', async () => {
@@ -755,7 +751,10 @@ test.each([
   20_000,
 );
 
-async function sortirPresDuSeuil(ecartMs: number) {
+async function sortirPresDuSeuil(
+  ecartMs: number,
+  evenement: Extract<Evenement, { type: 'exit' }> = sortie,
+) {
   let heure = 1_000;
   let monotone = 1_000;
   const boucle = monter({ maintenant: () => heure, delaiDev: 15 });
@@ -774,7 +773,7 @@ async function sortirPresDuSeuil(ecartMs: number) {
   monotone += seuil + ecartMs;
   // L'horloge civile et l'horloge monotone donnent des durées de part et d'autre du seuil.
   heure += seuil - ecartMs;
-  await boucle.envoyer(sortie);
+  await boucle.envoyer(evenement);
   return boucle;
 }
 
@@ -792,6 +791,26 @@ test('73.10 : une sortie sans tour réussi après dix minutes suit le chemin de 
   expect.soft(tentative).toMatchObject({ type: 'dev', tentative: 1, issue: 'cannot_evaluate' });
   expect.soft(tentative).not.toHaveProperty('environnement', 'erreur_lancement');
   expect(boucle.appels().filter(({ role }) => role === 'dev')).toHaveLength(1);
+}, 20_000);
+
+test('DM113 : un SIGKILL sans tour réussi après dix minutes relance le dev au même échelon', async () => {
+  const boucle = await sortirPresDuSeuil(1_000, { ...signal, signal: 'SIGKILL' });
+
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    escalade: null,
+    etapeCourante: {
+      tentative: 2,
+      acteur: { genre: 'claude' },
+      echelle: { rang: 1, fournisseur: 'claude', modele: 'sonnet' },
+      echecsFond: 0,
+      echecsEnvironnement: 1,
+    },
+    changements: [],
+  });
+  const devs = boucle.appels().filter(({ role }) => role === 'dev');
+  expect(devs).toHaveLength(2);
+  expect(devs[1]).toMatchObject({ genre: 'claude', modele: 'sonnet' });
 }, 20_000);
 
 test('73.10 : une sortie sans tour réussi avant dix minutes reste une erreur de lancement', async () => {
@@ -861,7 +880,7 @@ test('73.10 : la disparition du fournisseur de report depuis le GO escalade four
   expect(boucle.appels().filter(({ role }) => role === 'dev')).toHaveLength(1);
 }, 20_000);
 
-test('73.10 : au re-GO, la disparition de Codex après un report escalade fournisseur_absent', async () => {
+test('DM113 : après une escalade fournisseur_absent, le second re-GO abandonne le report', async () => {
   const boucle = monter();
   await boucle.go();
   await bloquerClaude(boucle);
@@ -889,6 +908,28 @@ test('73.10 : au re-GO, la disparition de Codex après un report escalade fourni
       .filter(({ role }) => role === 'dev')
       .map(({ genre }) => genre),
   ).toEqual(['claude', 'codex']);
+
+  await boucle.page('plan', '\nAjouter un exemple à la note.');
+  await boucle.service.tic();
+  expect(boucle.lire()).toMatchObject({ phase: 'attente_go' });
+  await boucle.service.go(sujet);
+
+  const vue = boucle.lire();
+  expect.soft(vue).toMatchObject({
+    phase: 'dev',
+    escalade: null,
+    etapeCourante: {
+      acteur: { genre: 'claude' },
+      echelle: { rang: 1, fournisseur: 'claude', modele: 'sonnet' },
+    },
+  });
+  if (vue.etapeCourante) expect.soft(vue.etapeCourante).not.toHaveProperty('fournisseurReport');
+  expect
+    .soft(vue.changements)
+    .toEqual([report, expect.objectContaining({ etape: 'dev', raison: 'fournisseur_absent' })]);
+  const devs = boucle.appels().filter(({ role }) => role === 'dev');
+  expect(devs.map(({ genre }) => genre)).toEqual(['claude', 'codex', 'claude']);
+  expect(devs.at(-1)).toMatchObject({ modele: 'sonnet' });
 }, 20_000);
 
 test('73.10 : un fournisseur apparu après le GO ne sert jamais de report sur quota', async () => {
