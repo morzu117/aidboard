@@ -1,6 +1,7 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { artefactPresent, executer } from '../../src/daemon/boucle/conducteur.js';
 
 const TETE_DEPART = 'a'.repeat(40);
@@ -193,6 +194,7 @@ describe('artefact de fin d’étape', () => {
     async (_cas, messages, attendu) => {
       const deps = fauxPilote();
       deps.lireMessagesCommits.mockResolvedValue([...messages]);
+      deps.lirePage.mockResolvedValue(blocHandoff('Recette fictive.', 'point-fictif'));
 
       expect(await artefactPresent('acceptation', CONDUITE, deps)).toBe(attendu);
       expect(deps.lireMessagesCommits).toHaveBeenCalledWith(CONDUITE.depot, TETE_DEPART);
@@ -200,9 +202,9 @@ describe('artefact de fin d’étape', () => {
   );
 
   it.each([
-    ['commit et handoff', ['Implémentation fictive'], 'Handoff fictif.', true],
+    ['commit et handoff', ['Implémentation fictive'], blocHandoff('Handoff fictif.'), true],
     ['commit seul', ['Implémentation fictive'], undefined, false],
-    ['handoff seul', [], 'Handoff fictif.', false],
+    ['handoff seul', [], blocHandoff('Handoff fictif.'), false],
   ] as const)('vérifie la fin du dev avec %s', async (_cas, messages, page, attendu) => {
     const deps = fauxPilote();
     deps.lireMessagesCommits.mockResolvedValue([...messages]);

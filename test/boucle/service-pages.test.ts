@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import { ServiceBoucle, TAILLE_MAX_REPONSE_BOUCLE } from '../../src/daemon/boucle/service.js';
 import { openDb } from '../../src/daemon/db.js';
@@ -93,7 +94,12 @@ test('le daemon enregistre et valide le bloc JSON de la revue', async () => {
   await finirPlan();
   await boucle.go(sujet);
   commitFile(depot, 'note.md', 'Note.');
-  await memory.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'dev' });
+  await memory.put(
+    'aid/dev-handoff/s',
+    blocHandoff('Note ajoutée.'),
+    { kind: 'create' },
+    { author: 'dev' },
+  );
   await boucle.traiterEvenementAgent('dev', { type: 'turn_end' });
   expect(boucle.lire(sujet).phase).toBe('revue');
   const tete = sh(depot, 'rev-parse', 'HEAD');

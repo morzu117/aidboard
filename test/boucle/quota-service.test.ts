@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import { actualiserHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import type { ResultatGate } from '../../src/daemon/boucle/gate.js';
 import * as moduleService from '../../src/daemon/boucle/service.js';
@@ -152,7 +153,7 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: ${delaiDe
       expect(lire()).toMatchObject({ phase: 'dev' });
       issueGate = issue;
       commitFile(depot, 'note.md', `Une note ${++commits}.\n`);
-      await page('dev-handoff', 'Note ajoutée.');
+      await actualiserHandoff(memoire, 'aid/dev-handoff/s', 'Note ajoutée.');
       await envoyer({ type: 'turn_end' });
     },
   };

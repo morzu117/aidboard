@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import * as depotBoucle from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -266,7 +267,12 @@ test('après livraison et push -u, une nouvelle boucle démarre et la précéden
   await finirPlan();
   await service.go(sujet);
   commitFile(depot, 'note.md', 'Note fictive.');
-  await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'test' });
+  await memoire.put(
+    'aid/dev-handoff/s',
+    blocHandoff('Note ajoutée.'),
+    { kind: 'create' },
+    { author: 'test' },
+  );
   await service.traiterEvenementAgent('dev-2', { type: 'turn_end' });
   expect(service.lire(sujet).phase).toBe('revue');
   await service.traiterEvenementAgent('review-3', {
@@ -330,7 +336,12 @@ test('le fichier d’exclusions global protège .DS_Store d’une escalade', asy
   await finirPlan();
   await service.go(sujet);
   commitFile(depot, 'note.md', 'Note fictive.');
-  await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'test' });
+  await memoire.put(
+    'aid/dev-handoff/s',
+    blocHandoff('Note ajoutée.'),
+    { kind: 'create' },
+    { author: 'test' },
+  );
   writeFileSync(join(depot, '.DS_Store'), 'Fichier ignoré.');
   await service.traiterEvenementAgent('dev-2', { type: 'turn_end' });
   expect(service.lire(sujet).phase).toBe('revue');

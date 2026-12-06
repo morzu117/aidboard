@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { runDoctor, type Probes } from '../../src/cli/commands/doctor.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -142,7 +143,12 @@ describe('origines et configuration Git de la boucle', () => {
     await service.go(sujet);
     expect(service.lire(sujet).phase).toBe('dev');
     commitFile(depot, 'note.md', 'Note fictive.');
-    await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'test' });
+    await memoire.put(
+      'aid/dev-handoff/s',
+      blocHandoff('Note ajoutée.'),
+      { kind: 'create' },
+      { author: 'test' },
+    );
   }
 
   test.each(configurations)(

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
+import { blocHandoff } from './helpers/handoff-boucle.js';
 import { runDoctor, type Probes } from '../src/cli/commands/doctor.js';
 import { ServiceBoucle } from '../src/daemon/boucle/service.js';
 import { resolvePaths } from '../src/daemon/paths.js';
@@ -84,7 +85,7 @@ exec "$@"
     commitFile(worktree, 'note.md', 'Une note.');
     await d.memory.put(
       'aid/dev-handoff/s',
-      'Note ajoutée.',
+      blocHandoff('Note ajoutée.'),
       { kind: 'create' },
       { author: 'test' },
     );

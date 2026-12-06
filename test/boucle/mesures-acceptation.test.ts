@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { openDb } from '../../src/daemon/db.js';
@@ -151,7 +152,7 @@ async function acheverDev(contenu: string) {
   commitFile(depot, 'note.md', contenu);
   const page = await memoire.put(
     'aid/dev-handoff/s',
-    'Note fictive.',
+    blocHandoff('Note fictive.'),
     { kind: 'create' },
     { author: 'test' },
   );
@@ -301,7 +302,7 @@ test('mesure le cycle de livraison, le GO et les reprises du dev, de la revue et
   commitFile(depot, 'note.md', 'Une note fictive complétée.');
   await memoire.put(
     'aid/dev-handoff/s',
-    'Note fictive complétée.',
+    blocHandoff('Note fictive complétée.'),
     { kind: 'replace', expectedRevision: revision },
     { author: 'test' },
   );

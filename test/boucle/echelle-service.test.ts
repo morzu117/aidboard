@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import { actualiserHandoff, blocHandoff } from '../helpers/handoff-boucle.js';
 import * as client from '../../src/cli/client.js';
 import { runBoucle } from '../../src/cli/commands/boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
@@ -143,13 +144,19 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
     ) {
       mkdirSync(join(depot, 'test'), { recursive: true });
       commitFile(depot, fichier, contenu, 'Recette fictive\n\nAcceptation: 73.4');
+      await memoire.put(
+        'aid/acceptation-handoff/s',
+        blocHandoff('Recette fictive.', '73.4'),
+        { kind: 'create' },
+        { author: 'test' },
+      );
       await envoyer({ type: 'turn_end' });
     },
     async gate(issue: ResultatGate['issue']) {
       expect(lire()).toMatchObject({ phase: 'dev' });
       issueGate = issue;
       commitFile(depot, 'note.md', `Une note ${++commits}.\n`);
-      await page('dev-handoff', 'Note ajoutée.');
+      await actualiserHandoff(memoire, 'aid/dev-handoff/s', 'Note ajoutée.');
       await envoyer({ type: 'turn_end' });
     },
     async signalerBug() {
