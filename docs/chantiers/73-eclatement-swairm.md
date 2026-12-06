@@ -178,6 +178,10 @@ _Révision._ Les quatre worktrees locaux de Swairm sont retirés : ils étaient 
 
 Le drapeau `revueFournisseurUnique` entre dans `aid-preuve/1`.
 
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) dans `test/boucle/mergeur-acceptation.test.ts` : `aid.revueFournisseurUnique` est un booléen explicite de la preuve, `true` quand la revue a eu lieu chez le seul fournisseur installé, `false` pour une revue indépendante ou après un report. Le testeur note que la condition de merge « fournisseurs » exige déjà deux fournisseurs différents : une boucle à fournisseur unique ne fusionne pas seule, et le drapeau sert de trace.
+
+_Révision._ Code écrit par un dev Codex distinct (df59477) : 3 lignes ajoutées, aucune modifiée. Un état ancien donne `false`. Gate du dev vert, e2e de merge et de quota verts.
+
 ## 5. Réponses de Julien (5 décembre)
 
 - **Périmètre : retrait, échelle, quota.** Le planificateur devient un chantier à part.
