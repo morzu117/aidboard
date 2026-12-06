@@ -218,6 +218,8 @@ _Révision._ Code écrit par un dev Codex distinct (7b94dd0) : 65 lignes ajouté
 
 Les six points de DM112.
 
+_Acceptation._ Tests écrits par deux testeurs Codex (sessions distinctes) dans `test/boucle/quota-service.test.ts` et `quota-lancement.test.ts`, avec un ou plusieurs cas par point et par précision du lab (DM 117071). Le seuil est la constante exportée `SEUIL_SORTIE_PRECOCE_MS`, de `src/daemon/boucle/service.ts`, testée à ses deux bords. Le relais des `allowed` passe par un faux processus Claude et le vrai daemon. Le test « un tour réussi rend le quota précédent caduc » est aligné : il ne vaut plus que pour Claude.
+
 ## 5. Réponses de Julien (5 décembre)
 
 - **Périmètre : retrait, échelle, quota.** Le planificateur devient un chantier à part.
