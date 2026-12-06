@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm.** Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8.** Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -112,6 +112,7 @@ Le relevé du code (5 décembre) montre ce qui reste.
 
 - Chaque étape de boucle enregistre le fournisseur et le modèle effectifs, et la raison d'un changement : `echelle` avec le rang de l'échelon, ou `quota`.
 - La preuve de livraison (`aid-preuve/1`, chantier 71) nomme le fournisseur et le modèle du dernier dev et de la dernière revue, et la liste des changements.
+- Révision 5 (lab, DM 116858) : quand la revue a lieu chez le fournisseur du dev parce qu'il est le seul installé, la preuve le dit (`revueFournisseurUnique: true`). L'exception ne dépend que des fournisseurs installés, jamais d'un quota ni d'une panne.
 - Un avis (`aid-avis/1`) enregistre le fournisseur et le modèle qui ont répondu, comme aujourd'hui.
 
 ### DM109. L'archive de Swairm
@@ -172,6 +173,10 @@ _Révision._ Code écrit par un dev Codex distinct du testeur (0c62366) : `src/a
 Hors du dépôt aidboard : worktrees retirés, README du dépôt Swairm. Julien archive.
 
 _Révision._ Les quatre worktrees locaux de Swairm sont retirés : ils étaient propres, et leurs commits sont sur le dépôt distant. Le README du dépôt Swairm annonce l'archive et renvoie vers A-I-D (PR #186 du dépôt Swairm). Julien merge cette PR puis archive le dépôt sur GitHub.
+
+### 73.8 La revue à fournisseur unique dans la preuve (DM110, révision 5)
+
+Le drapeau `revueFournisseurUnique` entre dans `aid-preuve/1`.
 
 ## 5. Réponses de Julien (5 décembre)
 
