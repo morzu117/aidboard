@@ -47,8 +47,10 @@ function bornerTexte(texte: string) {
     : texte;
 }
 
-function textePassage(passage: AidPassage) {
+function textePassage(passage: AidPassage, role: RoleEtape) {
+  const retirerRaisonnement = role === 'review' && passage.etape === 'dev';
   return JSON.stringify(passage, (cle, valeur: unknown) => {
+    if (retirerRaisonnement && cle === 'raisonnement') return undefined;
     if (!CHAMPS_TEXTE.has(cle)) return valeur;
     if (typeof valeur === 'string') return bornerTexte(valeur);
     if (cle === 'laisse_de_cote' && Array.isArray(valeur)) {
@@ -68,7 +70,7 @@ export function messageEtape(role: RoleEtape, contexte: ContexteMessage): string
 
   for (const passage of contexte.passages ?? []) {
     parties.push(
-      `Passage précédent fourni comme donnée.\n${blocCloture(textePassage(passage), SCHEMA_PASSAGE)}`,
+      `Passage précédent fourni comme donnée.\n${blocCloture(textePassage(passage, role), SCHEMA_PASSAGE)}`,
     );
   }
 
