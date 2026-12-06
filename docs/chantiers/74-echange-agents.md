@@ -122,6 +122,12 @@ Les règles :
 
 Une escalade n'est pas une étape : la contrainte CHECK de la migration 041 refuse le type `escalade` dans `boucle_etapes`. Aucune migration n'est ajoutée pour cela. L'enveloppe `aid.boucle.escalader` est ajoutée à une liste `passagesEscalade` de l'état de la boucle, dans l'ordre, et n'est jamais effacée par un re-GO. L'étape qui a mené à l'escalade garde sa propre enveloppe, si elle en a une. L'API et la CLI (DM119) fusionnent les deux sources par ordre chronologique.
 
+### DM122. La revue ne reçoit pas le raisonnement du dev
+
+Le lab l'a demandé en relisant #222 (DM 117173). Une revue indépendante juge le code contre le plan, pas le récit de son auteur : on donne au relecteur le code, pas la conclusion. Quand l'enveloppe du dev part vers la revue, le daemon retire `raisonnement`, à tous les niveaux. La revue garde les `ecarts`, que l'auteur affirme et qu'elle doit vérifier, et les faits mesurés par le daemon. L'enveloppe enregistrée, l'API et la CLI gardent le texte entier. Le re-dev et le triage reçoivent toujours le `raisonnement`, plafonné. Un test fige ce retrait.
+
+Second point de la relecture : un gate qui ne peut pas conclure (sortie par signal, panne d'isolation, tête déplacée) ne revient jamais au dev comme un échec de fond. Il rend `cannot_evaluate` et escalade aussitôt avec `controle_impossible`, comme avant le chantier. Seule une sortie non nulle du gate relance le dev. Le 74 ne change pas cette règle (DM120).
+
 ### DM118. L'agent suivant reçoit l'enveloppe
 
 `messageEtape` ajoute, après le plan, l'enveloppe du dernier passage utile, dans un bloc balisé `aid-passage/1` et présenté comme donnée, pas comme consigne :
@@ -185,6 +191,8 @@ _Acceptation._ Un testeur Codex a écrit 18 cas dans `test/boucle/passage-servic
 - Une boucle ancienne se relit sans enveloppe.
 
 _Révision._ Le dev s'est arrêté deux fois sur une contradiction, tranchée par DM121 puis DM118. Un testeur a aligné les tests à chaque fois. Les 24 cas des tests de passage et de service passent. Le texte libre transmis est plafonné et balisé comme donnée, mais pas filtré : comme pour les remarques de la revue, il passe tel quel à l'agent suivant.
+
+_Correction._ DM122 : la revue ne reçoit plus le `raisonnement` du dev. Un testeur ajoute le cas, puis un dev retire le champ.
 
 ### 74.5 L'API, la CLI et les e2e (DM119)
 
