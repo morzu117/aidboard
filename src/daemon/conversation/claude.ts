@@ -43,6 +43,10 @@ const TYPES_QUOTA = new Set([
   'overage',
 ]);
 
+export function estFenetreQuotaClaude(kind: unknown): kind is string {
+  return typeof kind === 'string' && TYPES_QUOTA.has(kind);
+}
+
 function usageClaude(valeur: unknown): UsageTour | null {
   if (valeur === undefined) return null;
   if (!valeur || typeof valeur !== 'object' || Array.isArray(valeur)) {
@@ -435,7 +439,7 @@ export class ClaudeDriver implements ConversationDriver {
     const kind = quota?.rateLimitType;
     const relevé = {
       type: 'quota' as const,
-      kind: typeof kind === 'string' && TYPES_QUOTA.has(kind) ? kind : null,
+      kind: estFenetreQuotaClaude(kind) ? kind : null,
       resetsAt: mesureNumerique(quota?.resetsAt),
     };
     this.emit(
