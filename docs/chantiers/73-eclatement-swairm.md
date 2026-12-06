@@ -201,6 +201,8 @@ Les six corrections de DM111 et les deux ajouts de tests.
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) dans `test/boucle/echelle-service.test.ts`, `quota-service.test.ts`, `quota-lancement.test.ts` et `mergeur-acceptation.test.ts` : 13 cas rouges sur la base, un ou plusieurs par correction. Les tests qui faisaient le choix inverse sont alignés, dont `echelle-service.test.ts:207`. Une sortie avant tout tour réussi clôt la tentative en `erreur_lancement`. Les deux preuves construites par la boucle et l'isolation du report pour le rôle dev passaient déjà sur la base.
 
+_Révision._ Code écrit par un dev Codex distinct (7b94dd0) : 65 lignes ajoutées, 8 modifiées, dans `etat.ts`, `service.ts` et `main.ts`. Il s'est arrêté deux fois, à raison. La première fois, l'issue `erreur_lancement` était refusée par la contrainte de la migration 041 : tranché en DM111 point 1 (`cannot_evaluate` avec un motif). La seconde, une assertion comparait l'acteur à l'identique : alignée par un testeur. Vérifié par le manager sur la branche entière : gate 5 784 verts, e2e complets 208 sur 208.
+
 ## 5. Réponses de Julien (5 décembre)
 
 - **Périmètre : retrait, échelle, quota.** Le planificateur devient un chantier à part.
