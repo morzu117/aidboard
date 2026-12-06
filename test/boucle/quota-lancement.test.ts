@@ -33,8 +33,14 @@ test.each([
   { premier: 'codex', report: 'claude', motif: 'refus RPC structuré', etape: 'plan' },
   { premier: 'claude', report: 'codex', motif: 'rejected et sortie', etape: 'dev' },
   { premier: 'codex', report: 'claude', motif: 'fenêtre primaire à 100 % et sortie', etape: 'dev' },
+  {
+    premier: 'claude',
+    report: null,
+    motif: 'rejected puis allowed sur la même fenêtre et sortie',
+    etape: 'dev',
+  },
 ] as const)(
-  '$premier ($motif) : le rôle $etape reporté chez $report reçoit le même profil bwrap et environnement',
+  '$premier ($motif) : le daemon lance la seconde tentative de $etape avec la décision de quota attendue',
   async ({ premier, report, motif, etape }) => {
     const { racine } = bac();
     const { clone } = makeOriginAndClone(racine);
@@ -43,8 +49,8 @@ test.each([
       'agent.yml',
       `project: { namespace: aid }
 phases: [plan, dev, review]
-capabilities: { dev_agent: ${premier}, review_agent: ${report} }
-boucle: { echelle: [{ fournisseur: ${premier} }, { fournisseur: ${report} }] }
+capabilities: { dev_agent: ${premier}, review_agent: ${report ?? 'codex'} }
+boucle: { echelle: [{ fournisseur: ${premier} }, { fournisseur: ${report ?? 'codex'} }] }
 `,
     );
     sh(clone, 'push', '-q', 'origin', 'main');
@@ -91,6 +97,7 @@ if (args.includes('--version')) {
 }
 const bloquer = genre === ${JSON.stringify(premier)};
 const motif = ${JSON.stringify(motif)};
+const retablirQuota = ${report === null};
 const terminerPlan = ${JSON.stringify(etape === 'dev')} &&
   JSON.parse(readFileSync(${JSON.stringify(journal)}, 'utf8').split('\\n')[0]).agentId === process.env.AID_AGENT;
 const plan = ${JSON.stringify('## 73.9 — Note fictive\nModifier la note.')};
@@ -107,10 +114,20 @@ for await (const ligne of createInterface({ input: process.stdin })) {
       envoyer({ type: 'result', subtype: 'success', result: plan });
       continue;
     }
+    if (retablirQuota) {
+      const lancements = readFileSync(${JSON.stringify(journal)}, 'utf8').trim().split('\\n');
+      if (JSON.parse(lancements[1]).agentId !== process.env.AID_AGENT) continue;
+    }
     envoyer({
       type: 'rate_limit_event',
       rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour' },
     });
+    if (retablirQuota) {
+      envoyer({
+        type: 'rate_limit_event',
+        rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour' },
+      });
+    }
     if (motif.endsWith('sortie')) sortir();
     else envoyer({ type: 'result', subtype: 'error_during_execution', is_error: true });
   } else if (message.id !== undefined) {
@@ -198,6 +215,28 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         const go = await daemon.d.app.inject({ ...route, url: route.url + '/go', method: 'POST' });
         expect(go.statusCode).toBe(200);
       }
+      if (report === null) {
+        await vi.waitFor(
+          async () => {
+            const reponse = await daemon.d.app.inject(route);
+            const vue = reponse.json();
+            expect(vue).toMatchObject({
+              phase: 'dev',
+              etapeCourante: { tentative: 2, acteur: { genre: 'claude' } },
+              changements: [],
+            });
+            expect(vue.historique.at(-1)).toMatchObject({
+              type: 'dev',
+              tentative: 1,
+              issue: 'cannot_evaluate',
+              environnement: 'erreur_lancement',
+            });
+          },
+          { timeout: 4_000, interval: 100 },
+        );
+        return;
+      }
+
       await vi.waitFor(
         async () => {
           const vue = await daemon.d.app.inject(route);

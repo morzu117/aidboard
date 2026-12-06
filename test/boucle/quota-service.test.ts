@@ -38,6 +38,8 @@ function monter({
   acceptation = false,
   plan = 'claude' as Fournisseur,
   envCap = 3,
+  maintenant = (): number => 1_000,
+  delaiDev = 1,
 } = {}) {
   dossier = mkdtempSync(join(tmpdir(), 'aid-quota-service-'));
   const home = join(dossier, 'home');
@@ -54,7 +56,7 @@ capabilities: { dev_agent: ${plan}, review_agent: codex }
 guardrails: { redev_cap: 1, env_cap: ${envCap} }
 gates: { gate: "exit 0" }
 acceptation: { chemins: ["test/"], lancer: { "test/": "node --test {fichiers}" } }
-boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue: 1 } }
+boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: ${delaiDev}, revue: 1 } }
 `,
   );
   sh(clone, 'push', '-q', 'origin', 'main');
@@ -99,7 +101,7 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
       arreter: vi.fn(),
       disponible: (genre) => installes.has(genre),
     },
-    maintenant: () => 1_000,
+    maintenant,
     lancerGate: async ({ tete }) => ({
       tete,
       issue: issueGate,
@@ -143,6 +145,7 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
       await boucle.go(sujet);
     },
     finirPlan,
+    page,
     async gate(issue: ResultatGate['issue']) {
       expect(lire()).toMatchObject({ phase: 'dev' });
       issueGate = issue;
@@ -566,10 +569,7 @@ test.each([
   20_000,
 );
 
-test.each([
-  ['claude', rejet],
-  ['codex', { type: 'quota_compte', usedPercent: 100 }],
-] as const)(
+test.each([['claude', rejet]] as const)(
   '73.9 : un tour réussi rend le quota précédent de %s caduc avant un échec de fond',
   async (fournisseur, epuise) => {
     const boucle = monter({ echelle: `[{ fournisseur: ${fournisseur} }]` });
@@ -644,4 +644,175 @@ test('73.9 : le report survit à un gate rouge jusqu’à la montée d’échell
     changements: [report, { etape: 'dev', raison: 'echelle', ...echelonSuivant }],
   });
   expect(boucle.appels().at(-1)).toMatchObject({ role: 'dev', genre: 'claude', modele: 'opus' });
+}, 20_000);
+
+test('73.10 : la fenêtre Codex à 100 % survit au tour réussi puis déclenche le report sur sortie', async () => {
+  const boucle = monter({ echelle: '[{ fournisseur: codex }, { fournisseur: claude }]' });
+  await boucle.go();
+  const agentId = boucle.lire().etapeCourante?.agentId;
+  await boucle.envoyer({ type: 'quota_compte', usedPercent: 100 });
+  await boucle.envoyer({ type: 'turn_end', ok: true });
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { agentId, tentative: 1, acteur: { genre: 'codex' } },
+    changements: [],
+  });
+  await boucle.envoyer(sortie);
+
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: {
+      acteur: { genre: 'claude' },
+      tentative: 2,
+      echelle: { rang: 1, fournisseur: 'codex' },
+      echecsFond: 0,
+      echecsEnvironnement: 1,
+    },
+    changements: [{ ...report, fournisseur: 'claude' }],
+  });
+  expect(boucle.appels().at(-1)).toMatchObject({ role: 'dev', genre: 'claude' });
+}, 20_000);
+
+test('73.10 : un nouveau relevé Codex sous 100 % après le tour réussi laisse la sortie compter au fond', async () => {
+  const boucle = monter({ echelle: '[{ fournisseur: codex }, { fournisseur: claude }]' });
+  await boucle.go();
+  await boucle.envoyer({ type: 'quota_compte', usedPercent: 100 });
+  await boucle.envoyer({ type: 'turn_end', ok: true });
+  await boucle.envoyer({ type: 'quota_compte', usedPercent: 99 });
+  await boucle.envoyer(sortie);
+
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: {
+      acteur: { genre: 'codex' },
+      tentative: 2,
+      echelle: { rang: 1 },
+      echecsFond: 1,
+      echecsEnvironnement: 0,
+    },
+    changements: [],
+  });
+  expect(boucle.appels().at(-1)).toMatchObject({ role: 'dev', genre: 'codex' });
+}, 20_000);
+
+test.each([
+  ['five_hour', 'seven_day', 'codex', [report]],
+  ['five_hour', 'five_hour', 'claude', []],
+  ['five_hour et seven_day', 'five_hour', 'codex', [report]],
+  ['five_hour et seven_day', 'seven_day', 'codex', [report]],
+] as const)(
+  '73.10 : après refus sur %s, allowed sur %s laisse la sortie relancer chez %s',
+  async (refus, fenetre, fournisseur, changements) => {
+    const boucle = monter();
+    await boucle.go();
+    await boucle.envoyer(rejet);
+    if (refus === 'five_hour et seven_day') await boucle.envoyer({ ...rejet, kind: 'seven_day' });
+    await boucle.envoyer({ ...rejet, statut: 'allowed', kind: fenetre });
+    await boucle.envoyer(sortie);
+
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: {
+        tentative: 2,
+        acteur: { genre: fournisseur },
+        echelle: { rang: 1 },
+        echecsFond: 0,
+        echecsEnvironnement: 1,
+      },
+      changements,
+    });
+    expect(boucle.appels().at(-1)).toMatchObject({ role: 'dev', genre: fournisseur });
+  },
+  20_000,
+);
+
+test('73.10 : une sortie sans tour réussi après dix minutes suit le chemin de l’agent perdu', async () => {
+  let heure = 1_000;
+  const boucle = monter({ maintenant: () => heure, delaiDev: 15 });
+  await boucle.go();
+  heure += 10 * 60_000 + 1;
+  await boucle.envoyer(sortie);
+
+  const vue = boucle.lire();
+  expect.soft(vue).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'cannot_evaluate' },
+    etapeCourante: null,
+    changements: [],
+  });
+  const tentative = vue.historique.at(-1);
+  expect.soft(tentative).toMatchObject({ type: 'dev', tentative: 1, issue: 'cannot_evaluate' });
+  expect.soft(tentative).not.toHaveProperty('environnement', 'erreur_lancement');
+  expect(boucle.appels().filter(({ role }) => role === 'dev')).toHaveLength(1);
+}, 20_000);
+
+test('73.10 : une sortie sans tour réussi avant dix minutes reste une erreur de lancement', async () => {
+  let heure = 1_000;
+  const boucle = monter({ maintenant: () => heure, delaiDev: 15 });
+  await boucle.go();
+  heure += 10 * 60_000 - 1;
+  await boucle.envoyer(sortie);
+
+  const vue = boucle.lire();
+  expect(vue).toMatchObject({
+    phase: 'dev',
+    etapeCourante: {
+      tentative: 2,
+      acteur: { genre: 'claude' },
+      echelle: { rang: 1 },
+      echecsFond: 0,
+      echecsEnvironnement: 1,
+    },
+    changements: [],
+  });
+  expect(vue.historique.at(-1)).toMatchObject({
+    type: 'dev',
+    tentative: 1,
+    issue: 'cannot_evaluate',
+    environnement: 'erreur_lancement',
+  });
+  expect(boucle.appels().filter(({ role }) => role === 'dev')).toHaveLength(2);
+}, 20_000);
+
+test('73.10 : après modification du plan, le nouveau GO reprend le dev reporté chez Codex au même rang', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await bloquerClaude(boucle);
+  const echelle = { rang: 1, fournisseur: 'claude', modele: 'sonnet' };
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 2, acteur: { genre: 'codex' }, echelle },
+    changements: [report],
+  });
+
+  await boucle.page('plan', '\nPréciser le contenu de la note.');
+  await boucle.service.tic();
+  expect(boucle.lire()).toMatchObject({ phase: 'attente_go' });
+  await boucle.service.go(sujet);
+
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 3, acteur: { genre: 'codex' }, echelle },
+    changements: [report],
+  });
+  expect(boucle.appels().at(-1)).toMatchObject({ role: 'dev', genre: 'codex' });
+}, 20_000);
+
+test('73.10 : la disparition du fournisseur de report depuis le GO escalade fournisseur_absent', async () => {
+  const boucle = monter();
+  await boucle.go();
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 1, acteur: { genre: 'claude' } },
+  });
+  expect(boucle.installes.delete('codex')).toBe(true);
+  await bloquerClaude(boucle);
+
+  expect(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'fournisseur_absent' },
+    etapeCourante: null,
+    changements: [],
+  });
+  expect(boucle.appels().filter(({ role }) => role === 'dev')).toHaveLength(1);
 }, 20_000);
