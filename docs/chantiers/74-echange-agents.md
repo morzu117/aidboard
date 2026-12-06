@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 1, 6 décembre 2026 : les contraintes de nommage du lab (DM 117144) reprises en DM114 et DM117.** Révision 0, 6 décembre 2026. Sujet de la note d'idéation du 17 novembre (§2, §3 ter, §6.2 et §7.3), choisi par Julien le 6 décembre, après la clôture du 73. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117143). **Le plan est soumis à Julien et au lab avant tout code.** |
+| État | **Révision 2, 6 décembre 2026 : la relecture du plan par le lab (DM 117146), trois précisions en §2, DM114 et DM117, et un plafond du texte transmis en DM118. Oui de Julien sur le plan.** Révision 1, 6 décembre 2026 : les contraintes de nommage du lab (DM 117144) reprises en DM114 et DM117. Révision 0, 6 décembre 2026. Sujet de la note d'idéation du 17 novembre (§2, §3 ter, §6.2 et §7.3), choisi par Julien le 6 décembre, après la clôture du 73. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117143). **Le plan est soumis à Julien et au lab avant tout code.** |
 | Emplacement final | `docs/chantiers/74-echange-agents.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 73. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -25,7 +25,7 @@ Le relevé du code (6 décembre) montre où en est la boucle.
 - Un schéma `aid-handoff/1`, rendu par le dev et par le testeur et vérifié par le daemon, comme la revue. Un bloc invalide vaut un handoff absent.
 - Le daemon remplit lui-même ce qu'il mesure. L'agent n'écrit que ce que lui seul sait.
 - Une enveloppe `aid-passage/1`, construite par le daemon à chaque passage de main de la boucle. Elle est enregistrée avec l'étape, exposée par l'API et la CLI, puis donnée à l'agent suivant comme donnée.
-- Les noms reprennent ceux de l'obligation swarph quand ils existent. Une enveloppe d'A-I-D doit pouvoir servir un jour d'`evidence` sans traduction.
+- Les noms reprennent ceux de l'obligation swarph quand ils existent. Le **champ** `evidence` d'une enveloppe doit pouvoir servir un jour d'`evidence` d'obligation sans traduction. L'enveloppe elle-même est un objet JSON, et ne le peut pas (lab, DM 117146).
 
 **Hors-périmètre.**
 - Toute écriture sur le board ou le mesh. Tout reste local (Julien, §5).
@@ -44,7 +44,7 @@ Le relevé du code (6 décembre) montre où en est la boucle.
 - Les noms `outcome`, `evidence`, `evidence_json`, `request_id`, `verb`, `args` et `expect_*` ne sont jamais employés dans un autre sens que celui du proxy. L'enveloppe d'A-I-D n'est pas une requête du proxy, dont le haut niveau a exactement les clés `request_id`, `verb` et `args`. Elle n'emploie donc ni `verb`, ni `args`, ni `request_id`. Son identifiant est `id` et son action est `action`.
 - Les actions de la boucle ont leur propre espace, `aid.*`, pour ne jamais ressembler à un verbe du proxy (`board.*`, `mesh.*`, `memory.*`…).
 - L'identifiant `id` est un UUID canonique en minuscules. Une requête du proxy pourra ainsi un jour le reprendre comme `request_id`.
-- Les champs propres à A-I-D vont sous une clé `aid`, comme dans `aid-preuve/1`. Aucun champ d'`aid-preuve/1` n'est renommé. Un changement de forme passerait par `aid-preuve/2`.
+- Un nom qui existe dans swarph garde son sens swarph. Un nom nouveau (`tache`, `etape`, `tentative`, `tete`, `artefacts`) peut vivre au haut niveau d'`aid-passage/1`. Le contenu propre à une étape (le handoff, les verdicts, la raison d'une escalade) va sous `aid` (lab, DM 117146). Aucun champ d'`aid-preuve/1` n'est renommé. Un changement de forme passerait par `aid-preuve/2`.
 - Aucun secret ni aucune longue chaîne aléatoire dans un texte libre : le gateway masque les chaînes à haute entropie.
 - La projection d'une enveloppe vers `evidence_json` (un objet `{critère: texte}`) n'est pas faite ici, puisque rien n'est écrit sur le board.
 
@@ -107,6 +107,15 @@ Le daemon ne lit jamais ces faits dans le bloc de l'agent. Si l'agent en écrit 
 Les règles :
 - Les actions forment un vocabulaire fermé : `aid.plan.rendre`, `aid.acceptation.livrer`, `aid.acceptation.arreter`, `aid.dev.livrer`, `aid.dev.arreter`, `aid.gate.rendre`, `aid.revue.rendre`, `aid.triage.router`, `aid.merge.fusionner` et `aid.boucle.escalader`.
 - Une action inconnue ou une clé inconnue est refusé à la construction, et c'est une erreur du daemon, testée.
+- **L'`outcome` de l'enveloppe vient du daemon, jamais de la seule parole de l'agent** (lab, DM 117146) :
+  - gate : `pass` si le code de sortie vaut 0, sinon `fail` ;
+  - revue : le verdict vérifié par `revue.ts` (`pass` si tous les verdicts sont `pass` et `findings` est vide, sinon `fail`). Une revue invalide donne `cannot_evaluate` ;
+  - triage : `pass` quand il route, avec la route sous `aid` ;
+  - merge : `pass` si le merge a eu lieu, sinon `fail` ;
+  - escalade : toujours `cannot_evaluate`, avec la raison dans `aid.issue` ;
+  - plan : `pass` si la page est enregistrée, sinon `cannot_evaluate` ;
+  - dev et acceptation : l'`outcome` du handoff, seulement si les faits du daemon le confirment. Il faut un bloc valide et une tête qui a avancé depuis la tête de départ. Pour le testeur, il faut aussi les commits `Acceptation:` présents. Sinon, `cannot_evaluate`. Un `fail` déclaré avec un `arret` reste `fail`.
+- **`skipped` n'est jamais produit par la boucle.** Aucune étape de la boucle n'est facultative au sens du board. Une phase absente des réglages n'a simplement pas d'enveloppe.
 - Les types d'artefacts forment aussi un vocabulaire fermé : `page`, `commit`, `diff` (entre deux têtes), `rapport_gate` et `preuve`.
 
 ### DM118. L'agent suivant reçoit l'enveloppe
@@ -116,7 +125,7 @@ Les règles :
 - la revue reçoit celle du dev et celle du gate ;
 - le triage reçoit celle de la revue.
 
-La prose actuelle reste, pour que les consignes du rôle ne changent pas de sens. Les textes de l'agent qui entrent dans une enveloppe passent par le même filtrage que les findings aujourd'hui.
+La prose actuelle reste, pour que les consignes du rôle ne changent pas de sens. Les textes de l'agent qui entrent dans une enveloppe passent par le même filtrage que les findings aujourd'hui. Chaque texte libre **transmis** à l'agent suivant (`raisonnement`, `description`, `justification`, `question`, chaque entrée de `laisse_de_cote`) est plafonné à 4 000 caractères et tronqué avec la marque `[…tronqué]`. Ce plafond est distinct des 256 Kio du bloc, et l'enveloppe enregistrée garde le texte entier (lab, DM 117146).
 
 ### DM119. L'API et la CLI
 
@@ -153,7 +162,7 @@ Le daemon construit et enregistre l'enveloppe de chaque étape. `messageEtape` l
 
 ### 74.5 L'API, la CLI et les e2e (DM119)
 
-L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des verbes et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
+L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des actions et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
 
 ## 5. Réponses de Julien (6 décembre)
 
