@@ -194,6 +194,8 @@ _Révision._ Le dev s'est arrêté deux fois sur une contradiction, tranchée pa
 
 _Correction._ DM122 : la revue ne reçoit plus le `raisonnement` du dev. Un testeur ajoute le cas, puis un dev retire le champ.
 
+_Révision._ Deux cas DM122 et une ligne alignée dans le test 74.4. Le retrait se fait dans `textePassage` (`messages.ts`), pour la seule revue et la seule enveloppe du dev. Le fichier donne 21 réussites, et le gate du dev 5 916 réussites sans autre échec que les deux connus de son bac.
+
 ### 74.5 L'API, la CLI et les e2e (DM119)
 
 L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des actions et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
