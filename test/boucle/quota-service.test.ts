@@ -503,7 +503,7 @@ test('une revue à fournisseur unique peut se reporter vers une voix indépendan
         type: 'revue',
         tentative: 1,
         revueFournisseurUnique: true,
-        acteur: { genre: 'claude' },
+        acteur: expect.objectContaining({ genre: 'claude' }),
       }),
     ]),
     changements: [unique, { ...report, etape: 'revue' }],

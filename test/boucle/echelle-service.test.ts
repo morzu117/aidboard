@@ -235,7 +235,8 @@ test.each(['dev', 'acceptation'] as const)(
         expect.objectContaining({
           type: etape,
           tentative: avant.tentative,
-          issue: 'erreur_lancement',
+          issue: 'cannot_evaluate',
+          environnement: 'erreur_lancement',
         }),
       ]),
       changements: [],
@@ -329,6 +330,9 @@ test('une sortie par signal relance le dev au même échelon, puis escalade avec
   await boucle.gate('fail');
   const sortie = { type: 'exit', code: null, signal: 'SIGTERM' } as const;
   await boucle.envoyer(sortie);
+  const tentative = boucle.lire().historique.findLast(({ type }) => type === 'dev');
+  expect(tentative).toHaveProperty('issue', 'cannot_evaluate');
+  expect(tentative).not.toHaveProperty('environnement');
   expect(boucle.lire()).toMatchObject({
     phase: 'dev',
     etapeCourante: { echelle: { rang: 1 }, echecsFond: 1, echecsEnvironnement: 1 },
@@ -372,12 +376,17 @@ test('la revue change de fournisseur après la montée et le modèle servi reste
       expect.objectContaining({
         type: 'plan',
         echelle: null,
-        acteur: { genre: 'claude', modele: 'modele-annonce', role: 'plan', sessionId: 'agent-1' },
+        acteur: expect.objectContaining({
+          genre: 'claude',
+          modele: 'modele-annonce',
+          role: 'plan',
+          sessionId: 'agent-1',
+        }),
       }),
       expect.objectContaining({
         type: 'dev',
         issue: 'pass',
-        echelle: { rang: 2, fournisseur: 'codex', modele: null },
+        echelle: expect.objectContaining({ rang: 2, fournisseur: 'codex', modele: null }),
         modeleServi: 'codex-modele-servi',
         acteur: expect.objectContaining({ genre: 'codex', modele: 'codex-modele-servi' }),
       }),
@@ -580,7 +589,7 @@ async function verifierRefusDev(
     type: 'dev',
     tentative,
     issue: 'fail',
-    refus: { raison, fichier },
+    refus: expect.objectContaining({ raison, fichier }),
   });
   expect(vue.historique).toContainEqual(refus);
 
