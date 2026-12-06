@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import type { ResultatGate } from '../../src/daemon/boucle/gate.js';
+import * as moduleService from '../../src/daemon/boucle/service.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { openDb } from '../../src/daemon/db.js';
 import { EventStore } from '../../src/daemon/events/store.js';
@@ -18,6 +19,7 @@ const sujet = 'tp_1';
 type Fournisseur = 'claude' | 'codex';
 type Agents = NonNullable<ConstructorParameters<typeof ServiceBoucle>[0]['agents']>;
 type Evenement = Parameters<ServiceBoucle['traiterEvenementAgent']>[1];
+type QuotaSansFenetre = Omit<Extract<Evenement, { type: 'quota' }>, 'kind'>;
 type ReleveCodex = { type: 'quota_compte'; usedPercent: number };
 type FinEnErreur = { type: 'turn_end'; ok: false; error?: string };
 let dossier: string;
@@ -112,7 +114,7 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: ${delaiDe
   });
   service = boucle;
   const lire = () => boucle.lire(sujet);
-  const envoyer = (evenement: Evenement | ReleveCodex | FinEnErreur) => {
+  const envoyer = (evenement: Evenement | ReleveCodex | FinEnErreur | QuotaSansFenetre) => {
     const vue = lire();
     expect(vue, `Une étape agent doit recevoir ${evenement.type}`).toMatchObject({
       etapeCourante: { agentId: expect.any(String) },
@@ -726,12 +728,59 @@ test.each([
   20_000,
 );
 
-test('73.10 : une sortie sans tour réussi après dix minutes suit le chemin de l’agent perdu', async () => {
+test.each([
+  ['absent', { type: 'quota', statut: 'allowed', resetsAt: null }],
+  ['inconnu', { type: 'quota', statut: 'allowed', kind: 'fenetre_inconnue', resetsAt: null }],
+] as const)(
+  '73.10 : un allowed au type de fenêtre %s conserve le refus five_hour',
+  async (_cas, autorisation) => {
+    const boucle = monter();
+    await boucle.go();
+    await boucle.envoyer(rejet);
+    await boucle.envoyer(autorisation);
+    await boucle.envoyer(sortie);
+
+    expect(boucle.lire()).toMatchObject({
+      phase: 'dev',
+      etapeCourante: {
+        tentative: 2,
+        acteur: { genre: 'codex' },
+        echelle: { rang: 1 },
+        echecsFond: 0,
+        echecsEnvironnement: 1,
+      },
+      changements: [report],
+    });
+    expect(boucle.appels().at(-1)).toMatchObject({ role: 'dev', genre: 'codex' });
+  },
+  20_000,
+);
+
+async function sortirPresDuSeuil(ecartMs: number) {
   let heure = 1_000;
+  let monotone = 1_000;
   const boucle = monter({ maintenant: () => heure, delaiDev: 15 });
-  await boucle.go();
-  heure += 10 * 60_000 + 1;
+  // L'import du module laisse Vitest exécuter les autres scénarios si l'export manque.
+  const seuil: unknown = Reflect.get(moduleService, 'SEUIL_SORTIE_PRECOCE_MS');
+  expect(typeof seuil, 'ServiceBoucle doit exporter SEUIL_SORTIE_PRECOCE_MS').toBe('number');
+  if (typeof seuil !== 'number') throw new Error('Seuil de sortie précoce absent');
+  expect(seuil / 60_000).toBe(10);
+  vi.spyOn(performance, 'now').mockImplementation(() => monotone);
+  await boucle.service.lancer(sujet);
+  await boucle.finirPlan();
+
+  // L'attente du GO ne compte pas dans la durée de la tentative dev.
+  monotone += 5_000;
+  await boucle.service.go(sujet);
+  monotone += seuil + ecartMs;
+  // L'horloge civile et l'horloge monotone donnent des durées de part et d'autre du seuil.
+  heure += seuil - ecartMs;
   await boucle.envoyer(sortie);
+  return boucle;
+}
+
+test('73.10 : une sortie sans tour réussi après dix minutes suit le chemin de l’agent perdu', async () => {
+  const boucle = await sortirPresDuSeuil(1_000);
 
   const vue = boucle.lire();
   expect.soft(vue).toMatchObject({
@@ -747,11 +796,7 @@ test('73.10 : une sortie sans tour réussi après dix minutes suit le chemin de 
 }, 20_000);
 
 test('73.10 : une sortie sans tour réussi avant dix minutes reste une erreur de lancement', async () => {
-  let heure = 1_000;
-  const boucle = monter({ maintenant: () => heure, delaiDev: 15 });
-  await boucle.go();
-  heure += 10 * 60_000 - 1;
-  await boucle.envoyer(sortie);
+  const boucle = await sortirPresDuSeuil(-1_000);
 
   const vue = boucle.lire();
   expect(vue).toMatchObject({
@@ -815,4 +860,58 @@ test('73.10 : la disparition du fournisseur de report depuis le GO escalade four
     changements: [],
   });
   expect(boucle.appels().filter(({ role }) => role === 'dev')).toHaveLength(1);
+}, 20_000);
+
+test('73.10 : au re-GO, la disparition de Codex après un report escalade fournisseur_absent', async () => {
+  const boucle = monter();
+  await boucle.go();
+  await bloquerClaude(boucle);
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 2, acteur: { genre: 'codex' } },
+    changements: [report],
+  });
+
+  expect(boucle.installes.delete('codex')).toBe(true);
+  await boucle.page('plan', '\nPréciser le contenu de la note.');
+  await boucle.service.tic();
+  expect(boucle.lire()).toMatchObject({ phase: 'attente_go' });
+  await boucle.service.go(sujet);
+
+  expect.soft(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'fournisseur_absent' },
+    etapeCourante: null,
+    changements: [report],
+  });
+  expect(
+    boucle
+      .appels()
+      .filter(({ role }) => role === 'dev')
+      .map(({ genre }) => genre),
+  ).toEqual(['claude', 'codex']);
+}, 20_000);
+
+test('73.10 : un fournisseur apparu après le GO ne sert jamais de report sur quota', async () => {
+  const boucle = monter({ presents: ['claude'] });
+  await boucle.go();
+  expect(boucle.lire()).toMatchObject({
+    phase: 'dev',
+    etapeCourante: { tentative: 1, acteur: { genre: 'claude' } },
+  });
+  boucle.installes.add('codex');
+  await bloquerClaude(boucle);
+
+  expect.soft(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    etapeCourante: null,
+    changements: [],
+  });
+  expect(
+    boucle
+      .appels()
+      .filter(({ role }) => role === 'dev')
+      .map(({ genre }) => genre),
+  ).toEqual(['claude']);
 }, 20_000);
