@@ -155,6 +155,8 @@ Deux modules partagés : `src/shared/aid-handoff.ts` et `src/shared/aid-passage.
 
 _Acceptation._ Un testeur Codex a écrit 76 cas dans `test/shared/aid-handoff.test.ts` et `aid-passage.test.ts`. Ils fixent `lireHandoff(page)`, `construirePassage(donnees)` et `lirePassage(texte)`, qui rendent `{ ok: true, … } | { ok: false, raison }`. Chaque refus de DM115 et DM117 a son cas : clés de fait réservées au daemon, frontière de 256 Kio, clés interdites à chaque niveau, les dix actions `aid.*`, UUID canonique, `evidence` à 4 000 et 4 001 caractères, jetons `built-head=` et `validated-head=`. Les tests sont rouges à l'import sur la base.
 
+_Révision._ Le code (`src/shared/aid-handoff.ts`, `aid-passage.ts`) a été écrit par un dev Codex sans toucher aux tests. Les 76 cas passent.
+
 ### 74.3 Le handoff du dev et du testeur dans la boucle (DM115, DM116)
 
 - `artefactPresent` exige un bloc valide pour le dev et pour le testeur lancés par la boucle.
@@ -168,6 +170,8 @@ _Acceptation._ Un testeur Codex a écrit 14 cas dans `test/boucle/handoff-servic
 - `issue` suit la règle de DM117 ;
 - un arrêt `test_faux` ou `conception` passe au triage, qui l'inscrit et le route vers l'humain, comme une catégorie de finding de conception.
 
+_Révision._ Le dev a été relu et commité (416975e). Le gate a donné 5 889 réussites. Le seul échec, `relecture-service` (« réglages git neutralisés »), était un délai : il se reproduit sur main sous la même charge, autour de 6 s. Les e2e ont donné 208/208.
+
 ### 74.4 L'enveloppe à chaque passage (DM117, DM118)
 
 Le daemon construit et enregistre l'enveloppe de chaque étape. `messageEtape` la transmet à l'agent suivant.
@@ -180,6 +184,8 @@ _Acceptation._ Un testeur Codex a écrit 18 cas dans `test/boucle/passage-servic
 - Le plafond de 4 000 caractères est vérifié sur chaque texte libre transmis.
 - Une boucle ancienne se relit sans enveloppe.
 
+_Révision._ Le dev s'est arrêté deux fois sur une contradiction, tranchée par DM121 puis DM118. Un testeur a aligné les tests à chaque fois. Les 24 cas des tests de passage et de service passent. Le texte libre transmis est plafonné et balisé comme donnée, mais pas filtré : comme pour les remarques de la revue, il passe tel quel à l'agent suivant.
+
 ### 74.5 L'API, la CLI et les e2e (DM119)
 
 L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des actions et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
@@ -190,6 +196,8 @@ _Acceptation._ Un testeur Codex a écrit :
 - deux e2e dans `e2e/boucle-passages.spec.ts`, avec le vrai daemon, bwrap et les clics sur Boucle, Lancer et GO. L'un mène la boucle nominale jusqu'au merge et relit les blocs reçus par le dev et par la revue. L'autre mène un handoff invalide jusqu'à l'escalade `ambiguity`.
 
 Une seule ligne existante a changé (`routes.test.ts`). Le faux agent de scénario ne reçoit que des ajouts.
+
+_Révision._ Sur la tête 7159428, le gate donne 5 916 réussites et 51 ignorés, sans échec. Les e2e donnent 210/210. Chaque escalade mémorise sa position. Pour une escalade enregistrée sans position, l'ordre est reconstitué depuis les attentes. Aucune version publiée ne contient le 74.4, donc ce cas ne se présente pas.
 
 ## 5. Réponses de Julien (6 décembre)
 
