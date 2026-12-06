@@ -1150,6 +1150,15 @@ export class ServiceBoucle {
   ) {
     const etape = boucle.etat.etapes.at(-1);
     const agentActif = etape?.issue === null ? etape.agentId : null;
+    const report = etape?.fournisseurReport;
+    if (
+      raison === 'fournisseur_absent' &&
+      etape &&
+      report &&
+      (!this.agentDisponible(report) ||
+        (boucle.etat.fournisseursAuGo && !boucle.etat.fournisseursAuGo.includes(report)))
+    )
+      etape.reportAbsent = true;
     if (etape?.issue === null) {
       etape.issue = 'cannot_evaluate';
       etape.fin = this.maintenant();
@@ -1274,7 +1283,7 @@ export class ServiceBoucle {
       etat.changements?.some(
         ({ etape: type, raison }) => type === etape.type && raison === 'quota',
       ) ||
-      (etape.type === 'revue' && autre === this.dernierDev(etat)?.acteur?.genre)
+      etape.type === 'revue'
     )
       return 'quota';
     return autre;
@@ -1343,11 +1352,6 @@ export class ServiceBoucle {
               (boucle.etat.fournisseursAuGo && !boucle.etat.fournisseursAuGo.includes(fournisseur))
             )
               return await this.escalader(boucle, 'fournisseur_absent');
-            if (action.etape === 'revue') {
-              if (fournisseur === this.dernierDev(boucle.etat)?.acteur?.genre)
-                return await this.escalader(boucle, 'quota');
-              boucle.etat.revueFournisseurUnique = false;
-            }
           } else if (action.etape === 'dev' || action.etape === 'acceptation') {
             const choix = this.choisirEchelon(
               boucle.etat,

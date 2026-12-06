@@ -27,7 +27,13 @@ export interface EchelonEffectif {
 
 export interface ChangementBoucle {
   etape: EtapeAgent;
-  raison: 'echelle' | 'agent_absent' | 'revue_independante' | 'quota' | 'fournisseur_unique';
+  raison:
+    | 'echelle'
+    | 'agent_absent'
+    | 'revue_independante'
+    | 'quota'
+    | 'fournisseur_unique'
+    | 'fournisseur_absent';
   fournisseur: GenreAgent;
   rang?: number;
   modele?: string | null;
@@ -84,6 +90,7 @@ export interface Tentative {
   fenetresQuotaRefusees?: (string | null)[];
   quotaCompteEpuise?: boolean;
   fournisseurReport?: GenreAgent;
+  reportAbsent?: true;
   tourReussi?: true;
   environnement?: 'erreur_lancement';
   revueFournisseurUnique?: true;
@@ -213,6 +220,8 @@ export function transition(
 
   function lancer(phase: Etape, etatDepart = etat, reprendreReport = false): ResultatTransition {
     const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+    const reportAbandonne =
+      reprendreReport && precedente?.reportAbsent ? precedente.fournisseurReport : undefined;
     const tentative = (precedente?.tentative ?? 0) + 1;
     const action: ActionBoucle =
       phase === 'gate' ? { type: 'lancer_gate' } : { type: 'lancer_etape', etape: phase };
@@ -220,6 +229,13 @@ export function transition(
       etat: {
         ...etatDepart,
         phase,
+        ...(phase !== 'gate' &&
+          reportAbandonne && {
+            changements: [
+              ...(etatDepart.changements ?? []),
+              { etape: phase, raison: 'fournisseur_absent', fournisseur: reportAbandonne },
+            ],
+          }),
         etapes: [
           ...etatDepart.etapes,
           {
@@ -235,6 +251,7 @@ export function transition(
               echecsFond: precedente?.echecsFond ?? 0,
               echecsEnvironnement: precedente?.echecsEnvironnement ?? 0,
               ...(reprendreReport &&
+                !reportAbandonne &&
                 precedente?.fournisseurReport && {
                   fournisseurReport: precedente.fournisseurReport,
                 }),
@@ -517,7 +534,7 @@ export function transition(
           { ...etat, etapes: clore('delai_depasse') },
           reportQuota ? arreter() : [],
         );
-      if (!reportQuota && !tentative.tourReussi && evenement.sortieTardive)
+      if (!reportQuota && !evenement.signal && !tentative.tourReussi && evenement.sortieTardive)
         return transitions.etape_perdue();
       const erreurLancement = !reportQuota && !evenement.signal && !tentative.tourReussi;
       if (reportQuota || evenement.signal || erreurLancement) {
