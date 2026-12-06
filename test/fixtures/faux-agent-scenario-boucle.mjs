@@ -68,6 +68,12 @@ async function jouer(texte) {
     journal(role, 'lancement');
   }
   journal(role, 'tour');
+  if (mode.startsWith('passages-') && (role === 'dev' || role === 'review')) {
+    appendFileSync(
+      join(process.env.HOME, '.cache', 'messages-passages.jsonl'),
+      JSON.stringify({ role, texte }) + '\n',
+    );
+  }
 
   switch (role) {
     case 'plan':
@@ -101,9 +107,16 @@ async function jouer(texte) {
         return 'Enfant terminé.';
       }
       const redev = existsSync('note.txt');
+      if (mode === 'passages-handoff-invalide' && redev) return 'Dev terminé.';
       writeFileSync(redev ? 'precision.txt' : 'note.txt', 'Note vérifiée.\n');
       git('add', redev ? 'precision.txt' : 'note.txt');
       git('commit', '-qm', redev ? 'Préciser la note' : 'Écrire la note');
+      if (mode === 'passages-handoff-invalide') {
+        // Un compte rendu existe, mais son raisonnement doit être une chaîne.
+        await ecrireHandoff('dev-handoff', 42);
+        journal(role, 'handoff-invalide-ecrit');
+        return 'Dev terminé.';
+      }
       await ecrireHandoff('dev-handoff', 'La note a été écrite et commitée.');
       if (mode === 'nominal') {
         while (!existsSync(join(dossier, 'fin-dev'))) await attendre(25);
