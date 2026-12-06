@@ -406,8 +406,8 @@ test('au-delà du plafond déjà consommé par un signal, le quota ne lance aucu
 }, 20_000);
 
 test.each([
-  ['aucun fournisseur', 'revue_sans_fournisseur', []],
-  ['le dernier dev seulement', 'quota', ['codex']],
+  ['aucun fournisseur', 'fournisseur_absent', []],
+  ['le dernier dev seulement', 'fournisseur_absent', ['codex']],
   ['les deux fournisseurs', 'quota', ['claude', 'codex']],
 ] as const)(
   'la revue bloquée après un report du dev ne retourne pas chez son auteur (%s)',
@@ -475,7 +475,7 @@ test.each([
   20_000,
 );
 
-test('une revue à fournisseur unique peut se reporter vers une voix indépendante devenue disponible', async () => {
+test('une revue à fournisseur unique ne se reporte pas vers un fournisseur apparu après le GO', async () => {
   const boucle = monter({ presents: ['claude'] });
   await boucle.go();
   await boucle.gate('pass');
@@ -493,16 +493,10 @@ test('une revue à fournisseur unique peut se reporter vers une voix indépendan
   const depot = boucle.appels().at(-1)?.depot;
   boucle.installes.add('codex');
   await bloquerClaude(boucle);
-  expect(boucle.lire()).toMatchObject({
-    phase: 'revue',
-    revueFournisseurUnique: false,
-    etapeCourante: {
-      tentative: 2,
-      acteur: { genre: 'codex' },
-      echelle: null,
-      echecsEnvironnement: 1,
-      echecsFond: 0,
-    },
+  expect.soft(boucle.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    etapeCourante: null,
     historique: expect.arrayContaining([
       expect.objectContaining({
         type: 'revue',
@@ -511,9 +505,14 @@ test('une revue à fournisseur unique peut se reporter vers une voix indépendan
         acteur: expect.objectContaining({ genre: 'claude' }),
       }),
     ]),
-    changements: [unique, { ...report, etape: 'revue' }],
+    changements: [unique],
   });
-  expect.soft(boucle.lire().etapeCourante).not.toHaveProperty('revueFournisseurUnique', true);
+  expect(
+    boucle
+      .appels()
+      .filter(({ role }) => role === 'review')
+      .map(({ genre }) => genre),
+  ).toEqual(['claude']);
   expect(boucle.appels().at(-1)).toMatchObject({ role: 'review', depot });
   expect(boucle.consignes().at(-1)).toBe(consigne);
 }, 20_000);
