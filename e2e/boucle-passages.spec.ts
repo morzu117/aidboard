@@ -248,8 +248,17 @@ test('la boucle fusionnée expose les passages et transmet les enveloppes aux ag
   const [, acceptation, dev, gate] = etapes;
   const recus = messages();
   expect(passagesRecus(recus, 'dev')).toEqual([acceptation]);
-  expect(passagesRecus(recus, 'review')).toEqual([dev, gate]);
+  expect(passagesRecus(recus, 'review')).toEqual([
+    JSON.parse(
+      JSON.stringify(dev, (cle, valeur: unknown) => (cle === 'raisonnement' ? undefined : valeur)),
+    ),
+    gate,
+  ]);
   expect.soft(vue.passages).toEqual(etapes);
+  expect(vue.passages.find(({ etape }) => etape === 'dev')).toHaveProperty(
+    'aid.handoff.agent.raisonnement',
+    expect.any(String),
+  );
   const liste = await lireCli();
   expect(liste).toEqual(etapes);
 });
