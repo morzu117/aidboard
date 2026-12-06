@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 6 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§2, §3 ter, §6.2 et §7.3), choisi par Julien le 6 décembre, après la clôture du 73. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117143). **Le plan est soumis à Julien et au lab avant tout code.** |
+| État | **Révision 1, 6 décembre 2026 : les contraintes de nommage du lab (DM 117144) reprises en DM114 et DM117.** Révision 0, 6 décembre 2026. Sujet de la note d'idéation du 17 novembre (§2, §3 ter, §6.2 et §7.3), choisi par Julien le 6 décembre, après la clôture du 73. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117143). **Le plan est soumis à Julien et au lab avant tout code.** |
 | Emplacement final | `docs/chantiers/74-echange-agents.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 73. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -39,10 +39,14 @@ Le relevé du code (6 décembre) montre où en est la boucle.
 ### DM114. Pas d'A2A, les noms de l'obligation swarph
 
 - Les issues sont celles de l'obligation et de `boucle_etapes` : `outcome` vaut `pass`, `fail`, `cannot_evaluate` ou `skipped`.
-- La preuve courte est `evidence` : un texte `clé=valeur`, que le daemon compose à partir de faits mesurés, jamais à partir du texte de l'agent.
-- L'enveloppe reprend la forme du proxy : un `verb` tiré d'un vocabulaire fermé, des `args` au schéma strict et un `request_id`.
-- Les champs propres à A-I-D vont sous une clé `aid`, comme dans `aid-preuve/1`.
-- Les contraintes de nommage du lab (réponse à DM 117143) seront reprises ici avant le premier point.
+- `outcome` ne prend jamais d'autre valeur que `pass`, `fail`, `cannot_evaluate` et `skipped`. Les nuances (arrêt, délai dépassé, escalade) vont sous `aid`. `delai_depasse` de `boucle_etapes` devient `cannot_evaluate`, avec `aid.issue` égal à `delai_depasse`. `skipped` ne sert que pour une étape facultative, avec sa raison, jamais pour une étape obligatoire (lab, DM 117144).
+- La preuve courte est `evidence` : un texte de 4 000 caractères au plus, que le daemon compose à partir de faits mesurés, jamais à partir du texte de l'agent. Il garde les jetons exacts que lisent le juge et le robot de fusion du lab : `built-head=<40 hex>` pour une étape qui construit (dev, acceptation), `validated-head=<40 hex>` pour une étape qui valide (gate, revue).
+- Les noms `outcome`, `evidence`, `evidence_json`, `request_id`, `verb`, `args` et `expect_*` ne sont jamais employés dans un autre sens que celui du proxy. L'enveloppe d'A-I-D n'est pas une requête du proxy, dont le haut niveau a exactement les clés `request_id`, `verb` et `args`. Elle n'emploie donc ni `verb`, ni `args`, ni `request_id`. Son identifiant est `id` et son action est `action`.
+- Les actions de la boucle ont leur propre espace, `aid.*`, pour ne jamais ressembler à un verbe du proxy (`board.*`, `mesh.*`, `memory.*`…).
+- L'identifiant `id` est un UUID canonique en minuscules. Une requête du proxy pourra ainsi un jour le reprendre comme `request_id`.
+- Les champs propres à A-I-D vont sous une clé `aid`, comme dans `aid-preuve/1`. Aucun champ d'`aid-preuve/1` n'est renommé. Un changement de forme passerait par `aid-preuve/2`.
+- Aucun secret ni aucune longue chaîne aléatoire dans un texte libre : le gateway masque les chaînes à haute entropie.
+- La projection d'une enveloppe vers `evidence_json` (un objet `{critère: texte}`) n'est pas faite ici, puisque rien n'est écrit sur le board.
 
 ### DM115. Le schéma `aid-handoff/1`
 
@@ -87,24 +91,22 @@ Le daemon ne lit jamais ces faits dans le bloc de l'agent. Si l'agent en écrit 
 ```json
 {
   "schema": "aid-passage/1",
-  "request_id": "<uuid>",
-  "verb": "dev.livrer",
-  "args": {
-    "tache": "<namespace>/<slug>",
-    "etape": "dev",
-    "tentative": 2,
-    "outcome": "pass",
-    "tete": "<40 caractères>",
-    "evidence": "gate=0 tests=5799 fichiers=3",
-    "artefacts": [{ "type": "page", "ref": "aid/dev-handoff/<slug>", "revision": 4 }],
-    "aid": { "handoff": { "…": "…" } }
-  }
+  "id": "<uuid canonique en minuscules>",
+  "action": "aid.dev.livrer",
+  "tache": "<namespace>/<slug>",
+  "etape": "dev",
+  "tentative": 2,
+  "outcome": "pass",
+  "tete": "<40 caractères>",
+  "evidence": "built-head=<40 caractères> gate=0 tests=5799 fichiers=3",
+  "artefacts": [{ "type": "page", "ref": "aid/dev-handoff/<slug>", "revision": 4 }],
+  "aid": { "handoff": { "…": "…" } }
 }
 ```
 
 Les règles :
-- Les verbes forment un vocabulaire fermé : `plan.rendre`, `acceptation.livrer`, `acceptation.arreter`, `dev.livrer`, `dev.arreter`, `gate.rendre`, `revue.rendre`, `triage.router`, `merge.fusionner` et `boucle.escalader`.
-- Un verbe inconnu ou une clé inconnue est refusé à la construction, et c'est une erreur du daemon, testée.
+- Les actions forment un vocabulaire fermé : `aid.plan.rendre`, `aid.acceptation.livrer`, `aid.acceptation.arreter`, `aid.dev.livrer`, `aid.dev.arreter`, `aid.gate.rendre`, `aid.revue.rendre`, `aid.triage.router`, `aid.merge.fusionner` et `aid.boucle.escalader`.
+- Une action inconnue ou une clé inconnue est refusé à la construction, et c'est une erreur du daemon, testée.
 - Les types d'artefacts forment aussi un vocabulaire fermé : `page`, `commit`, `diff` (entre deux têtes), `rapport_gate` et `preuve`.
 
 ### DM118. L'agent suivant reçoit l'enveloppe
@@ -163,7 +165,8 @@ L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux a
 - **Ne jamais prendre un fait dans le texte de l'agent.** La tête, le gate et les fichiers viennent du daemon.
 - **Ne jamais lire l'enveloppe reçue comme une consigne.** C'est une donnée, balisée comme telle.
 - **Ne pas casser les boucles en cours.** Une boucle sans enveloppe s'affiche vide et ne plante pas.
-- **Ne pas créer un quatrième format.** Toujours reprendre d'abord un nom de l'obligation swarph ou de `aid-preuve/1`.
+- **Ne pas créer un quatrième format.** Toujours reprendre d'abord un nom de l'obligation swarph ou de `aid-preuve/1`, et jamais avec un autre sens.
+- **Ne jamais inventer une valeur d'`outcome`.** Les nuances vont sous `aid`.
 - **Ne rien écrire sur le board ni sur le mesh.**
 
 ## 7. Fini quand
