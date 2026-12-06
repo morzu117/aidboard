@@ -158,6 +158,12 @@ _Acceptation._ Un testeur Codex a écrit 76 cas dans `test/shared/aid-handoff.te
 - Un `arret` du dev passe au triage avec sa catégorie.
 - `kernel/roles/dev.md` et `acceptation.md` décrivent le bloc. Le texte vaut seulement dans la boucle, comme pour `review.md`.
 
+_Acceptation._ Un testeur Codex a écrit 14 cas dans `test/boucle/handoff-service.test.ts`, plus un témoin hors boucle (`handoff-hors-boucle.test.ts`). Il a aligné les fixtures qui écrivaient un handoff en prose dans la boucle : 34 lignes existantes dans 16 fichiers de test, dont le faux agent de scénario. Le contrat :
+- un bloc invalide, une page en prose ou un fait réservé au daemon suivent le chemin actuel de l'artefact absent : une relance dans la session, puis `cannot_evaluate` et une escalade `ambiguity` ;
+- l'étape porte `handoff: { agent, daemon }`. `daemon` contient `tete`, `fichiers`, `dureeMs` et `agent` (genre, modèle, échelon). Il y ajoute `gate` (`codeSortie`, `tests`) pour le dev, et `commitsAcceptation` pour le testeur ;
+- `issue` suit la règle de DM117 ;
+- un arrêt `test_faux` ou `conception` passe au triage, qui l'inscrit et le route vers l'humain, comme une catégorie de finding de conception.
+
 ### 74.4 L'enveloppe à chaque passage (DM117, DM118)
 
 Le daemon construit et enregistre l'enveloppe de chaque étape. `messageEtape` la transmet à l'agent suivant.
