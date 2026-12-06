@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import { lireDerniere } from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
 import { creerActionsConfirmation } from '../../src/daemon/confirmations/actions.js';
@@ -239,6 +240,15 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 } }
     lire,
     finir,
     page,
+    modifierPlan: async (texte: string) => {
+      const precedente = page('plan')!;
+      await memoire.put(
+        `${namespace}/plan/${slug}`,
+        texte,
+        { kind: 'replace', expectedRevision: precedente.revision },
+        { author: 'test' },
+      );
+    },
     rendreHandoff,
     tete,
     etapes,
@@ -333,6 +343,19 @@ function passage(montage: Montage, type: AidPassage['etape'], tentative = 1) {
     .find((etape) => etape.type === type && etape.tentative === tentative);
   const enveloppe = valider(etape?.passage, `Passage persisté de ${type}, tentative ${tentative}`);
   expect(enveloppe).toMatchObject({ etape: type, tentative });
+  return enveloppe;
+}
+
+function passagesEscalade(montage: Montage) {
+  const etat = lireDerniere(montage.db, sujet)?.etat;
+  return (etat as { passagesEscalade?: unknown[] } | undefined)?.passagesEscalade;
+}
+
+function premiereEscalade(montage: Montage) {
+  const passages = passagesEscalade(montage);
+  expect(passages).toHaveLength(1);
+  const enveloppe = valider(passages?.[0], 'Premier passage d’escalade persisté');
+  expect(enveloppe).toMatchObject({ etape: 'escalade', tentative: 1 });
   return enveloppe;
 }
 
@@ -445,7 +468,7 @@ test('74.4 : le merge refusé rend fail et l’escalade porte le motif du daemon
     action: 'aid.merge.fusionner',
     outcome: 'fail',
   });
-  expect(passage(montage, 'escalade')).toMatchObject({
+  expect(premiereEscalade(montage)).toMatchObject({
     action: 'aid.boucle.escalader',
     outcome: 'cannot_evaluate',
     aid: { issue: 'merge_refuse' },
@@ -531,7 +554,7 @@ test.each(['dev', 'acceptation'] as const)(
         aid: { route: 'humain' },
       });
     }
-    expect(passage(montage, 'escalade')).toMatchObject({
+    expect(premiereEscalade(montage)).toMatchObject({
       action: 'aid.boucle.escalader',
       outcome: 'cannot_evaluate',
       aid: { issue: 'finding' },
@@ -539,6 +562,44 @@ test.each(['dev', 'acceptation'] as const)(
   },
   20_000,
 );
+
+test('74.4 : deux escalades séparées par un re-GO restent dans l’ordre', async () => {
+  const montage = monter();
+  const arret = {
+    ...recette,
+    outcome: 'fail',
+    arret: { categorie: 'conception', question: 'Quel comportement vérifier ?' },
+  };
+  await montage.go();
+  await montage.rendreHandoff('acceptation', arret);
+  await montage.finir();
+  expect(montage.lire().phase).toBe('escalade');
+  const premier = passagesEscalade(montage)?.[0];
+  expect.soft(premier).toBeDefined();
+
+  await montage.modifierPlan(`${plan}\nPréciser le contenu de la note.`);
+  await montage.service.tic();
+  expect(montage.lire().phase).toBe('attente_go');
+  await montage.service.go(sujet);
+  expect(montage.lire().phase).toBe('acceptation');
+  expect.soft(passagesEscalade(montage)).toEqual([premier]);
+
+  await montage.rendreHandoff('acceptation', arret);
+  await montage.finir();
+  expect(montage.lire().phase).toBe('escalade');
+  const passages = passagesEscalade(montage);
+  expect(passages).toHaveLength(2);
+  expect(passages?.[0]).toEqual(premier);
+  const premiere = valider(premier, 'Escalade avant le re-GO');
+  const seconde = valider(passages?.[1], 'Escalade après le re-GO');
+  expect(seconde.id).not.toBe(premiere.id);
+  expect(seconde).toMatchObject({
+    action: 'aid.boucle.escalader',
+    etape: 'escalade',
+    outcome: 'cannot_evaluate',
+    aid: { issue: 'finding' },
+  });
+}, 20_000);
 
 test.each([
   ['fail', 'fail'],
