@@ -118,6 +118,10 @@ Les règles :
 - **`skipped` n'est jamais produit par la boucle.** Aucune étape de la boucle n'est facultative au sens du board. Une phase absente des réglages n'a simplement pas d'enveloppe.
 - Les types d'artefacts forment aussi un vocabulaire fermé : `page`, `commit`, `diff` (entre deux têtes), `rapport_gate` et `preuve`.
 
+### DM121. Où vit l'enveloppe d'une escalade
+
+Une escalade n'est pas une étape : la contrainte CHECK de la migration 041 refuse le type `escalade` dans `boucle_etapes`. Aucune migration n'est ajoutée pour cela. L'enveloppe `aid.boucle.escalader` est ajoutée à une liste `passagesEscalade` de l'état de la boucle, dans l'ordre, et n'est jamais effacée par un re-GO. L'étape qui a mené à l'escalade garde sa propre enveloppe, si elle en a une. L'API et la CLI (DM119) fusionnent les deux sources par ordre chronologique.
+
 ### DM118. L'agent suivant reçoit l'enveloppe
 
 `messageEtape` ajoute, après le plan, l'enveloppe du dernier passage utile, dans un bloc balisé `aid-passage/1` et présenté comme donnée, pas comme consigne :
