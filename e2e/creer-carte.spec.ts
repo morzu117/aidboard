@@ -4,9 +4,10 @@ import type { Server } from 'node:https';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { expect, test } from './test.js';
+import { EN_TETE_COCKPIT } from '../src/shared/cockpit.js';
 import { appairerHost, demarrerHost, ORIGINE_APPAREIL } from './host-helpers.js';
 import { fermerContextes, node } from './helpers.js';
 import { capturerBoutons } from './captures-boutons.js';
@@ -59,40 +60,8 @@ for (const doublon of [false, true]) {
       let relais: ChildProcess | undefined;
       const dossier = mkdtempSync(join(tmpdir(), 'aid-e2e-creer-carte-'));
       const socket = join(dossier, 'proxy.sock');
-      const swairm = join(dossier, 'swairm.mjs');
       const ligneSwairm = 'Swairm: owner-a/depot-a#sans';
       const titre = 'Sujet sans carte';
-      const date = '2026-11-15T10:00:00Z';
-      writeFileSync(
-        swairm,
-        `#!${process.execPath}
-if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(['status', '--json'])) process.exit(2);
-process.stdout.write(${JSON.stringify(
-          JSON.stringify({
-            format: 'swairm-status/1',
-            projets: [
-              {
-                projet: 'owner-a/depot-a',
-                sujets: [
-                  {
-                    id: 'sans',
-                    titre,
-                    etat: 'planned',
-                    colonne: 'travail',
-                    en_pause: false,
-                    pas: { total: 1, par_etat: { todo: 1 } },
-                    maj: date,
-                  },
-                ],
-                vols: [],
-              },
-            ],
-            erreurs: [],
-          }),
-        )});
-`,
-        { mode: 0o700 },
-      );
       const fixtures = join(import.meta.dirname, '../test/fixtures/board');
       const projets = JSON.parse(readFileSync(join(fixtures, 'projects-list.json'), 'utf8'));
       projets.projects.push({
@@ -191,9 +160,7 @@ process.stdout.write(${JSON.stringify(
   gateway: https://example.com
   proxySocket: ${socket}
   inboxLog: ${join(dossier, 'inbox.log')}
-  proxyLectureSeule: false
-swairm:
-  bin: ${swairm}`,
+  proxyLectureSeule: false`,
           );
           home = instance.home;
         } finally {
@@ -286,73 +253,68 @@ swairm:
         await telephone.goto(`${ORIGINE_APPAREIL}/board`);
         await expect(node(telephone, 'board.identite')).toContainText('Lecture seule');
         await capturerBoutons(telephone, '56-6-board-appareil', node(telephone, 'board.identite'));
-        const sansCarte = mac.locator('details').filter({ hasText: 'Sujets Swairm sans carte' });
-        await expect(sansCarte.locator('summary')).toHaveText('Sujets Swairm sans carte (1)');
-        await sansCarte.locator('summary').click();
-        await expect(sansCarte.locator('li')).toContainText(
-          'owner-a/depot-a#sans · Sujet sans carte',
-        );
-        await sansCarte.getByRole('button', { name: 'Créer la carte', exact: true }).click();
-        const dialogue = mac.getByRole('dialog');
-        const voir = dialogue.getByRole('button', { name: "Voir l'aperçu" });
-        const apercu = dialogue.getByRole('region', { name: 'Aperçu' });
-        await expect(dialogue.getByRole('combobox', { name: 'Projet', exact: true })).toHaveValue(
-          '',
-        );
-        await expect(voir).toBeDisabled();
-        await expect(apercu).toHaveCount(0);
-        await expect(dialogue.getByLabel('Titre', { exact: true })).toHaveValue(titre);
-        await dialogue.getByRole('combobox', { name: 'Projet', exact: true }).selectOption('42');
-        await dialogue.getByLabel('Texte facultatif', { exact: true }).fill('Texte de recette.');
-        await voir.click();
+        const headers = { origin: origine, [EN_TETE_COCKPIT]: '1' };
+        const demande = {
+          mesh: 'principal',
+          action: 'carte.creer',
+          params: {
+            projet: 42,
+            projetNom: 'Projet de test',
+            titre,
+            corps: `${ligneSwairm}\n\nTexte de recette.`,
+          },
+        };
+        const apercu = await mac.request.post(`${origine}/api/swarph/ecrire/apercu`, {
+          data: demande,
+          headers,
+        });
+        expect(apercu.status()).toBe(200);
         const lignes = [
           'Titre : Sujet sans carte',
           'Projet : Projet de test (#42)',
           'Sujet : owner-a/depot-a#sans',
         ];
-        for (const ligne of lignes) await expect(apercu).toContainText(ligne);
-        await expect(apercu).toContainText(
-          'Le board ouvrira aussi les obligations obligatoires du projet, sans détenteur. A-I-D ne pourra pas les retirer.',
-        );
         if (doublon) {
           // Une autre cellule crée la carte après l'aperçu, dans un autre projet.
           cartes.push({ ...modele, id: 104, project_id: 43, stage: 'done', body: ligneSwairm });
         }
         const debutRecherches = recherches.length;
-        const envoi = mac.waitForResponse(
-          (r) => r.url().endsWith('/api/swarph/ecrire/envoyer') && r.request().method() === 'POST',
-        );
-        await apercu.getByRole('button', { name: 'Envoyer', exact: true }).click();
-        expect((await envoi).status()).toBe(202);
+        const envoi = await mac.request.post(`${origine}/api/swarph/ecrire/envoyer`, {
+          data: demande,
+          headers,
+        });
+        expect(envoi.status()).toBe(202);
         expect(creations).toEqual([]);
-        const numero = mac.locator('strong').filter({ hasText: /^\d{4}$/ });
-        await expect(numero).toBeVisible();
-        const valeur = (await numero.textContent())!;
+        const { confirmation } = (await envoi.json()) as { confirmation: string };
+        const numero = await mac.request.get(
+          `${origine}/api/confirmations/${confirmation}/numero`,
+          { headers },
+        );
+        expect(numero.status()).toBe(200);
+        const { numero: valeur } = (await numero.json()) as { numero: string };
         await telephone.goto(`${ORIGINE_APPAREIL}/pda`);
         await telephone.getByRole('button', { name: 'Actualiser' }).click();
         for (const ligne of lignes) await expect(telephone.locator('body')).toContainText(ligne);
         await telephone.getByLabel(/^Retape le numéro/).fill(valeur);
         await telephone.getByRole('button', { name: 'Confirmer', exact: true }).click();
-        await expect(
-          dialogue
-            .getByRole('status')
-            .filter({ hasText: doublon ? 'Une carte porte déjà ce sujet' : 'Parti.' }),
-        ).toBeVisible({ timeout: 35_000 });
-        await expect(dialogue.getByRole('status')).toHaveCount(1);
-        await expect(dialogue.getByText('Exécutée', { exact: true })).toHaveCount(0);
-        await capturerBoutons(
-          mac,
-          doublon ? '56-6-creation-doublon' : '56-6-creation-fin',
-          dialogue.getByRole('status'),
-        );
+        await expect
+          .poll(
+            async () => {
+              const reponse = await mac.request.get(`${origine}/api/confirmations`, { headers });
+              const { recentes } = (await reponse.json()) as {
+                recentes: { id: string; envoi: { message?: string; id?: number; code: string } }[];
+              };
+              return recentes.find((ligne) => ligne.id === confirmation)?.envoi;
+            },
+            { timeout: 35_000 },
+          )
+          .toMatchObject(
+            doublon ? { message: expect.stringContaining('#104') } : { id: 103, code: 'succes' },
+          );
         expect(recherches.slice(debutRecherches)).toContainEqual({ q: 'owner-a/depot-a#sans' });
         if (doublon) {
           expect(creations).toEqual([]);
-          await expect(dialogue).toContainText(
-            "Une carte porte déjà ce sujet : #104. Rien n'a été créé.",
-          );
         } else {
-          await expect(dialogue).toContainText('Carte : #103');
           expect(creations).toHaveLength(1);
           expect(creations[0]).toEqual({
             verb: 'board.cards.create',
@@ -363,14 +325,11 @@ swairm:
               body: `${ligneSwairm}\n\nTexte de recette.`,
             },
           });
-          await dialogue.getByRole('button', { name: 'Fermer', exact: true }).click();
-          // Relire avec le vrai cache du daemon, sans modifier son état interne.
+          // Retrouver la carte via la lecture normale avant de poursuivre le parcours des notes.
           await expect(async () => {
             await mac.goto(`${origine}/board`);
-            await expect(node(mac, 'board.carte-103')).toContainText('Swairm', { timeout: 1000 });
-            await expect(sansCarte).not.toContainText('owner-a/depot-a#sans');
+            await expect(node(mac, 'board.carte-103')).toBeVisible({ timeout: 1000 });
           }).toPass({ timeout: 20_000, intervals: [1000] });
-          expect(creations).toHaveLength(1);
           await node(mac, 'board.carte-103').click();
           for (const refus of [true, false]) {
             refuserNote = refus;

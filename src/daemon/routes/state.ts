@@ -14,7 +14,6 @@ export function registerStateRoutes(
   store: EventStore,
   engine: StructuralService,
   mesh: MeshService | null = null,
-  swairmEnabled = false,
   agentTransport?: 'pty' | 'stream',
   meshes?: MeshRegistry,
   bwrapVersion?: string,
@@ -23,14 +22,7 @@ export function registerStateRoutes(
   app.get('/api/state', async (req) => {
     const all = (req.query as { all?: string }).all === '1';
     await syncTopicBranches(db, store);
-    const snapshot = await buildSnapshot(
-      db,
-      engine,
-      all,
-      meshes?.principal?.mesh ?? mesh,
-      swairmEnabled,
-      meshes,
-    );
+    const snapshot = await buildSnapshot(db, engine, all, mesh, meshes);
     for (const agent of snapshot.agents) {
       const live = agents?.get(agent.id) ?? agents?.getStream(agent.id);
       if (live?.isole && !live.exited) agent.isole = true;

@@ -113,7 +113,6 @@ export function registerEcrituresRoutes(
     const corps = req.body as {
       action?: unknown;
       params?: unknown;
-      propositionSwairm?: unknown;
     } | null;
     if (
       !corps ||
@@ -125,31 +124,11 @@ export function registerEcrituresRoutes(
       throw new AidHttpError(400, 'action inconnue');
     if (deps.proxySocket && deps.proxyLectureSeule)
       return reply.code(409).send({ error: 'proxy_lecture_seule' });
-    const proposition = corps.propositionSwairm;
-    if (proposition !== undefined) {
-      const ouverte =
-        typeof proposition === 'number' &&
-        (deps.db
-          ?.prepare(
-            'SELECT carte FROM swairm_propositions WHERE mesh = ? AND id = ? AND fermee_a IS NULL',
-          )
-          .get(deps.nom, proposition) as { carte: number } | undefined);
-      if (
-        !ouverte ||
-        corps.action !== 'carte.note' ||
-        (corps.params as { carte?: unknown } | null)?.carte !== ouverte.carte
-      )
-        throw new AidHttpError(400, 'proposition invalide');
-    }
     const demande = await deps.porte!.demander(
       'mesh.ecrire',
       { action: corps.action, params: corps.params, mesh: deps.nom },
       req,
     );
-    if ('confirmation' in demande && proposition !== undefined)
-      deps
-        .db!.prepare('UPDATE swairm_propositions SET confirmation = ? WHERE mesh = ? AND id = ?')
-        .run(demande.confirmation, deps.nom, proposition);
     if ('confirmation' in demande)
       return reply.code(202).send({ confirmation: demande.confirmation });
     throw new AidHttpError(409, 'confirmation_requise');

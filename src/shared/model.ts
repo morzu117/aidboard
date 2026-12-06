@@ -1,7 +1,7 @@
 import type { AgentOptions, PermissionMode } from './agentSettings.js';
 import type { IndexEngine } from './structural.js';
 
-export type RunMode = 'standard' | 'swairm';
+export type RunMode = 'standard';
 export type Phase = 'plan' | 'dev' | 'review' | 'triage' | 'retro';
 export type TopicState = 'draft' | 'active' | 'review' | 'merged' | 'archived';
 export type TopicType = 'feat' | 'fix' | 'chore' | 'spike';
@@ -20,9 +20,6 @@ export type AgentKind =
   | 'codex'
   | 'cursor'
   | 'shell'
-  | 'swairm-cell'
-  | 'swairm-drone'
-  | 'swairm-queen'
   | 'grokbot-cloud'
   /** la cell swarph du mesh, ouverte en PTY (12.6, D38) */
   | 'swarph-cell';

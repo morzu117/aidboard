@@ -6,6 +6,8 @@ import type { PendingOption } from '../../shared/model.js';
 /** Défini dans le partagé (D65) : le front en dépend sans dépendre du daemon. */
 import type { ConversationEvent } from '../../shared/conversation.js';
 export type { ConversationEvent };
+export type ReleveQuotaCompte = { type: 'quota_compte'; usedPercent: number };
+export type EvenementObserve = ConversationEvent | ReleveQuotaCompte;
 
 export interface ConversationDriverOptions {
   bin: string;
@@ -15,6 +17,7 @@ export interface ConversationDriverOptions {
   sessionId: string;
   resume: boolean;
   extraArgs?: string[];
+  modeleBoucle?: string;
   remonterTexteFinal?: boolean;
   releverQuotaCompte?: (pourcentage: number) => void;
   /** Chantier 16 (D67) : réglages au lancement ; absent = ceux de la CLI. */

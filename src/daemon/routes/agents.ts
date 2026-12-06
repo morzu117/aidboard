@@ -12,9 +12,9 @@ const Body = Type.Object(
   {
     topicId: Type.String({ minLength: 1 }),
     mesh: Type.Optional(Type.String({ pattern: '^[a-z][a-z0-9-]{0,31}$' })),
-    kind: Type.Unsafe<'claude' | 'codex' | 'shell' | 'swarph-cell' | 'swairm-cell'>({
+    kind: Type.Unsafe<'claude' | 'codex' | 'shell' | 'swarph-cell'>({
       type: 'string',
-      enum: ['claude', 'codex', 'shell', 'swarph-cell', 'swairm-cell'],
+      enum: ['claude', 'codex', 'shell', 'swarph-cell'],
     }),
   },
   { additionalProperties: false },
@@ -77,7 +77,7 @@ export function registerAgentRoutes(
     const body = req.body as {
       topicId: string;
       mesh?: string;
-      kind: 'claude' | 'codex' | 'shell' | 'swarph-cell' | 'swairm-cell';
+      kind: 'claude' | 'codex' | 'shell' | 'swarph-cell';
     };
     return reply
       .code(201)

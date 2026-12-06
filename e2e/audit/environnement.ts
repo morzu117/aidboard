@@ -68,7 +68,7 @@ export async function preparerAudit(
     AID_E2E_RELAIS_PORT: String(PORT_RELAIS),
   };
   const chemin = `${bin}${delimiter}${process.env.PATH}`;
-  const configuration = `agents:\n  transport: pty\nswairm:\n  bin: ${join(FIXTURES, 'fake-swairm.sh')}`;
+  const configuration = `agents:\n  transport: pty`;
   let home = '';
   let relais: ChildProcess | undefined;
   const frontaux: Awaited<ReturnType<typeof ouvrirServeLocal>>[] = [];
@@ -237,7 +237,6 @@ export async function preparerAudit(
       codex: 'fake-agent.sh',
       gh: 'fake-gh.sh',
       swarph: 'fake-swarph.sh',
-      swairm: 'fake-swairm.sh',
       tailscale: 'fake-tailscale.sh',
     }))
       writeFileSync(join(bin, nom), `#!/bin/sh\nexec '${join(FIXTURES, fichier)}' "$@"\n`, {

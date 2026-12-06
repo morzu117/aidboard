@@ -41,7 +41,7 @@ for (const [indice, mode] of ['ok', 'refus', 'hôte privé', 'aucun', 'vérifica
     const refus = mode === 'refus' || mode === 'hôte privé';
     writeFileSync(
       join(dossier, 'config.yaml'),
-      `port: ${port}\nswairm:\n  bin: ${join(fixtures, 'fake-swairm.sh')}\nagents:\n  transport: pty\nhotesPrives: [example.com]\n`,
+      `port: ${port}\nagents:\n  transport: pty\nhotesPrives: [example.com]\n`,
       { mode: 0o600 },
     );
     writeFileSync(
@@ -71,7 +71,7 @@ for (const [indice, mode] of ['ok', 'refus', 'hôte privé', 'aucun', 'vérifica
         const captures = process.env.AID_E2E_CAPTURES;
         const etatServeur = () =>
           page.evaluate(async () => {
-            const reponse = await fetch('/api/swairm/ask/etat');
+            const reponse = await fetch('/api/avis/etat');
             if (!reponse.ok) throw new Error(`Lecture de l'état des avis : ${reponse.status}`);
             return (await reponse.json()).verifications;
           });
@@ -128,7 +128,7 @@ for (const [indice, mode] of ['ok', 'refus', 'hôte privé', 'aucun', 'vérifica
         await champ.fill('Faut-il vérifier les tests ?');
         await boite.getByRole('combobox', { name: 'N', exact: true }).selectOption('2');
         const retour = page.waitForResponse(
-          (r) => new URL(r.url()).pathname === '/api/swairm/ask' && r.request().method() === 'POST',
+          (r) => new URL(r.url()).pathname === '/api/avis' && r.request().method() === 'POST',
         );
         await envoyer.click();
         const resultat = await (await retour).json();

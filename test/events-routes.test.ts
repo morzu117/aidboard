@@ -98,13 +98,13 @@ test('un agent ne peut pas désigner l’agent d’un autre run', async () => {
   ).toBe(403);
 });
 
-test('les types de la ruche (plan.updated, task.status) et la source relay sont ingérables par le daemon', async () => {
+test('les types plan.updated, task.status et la source relay restent ingérables', async () => {
   t = await startTestDaemon();
   expect(
-    (await post({ source: 'swairm', type: 'plan.updated', data: { tasks: [] } })).statusCode,
+    (await post({ source: 'relay', type: 'plan.updated', data: { tasks: [] } })).statusCode,
   ).toBe(202);
   expect(
-    (await post({ source: 'swairm', type: 'task.status', data: { status: 'done' } })).statusCode,
+    (await post({ source: 'relay', type: 'task.status', data: { status: 'done' } })).statusCode,
   ).toBe(202);
   expect(
     (await post({ source: 'relay', type: 'approval.resolved', data: { decision: 'ok' } }))

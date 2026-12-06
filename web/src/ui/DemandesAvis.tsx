@@ -1,6 +1,6 @@
 import { useMeshLecture, instantaneMesh } from '../data/meshLecture.js';
 import { useState } from 'react';
-import type { Ask, AskResult } from '../../../src/shared/swairm-ask.js';
+import type { Ask, AskResult } from '../../../src/shared/avis.js';
 import { relireAsk, useAsks, useEtatAsk } from '../data/swairm.js';
 import { DemandesAvisMesh } from './DemandesAvisMesh.js';
 import { useAid, useAidClient } from '../data/useAidState.js';

@@ -1,4 +1,4 @@
-import type { Ask } from '../../shared/swairm-ask.js';
+import type { Ask } from '../../shared/avis.js';
 
 export type SousQuestion = Ask['sous_questions'][number];
 export const PROMPT_VERSION = '1';

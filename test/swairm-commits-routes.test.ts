@@ -1,12 +1,11 @@
-import Fastify from 'fastify';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
-import { registerSwairmRoutes } from '../src/daemon/routes/swairm.js';
-import { BoardReader } from '../src/daemon/mesh/board.js';
-import { ServiceAvis } from '../src/daemon/avis/service.js';
 import { SwairmPr } from '../src/daemon/swairm/pr.js';
 import { issueRunToken } from '../src/daemon/security.js';
 import { startTestDaemon, type TestDaemon } from './helpers/daemon.js';
 import { parseConfig } from '../src/daemon/config.js';
+import { creerFauxProxy } from './fixtures/faux-proxy.js';
 
 let daemon: TestDaemon | undefined;
 afterEach(async () => {
@@ -40,36 +39,46 @@ test('route : lien unique, conflit et plusieurs sujets, sans lecture PR si ambig
       404,
     ],
   ] as const) {
-    const app = Fastify();
-    const board = new BoardReader({
-      mesh: {
-        read: async () => ({
-          ok: true,
-          stdout: JSON.stringify({ cards, searched: cards.length }),
-          stderr: '',
-          timedOut: false,
-        }),
-      },
-      cell: 'peer-a',
-      log: () => undefined,
+    const proxy = await creerFauxProxy({
+      reponse: { ok: true, status: 200, body: { cards, searched: cards.length } },
     });
-    const pr = new SwairmPr('/tmp/aid-gh-inexistant/gh');
-    const lire = vi.spyOn(pr, 'lire').mockResolvedValue({ pr: null, commits: [], etat: 'ok' });
-    registerSwairmRoutes(app, new ServiceAvis('/inexistant'), board, undefined, undefined, pr);
-    const r = await app.inject({ url: '/api/swairm/board/1/commits' });
-    expect(r.statusCode).toBe(statut);
-    expect(lire).toHaveBeenCalledTimes(statut === 200 ? 1 : 0);
-    if (statut === 200) {
-      expect(lire).toHaveBeenCalledWith('exemple/depot', 'feat/exemple');
-      expect(r.json()).toEqual({ pr: null, commits: [], etat: 'ok' });
+    const lire = vi.spyOn(SwairmPr.prototype, 'lire').mockResolvedValue({
+      pr: null,
+      commits: [],
+      etat: 'ok',
+    });
+    try {
+      const { mesh } = parseConfig(`mesh:
+  cell: peer-a
+  bin: ${join(import.meta.dirname, 'fixtures/fake-swarph.sh')}
+  gateway: https://example.com
+  proxySocket: ${proxy.socket}
+  inboxLog: ${join(dirname(proxy.socket), 'inbox.log')}
+`);
+      daemon = await startTestDaemon(undefined, { config: { mesh } });
+      const r = await daemon.d.app.inject({
+        url: '/api/swairm/board/1/commits',
+        headers: daemon.headers,
+      });
+      expect(r.statusCode).toBe(statut);
+      expect(lire).toHaveBeenCalledTimes(statut === 200 ? 1 : 0);
+      if (statut === 200) {
+        expect(lire).toHaveBeenCalledWith('exemple/depot', 'feat/exemple');
+        expect(r.json()).toEqual({ pr: null, commits: [], etat: 'ok' });
+      }
+    } finally {
+      lire.mockRestore();
+      await daemon?.d.stop();
+      daemon = undefined;
+      await proxy.fermer();
     }
-    await app.close();
   }
 });
 
 test('config github.bin : défaut PATH, chemin et validation stricte', () => {
   expect(parseConfig('').github.bin).toBe('');
-  expect(parseConfig('github:\n  bin: /tmp/faux-gh').github.bin).toBe('/tmp/faux-gh');
+  const bin = join(tmpdir(), 'faux-gh');
+  expect(parseConfig(`github:\n  bin: ${JSON.stringify(bin)}`).github.bin).toBe(bin);
   for (const texte of ['github: non', 'github:\n  bin: 42', 'github:\n  inconnu: true'])
     expect(() => parseConfig(texte)).toThrow();
 });

@@ -1,7 +1,8 @@
+import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
 import type { GroupeBoucle } from './groupes.js';
 import type { MesuresEtape } from './mesures.js';
-import type { ModeLivraison, ReglagesBoucle } from './reglages.js';
+import type { GenreAgent, ModeLivraison, ReglagesBoucle } from './reglages.js';
 
 const suiteMerge = {
   pousser: ['pr'],
@@ -18,6 +19,27 @@ type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
 export type Issue = 'pass' | 'fail' | 'cannot_evaluate' | 'skipped' | 'delai_depasse';
 
+export interface EchelonEffectif {
+  rang: number;
+  fournisseur: GenreAgent;
+  modele: string | null;
+}
+
+export interface ChangementBoucle {
+  etape: EtapeAgent;
+  raison: 'echelle' | 'agent_absent' | 'revue_independante' | 'quota' | 'fournisseur_unique';
+  fournisseur: GenreAgent;
+  rang?: number;
+  modele?: string | null;
+}
+
+export interface TraceLivraison {
+  revueFournisseurUnique: boolean;
+  dev: { fournisseur: string; modele: string } | null;
+  revue: { fournisseur: string; modele: string } | null;
+  changements: ChangementBoucle[];
+}
+
 export interface PreuveMerge {
   repo: string;
   head: string;
@@ -27,7 +49,7 @@ export interface PreuveMerge {
   outcomes: boolean[];
   closers: Record<string, string>;
   relationship: 'not-author';
-  aid: {
+  aid: Partial<TraceLivraison> & {
     version: 1;
     go: string;
     heure: number;
@@ -47,6 +69,7 @@ export interface Tentative {
   debut: number;
   echeance: number | null;
   issue: Issue | null;
+  refus?: RefusAcceptation;
   fin?: number;
   relance?: boolean;
   acteur?: { genre: string; modele: string; role: string; sessionId: string };
@@ -54,6 +77,15 @@ export interface Tentative {
   teteArrivee?: string;
   preuve?: { codeSortie?: number; comptes?: Record<string, number> } | PreuveMerge;
   modeleServi?: string;
+  echelle?: EchelonEffectif | null;
+  echecsFond?: number;
+  echecsEnvironnement?: number;
+  quotaRefuse?: true;
+  quotaCompteEpuise?: boolean;
+  fournisseurReport?: GenreAgent;
+  tourReussi?: true;
+  environnement?: 'erreur_lancement';
+  revueFournisseurUnique?: true;
   verdictsMerge?: string[];
   conditionsMerge?: (ConditionMerge | ConditionRefusee)[];
   derniereCi?: number;
@@ -85,6 +117,9 @@ export interface EtatBoucle {
   reglages?: ReglagesBoucle;
   acceptation: boolean;
   redevCap: number;
+  changements?: ChangementBoucle[];
+  fournisseursAuGo?: GenreAgent[];
+  revueFournisseurUnique?: boolean;
   redevs: number;
   tete: string;
   empreintePlan: string | null;
@@ -97,9 +132,17 @@ export interface EtatBoucle {
 
 export type EvenementBoucle =
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
-  | { type: 'go' | 'tic' | 'tests_modifies' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
+  | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
+  | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
+  | { type: 'controle_impossible'; tete: string }
   | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string }
-  | { type: 'gate_termine'; tete: string; issue: Issue }
+  | { type: 'gate_termine'; tete: string; issue: Issue; codeSortie?: number | null }
+  | {
+      type: 'sortie_agent';
+      code?: number | null;
+      signal?: string | null;
+      reportQuota?: GenreAgent | 'quota' | 'revue_sans_fournisseur';
+    }
   | { type: 'revue_terminee'; tete: string; issue?: 'pass' | 'fail' }
   | { type: 'tete_modifiee'; tete: string }
   | { type: 'triage_termine'; categories: string[] }
@@ -108,7 +151,8 @@ export type EvenementBoucle =
   | { type: 'merge_refuse'; conditions: ConditionRefusee[] };
 
 export type ActionBoucle =
-  | { type: 'lancer_etape' | 'relancer_etape'; etape: EtapeAgent }
+  | { type: 'lancer_etape'; etape: EtapeAgent; rangMinimal?: number; memeEchelon?: true }
+  | { type: 'relancer_etape'; etape: EtapeAgent }
   | { type: 'arreter_etape'; etape: Etape }
   | { type: 'lancer_gate' }
   | { type: 'escalader'; raison: string; conditions?: ConditionRefusee[] };
@@ -129,7 +173,7 @@ export function transition(
   evenement: EvenementBoucle,
   maintenant: number,
 ): ResultatTransition {
-  if ('tete' in evenement && evenement.tete.length !== 40) {
+  if ('tete' in evenement && evenement.tete !== undefined && evenement.tete.length !== 40) {
     throw new Error('Une tête de commit doit compter 40 caractères');
   }
 
@@ -166,8 +210,8 @@ export function transition(
   }
 
   function lancer(phase: Etape, etatDepart = etat): ResultatTransition {
-    const tentative =
-      (etatDepart.etapes.findLast((etape) => etape.type === phase)?.tentative ?? 0) + 1;
+    const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+    const tentative = (precedente?.tentative ?? 0) + 1;
     const action: ActionBoucle =
       phase === 'gate' ? { type: 'lancer_gate' } : { type: 'lancer_etape', etape: phase };
     return {
@@ -184,6 +228,11 @@ export function transition(
             echeance: null,
             issue: null,
             teteDepart: etatDepart.tete,
+            ...(phase !== 'gate' && {
+              echelle: precedente?.echelle ?? null,
+              echecsFond: precedente?.echecsFond ?? 0,
+              echecsEnvironnement: precedente?.echecsEnvironnement ?? 0,
+            }),
           },
         ],
       },
@@ -192,6 +241,25 @@ export function transition(
   }
 
   function relancer(phase: 'dev' | 'acceptation', etatDepart = etat, actions: ActionBoucle[] = []) {
+    if (etatDepart.reglages?.echelle) {
+      const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+      const rang = precedente?.echelle?.rang ?? 1;
+      const echecsFond = (precedente?.echecsFond ?? 0) + 1;
+      const monte = echecsFond > etatDepart.redevCap;
+      if (monte && rang >= etatDepart.reglages.echelle.length)
+        return escalader('echelle_epuisee', etatDepart, actions);
+      const suite = lancer(phase, etatDepart);
+      const nouvelle = suite.etat.etapes.at(-1)!;
+      nouvelle.echecsFond = monte ? 0 : echecsFond;
+      if (!monte && precedente?.fournisseurReport)
+        nouvelle.fournisseurReport = precedente.fournisseurReport;
+      suite.etat = { ...suite.etat, ...portes, redevs: etat.redevs + 1 };
+      suite.actions = [
+        ...actions,
+        { type: 'lancer_etape', etape: phase, rangMinimal: monte ? rang + 1 : rang },
+      ];
+      return suite;
+    }
     if (etatDepart.redevs >= etatDepart.redevCap)
       return escalader('redev_cap', etatDepart, actions);
     const suite = lancer(phase, etatDepart);
@@ -246,14 +314,20 @@ export function transition(
       if (evenement.tete !== etat.tete) {
         return lancer('gate', { ...etat, ...portes, etapes: clore('skipped', evenement.tete) });
       }
+      const issue = evenement.codeSortie === null ? 'cannot_evaluate' : evenement.issue;
       const fini = {
         ...etat,
-        gate: { tete: evenement.tete, issue: evenement.issue },
-        etapes: clore(evenement.issue),
+        gate: { tete: evenement.tete, issue },
+        etapes: clore(issue),
       };
-      if (evenement.issue === 'pass') return lancer('revue', fini);
-      if (evenement.issue === 'fail') return relancer('dev', fini);
-      return escalader(evenement.issue, fini);
+      if (issue === 'pass') return lancer('revue', fini);
+      if (issue === 'fail') return relancer('dev', fini);
+      return escalader(
+        issue === 'cannot_evaluate' && evenement.codeSortie !== undefined
+          ? 'controle_impossible'
+          : issue,
+        fini,
+      );
     },
     revue_terminee: () => {
       if (evenement.type !== 'revue_terminee' || etat.phase !== 'revue') return inchange;
@@ -313,7 +387,12 @@ export function transition(
       if (
         evenement.categories.every((categorie) => ['bug', 'test-gap', 'nit'].includes(categorie))
       ) {
-        return relancer('dev', consigner(etat.redevs >= etat.redevCap ? 'humain' : 'dev'));
+        const dev = etat.etapes.findLast(({ type }) => type === 'dev');
+        const echelle = etat.reglages?.echelle;
+        const epuisee = echelle
+          ? (dev?.echelle?.rang ?? 1) >= echelle.length && (dev?.echecsFond ?? 0) >= etat.redevCap
+          : etat.redevs >= etat.redevCap;
+        return relancer('dev', consigner(epuisee ? 'humain' : 'dev'));
       }
       return escalader('finding', consigner('humain'));
     },
@@ -369,8 +448,36 @@ export function transition(
       ]);
     },
     tests_modifies: () => {
-      if (!etat.acceptation || etat.phase !== 'dev') return inchange;
-      return relancer('acceptation', { ...etat, etapes: clore('skipped') }, arreter());
+      if (evenement.type !== 'tests_modifies' || tentative?.type !== 'dev') return inchange;
+      const tete = evenement.tete ?? etat.tete;
+      return relancer(
+        'dev',
+        {
+          ...etat,
+          ...portes,
+          tete,
+          etapes: etapes({
+            issue: 'fail',
+            fin: maintenant,
+            teteArrivee: tete,
+            refus: evenement.refus,
+          }),
+        },
+        arreter(),
+      );
+    },
+    controle_impossible: () => {
+      if (evenement.type !== 'controle_impossible' || tentative?.type !== 'dev') return inchange;
+      return escalader(
+        'controle_impossible',
+        {
+          ...etat,
+          ...portes,
+          tete: evenement.tete,
+          etapes: clore('cannot_evaluate', evenement.tete),
+        },
+        arreter(),
+      );
     },
     artefact_manquant: () => {
       if (tentative?.type === 'triage' || tentative?.type === 'merge') return inchange;
@@ -391,6 +498,55 @@ export function transition(
           : inchange;
       }
       return escalader('delai_depasse', { ...etat, etapes: clore('delai_depasse') }, arreter());
+    },
+    sortie_agent: () => {
+      if (evenement.type !== 'sortie_agent' || !tentative) return inchange;
+      const phase = tentative.type;
+      if (phase === 'gate' || phase === 'merge' || phase === 'triage') return inchange;
+      const { reportQuota } = evenement;
+      if (tentative.echeance !== null && maintenant >= tentative.echeance)
+        return escalader(
+          'delai_depasse',
+          { ...etat, etapes: clore('delai_depasse') },
+          reportQuota ? arreter() : [],
+        );
+      const erreurLancement = !reportQuota && !evenement.signal && !tentative.tourReussi;
+      if (reportQuota || evenement.signal || erreurLancement) {
+        const echecsEnvironnement = (tentative.echecsEnvironnement ?? 0) + 1;
+        const fini = {
+          ...etat,
+          etapes: erreurLancement
+            ? etapes({
+                issue: 'cannot_evaluate',
+                fin: maintenant,
+                teteArrivee: etat.tete,
+                environnement: 'erreur_lancement',
+              })
+            : clore('cannot_evaluate'),
+        };
+        const actions = reportQuota ? arreter() : [];
+        if (echecsEnvironnement > (etat.reglages?.envCap ?? 3))
+          return escalader('environnement_repete', fini, actions);
+        if (reportQuota === 'quota' || reportQuota === 'revue_sans_fournisseur')
+          return escalader(reportQuota, fini, actions);
+        const suite = lancer(phase, fini);
+        const nouvelle = suite.etat.etapes.at(-1)!;
+        nouvelle.echecsEnvironnement = echecsEnvironnement;
+        const fournisseur = reportQuota ?? tentative.fournisseurReport;
+        if (fournisseur) nouvelle.fournisseurReport = fournisseur;
+        return {
+          etat: suite.etat,
+          actions: [...actions, { type: 'lancer_etape', etape: phase, memeEchelon: true }],
+        };
+      }
+      if (
+        (phase === 'dev' || phase === 'acceptation') &&
+        evenement.code != null &&
+        evenement.code !== 0
+      ) {
+        return relancer(phase, { ...etat, etapes: clore('fail') });
+      }
+      return escalader('cannot_evaluate', { ...etat, etapes: clore('cannot_evaluate') });
     },
     etape_perdue: () => {
       if (!tentative) return inchange;

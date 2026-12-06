@@ -2,7 +2,7 @@ import { link, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { routage, type DatesVerification } from '../../shared/routage.js';
-import type { Ask } from '../../shared/swairm-ask.js';
+import type { Ask } from '../../shared/avis.js';
 
 export function lireVerifications(dossier: string): DatesVerification {
   const dates: DatesVerification = {};

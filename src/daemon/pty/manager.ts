@@ -44,6 +44,7 @@ import type {
   AttachedFile,
   ConversationDriver,
   ConversationEvent,
+  EvenementObserve,
 } from '../conversation/driver.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
@@ -210,6 +211,10 @@ export class AgentManager {
     { pid: number; sortie: Promise<void>; preparation?: boolean }
   >();
   private streamSubscribers = new Map<string, Set<(ev: ConversationEvent) => void>>();
+  private readonly observateursQuota = new WeakMap<
+    LiveStream,
+    Set<(ev: EvenementObserve) => void>
+  >();
   private readonly ticker: NodeJS.Timeout;
 
   constructor(private readonly deps: ManagerDeps) {
@@ -239,13 +244,7 @@ export class AgentManager {
   /** Estime le statut des agents sans hooks (E8). N'émet qu'aux transitions. */
   tickHeuristic(now: number): void {
     for (const a of this.live.values()) {
-      if (
-        a.exited ||
-        a.hooked ||
-        a.paused ||
-        (a.kind !== 'claude' && a.kind !== 'codex' && a.kind !== 'swairm-cell')
-      )
-        continue;
+      if (a.exited || a.hooked || a.paused || (a.kind !== 'claude' && a.kind !== 'codex')) continue;
       const silenceMs = now - a.lastOutputAt;
       const next = estimate(silenceMs, a.mirror.screen(), a.estimated);
       if (!next) continue;
@@ -358,6 +357,7 @@ export class AgentManager {
     kind: SpawnKind;
     mesh?: string;
     roleBoucle?: RoleEtape;
+    modele?: string;
     consignerGroupe?: ConsignerGroupe;
   }): Agent {
     const boucleActive = this.boucleActive(o.topicId);
@@ -411,17 +411,7 @@ export class AgentManager {
       const p = meshPaths(configMesh, process.env.HOME ?? homedir());
       meshSpawn = { bin: configMesh.bin, cellFile: p.cellFile };
     }
-    if (o.kind === 'swairm-cell') {
-      if (!config.swairm.bin)
-        throw new AidHttpError(409, 'Swairm désactivé : `swairm.bin` vide dans config.yaml');
-      const deja = this.liveAgents().find((a) => a.kind === 'swairm-cell');
-      if (deja)
-        throw new AidHttpError(
-          409,
-          `la cell Swairm est déjà ouverte (agent ${deja.id}) : une seule session par daemon`,
-        );
-    }
-    const [bin = '', ...args] = agentCommand(o.kind, process.env, meshSpawn, config.swairm);
+    const [bin = '', ...args] = agentCommand(o.kind, process.env, meshSpawn);
     const file = resolveOnPath(bin, process.env.PATH ?? '');
     if (!file) throw new AidHttpError(422, `${bin} introuvable dans le PATH du daemon`);
 
@@ -645,6 +635,7 @@ export class AgentManager {
     settings: AgentSettings;
     preparation?: LancementPreparation;
     roleBoucle?: RoleEtape;
+    modele?: string;
     consignerGroupe?: ConsignerGroupe;
   }): { stream: LiveStream; command: string[] } {
     const { paths, config, auth } = this.deps;
@@ -731,9 +722,16 @@ export class AgentManager {
       ...(o.roleBoucle && {
         remonterTexteFinal: true,
         extraArgs: o.kind === 'claude' ? ['--strict-mcp-config'] : [],
+        modeleBoucle: o.modele,
         sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
       }),
-      releverQuotaCompte: (pourcentage: number) => this.releverQuotaCompte?.(o.kind, pourcentage),
+      releverQuotaCompte: (pourcentage: number) => {
+        this.releverQuotaCompte?.(o.kind, pourcentage);
+        if (o.roleBoucle && this.streams.get(o.agentId) === stream) {
+          for (const observer of this.observateursQuota.get(stream) ?? [])
+            observer({ type: 'quota_compte', usedPercent: pourcentage });
+        }
+      },
       bin: file,
       cwd: o.topic.worktree,
       env,
@@ -776,6 +774,7 @@ export class AgentManager {
       },
     };
     this.streamSubscribers.set(o.agentId, subscribers);
+    if (o.roleBoucle) this.observateursQuota.set(stream, new Set());
     this.wireStream(stream);
     this.streams.set(o.agentId, stream);
     try {
@@ -790,8 +789,10 @@ export class AgentManager {
   }
 
   /** Agent conversationnel (D59-D62) : même sujet/run/worktree que la voie PTY, process piloté par `ConversationDriver`. */
-  observerBoucle(agentId: string, observer: (event: ConversationEvent) => void) {
+  observerBoucle(agentId: string, observer: (event: EvenementObserve) => void) {
     this.streamSubscribers.get(agentId)?.add(observer);
+    const stream = this.streams.get(agentId);
+    if (stream) this.observateursQuota.get(stream)?.add(observer);
   }
 
   ecrireBoucle(agentId: string, texte: string) {
@@ -822,6 +823,7 @@ export class AgentManager {
     preparation?: LancementPreparation;
     kind: 'claude' | 'codex';
     roleBoucle?: RoleEtape;
+    modele?: string;
     consignerGroupe?: ConsignerGroupe;
   }): Agent {
     const { db, store } = this.deps;
@@ -840,6 +842,7 @@ export class AgentManager {
     const agentId = `ag_${ulid()}`;
     const sessionId = o.kind === 'claude' ? randomUUID() : '';
     const settings = this.defaultSettings(o.kind);
+    if (o.modele) settings.model = o.modele;
     const role = o.roleBoucle ?? 'free';
     if (o.roleBoucle) settings.mode = role === 'dev' || role === 'acceptation' ? 'auto' : 'plan';
     const { stream, command } = this.createStream({
@@ -853,6 +856,7 @@ export class AgentManager {
       settings,
       preparation: o.preparation,
       roleBoucle: o.roleBoucle,
+      modele: o.modele,
       consignerGroupe: o.consignerGroupe,
     });
 

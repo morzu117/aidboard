@@ -6,7 +6,7 @@ import { lancerAvis, liste, type DemandeAvis } from '../src/daemon/avis/demande.
 import { lancerFournisseur } from '../src/daemon/avis/fournisseurs.js';
 import { AskOccupe, ServiceAvis, validerDemande } from '../src/daemon/avis/service.js';
 import { construirePrompt } from '../src/daemon/avis/prompt.js';
-import { parseAsk } from '../src/shared/swairm-ask.js';
+import { chargerContratAvis } from './helpers/avis.js';
 import { parseConfig } from '../src/daemon/config.js';
 
 const question = 'Faut-il vérifier les tests ?';
@@ -251,7 +251,10 @@ test('trois fournisseurs isolés, argv exact, archive privée relisible', async 
     { n: 1, accord: 'unanime', verdict: 'oui', compte: { oui: 3 } },
   ]);
   const fichier = join(dossier, resultat.id + '.json');
-  expect(parseAsk(JSON.parse(await readFile(fichier, 'utf8')))).toEqual(resultat);
+  const archive = JSON.parse(await readFile(fichier, 'utf8'));
+  expect(archive.format).toBe('aid-avis/1');
+  const { parseAsk } = await chargerContratAvis();
+  expect(parseAsk(archive)).toEqual(resultat);
   expect((await stat(fichier)).mode & 0o777).toBe(0o600);
   expect((await stat(dossier)).mode & 0o777).toBe(0o700);
 
@@ -322,13 +325,21 @@ test('trois fournisseurs isolés, argv exact, archive privée relisible', async 
 
   await writeFile(join(dossier, 'casse.json'), 'illisible');
   expect(await liste(dossier)).toEqual({
-    format: 'swairm-asks/1',
+    format: 'aid-avis-liste/1',
     demandes: [
       { id: resultat.id, genere_a: resultat.genere_a, question, n: 3, accord: resultat.accord },
     ],
     erreurs: [{ fichier: 'casse.json', erreur: 'Demande illisible.' }],
   });
   expect(await liste(join(dossier, 'absent'))).toMatchObject({ demandes: [], erreurs: [] });
+});
+
+test('une liste vide porte le format courant', async () => {
+  expect(await liste(dossier)).toEqual({
+    format: 'aid-avis-liste/1',
+    demandes: [],
+    erreurs: [],
+  });
 });
 
 test('un CLI absent laisse les autres avis se terminer', async () => {

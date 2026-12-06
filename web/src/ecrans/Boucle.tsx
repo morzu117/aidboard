@@ -1,3 +1,4 @@
+import { libellesRefusAcceptation } from '../../../src/shared/refus-acceptation.js';
 import { Link } from 'react-router';
 import type { MesuresSujet } from '../../../src/daemon/boucle/mesures-sujet.js';
 import { lignesEtape, lignesSujet } from '../../../src/shared/affichage-mesures-boucle.js';
@@ -9,6 +10,12 @@ import { EcartBrouillon, PanneauPreparation, type VuePreparation } from './Prepa
 import { useConfirmation } from '../ui/AttenteConfirmation.js';
 
 type VueBoucle = ReturnType<ServiceBoucle['lire']>;
+
+function libelleEchelon(echelon: NonNullable<VueBoucle['historique'][number]['echelle']>) {
+  return [`Échelon ${echelon.rang}`, echelon.fournisseur, echelon.modele]
+    .filter(Boolean)
+    .join(' · ');
+}
 const LIBELLES = {
   plan: 'Plan',
   attente_go: 'En attente du GO',
@@ -273,6 +280,14 @@ export function Boucle({ sujetId }: { sujetId: string }) {
               ))}
             </ul>
           ) : null}
+          {vue.changements?.map((changement, index) =>
+            changement.raison === 'agent_absent' ? (
+              <p key={index}>
+                Échelon {changement.rang} · {changement.fournisseur} indisponible
+              </p>
+            ) : null,
+          )}
+          {vue.revueFournisseurUnique && <p>Revue chez le seul fournisseur installé.</p>}
           {vue.etapeCourante && (
             <div>
               <p>
@@ -283,6 +298,16 @@ export function Boucle({ sujetId }: { sujetId: string }) {
                   </code>
                 )}
               </p>
+              {vue.etapeCourante.echelle && (
+                <p data-testid="boucle-echelon-courant">
+                  {libelleEchelon(vue.etapeCourante.echelle)}
+                </p>
+              )}
+              {vue.etapeCourante.acteur && (
+                <p>
+                  {vue.etapeCourante.acteur.genre} · {vue.etapeCourante.acteur.modele}
+                </p>
+              )}
               <button
                 type="button"
                 className="bouton bouton--danger"
@@ -298,14 +323,33 @@ export function Boucle({ sujetId }: { sujetId: string }) {
           {vue.historique.length > 0 && (
             <div data-testid="boucle-historique">
               <h3 className="titre-panneau">Historique</h3>
+              {vue.changements?.map((changement, index) =>
+                changement.raison === 'quota' ? (
+                  <p key={index}>
+                    {LIBELLES[changement.etape]} · Report sur quota vers {changement.fournisseur}
+                  </p>
+                ) : null,
+              )}
               <ul>
                 {vue.historique.map((etape) => {
                   const tete = etape.teteArrivee ?? etape.teteDepart;
                   return (
                     <li key={`${etape.type}-${etape.tentative}`}>
                       {LIBELLES[etape.type]} · tentative {etape.tentative} · {etape.issue}{' '}
+                      {etape.echelle && <>· {libelleEchelon(etape.echelle)} </>}
+                      {etape.acteur && (
+                        <>
+                          · {etape.acteur.genre} · {etape.acteur.modele}{' '}
+                        </>
+                      )}
                       {etape.route && <>· {etape.route} </>}
                       {tete && <code title={tete}>{tete.slice(0, 12)}</code>}
+                      {etape.refus && (
+                        <div>
+                          Refus · {libellesRefusAcceptation[etape.refus.raison]} ·{' '}
+                          <code>{etape.refus.fichier}</code>
+                        </div>
+                      )}
                       <dl className="sujet-boucle-mesures-etape">
                         {lignesEtape(etape.mesures).map(([libelle, valeur]) => (
                           <div key={libelle}>

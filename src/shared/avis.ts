@@ -1,4 +1,4 @@
-/** Contrat CLI swairm ask ; aucun champ de l'enveloppe fournisseur. */
+/** Contrat des avis, issu de Swairm (oracle/ask.py). */
 export const ID_ASK = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$/;
 export const MODELES_ASK = ['sonnet', 'opus', 'haiku'] as const;
 export type ModeleAsk = (typeof MODELES_ASK)[number];
@@ -10,7 +10,7 @@ export interface AccordAsk {
   compte: Partial<Record<VerdictAsk, number>>;
 }
 export interface Ask {
-  format: 'swairm-ask/1';
+  format: 'aid-avis/1' | 'swairm-ask/1';
   id: string;
   genere_a: string;
   prompt_version: string;
@@ -30,7 +30,7 @@ export interface Ask {
   cout_total_usd: number;
 }
 export interface Asks {
-  format: 'swairm-asks/1';
+  format: 'aid-avis-liste/1' | 'swairm-asks/1';
   demandes: { id: string; genere_a: string; question: string; n: number; accord: AccordAsk[] }[];
   erreurs: { fichier: string; erreur: string }[];
 }
@@ -99,7 +99,7 @@ export function parseAsk(v: unknown): Ask | null {
   try {
     const a = objet(v);
     return {
-      format: choix(a.format, ['swairm-ask/1']),
+      format: choix(a.format, ['aid-avis/1', 'swairm-ask/1']),
       id: identifiant(a.id),
       genere_a: texte(a.genere_a),
       prompt_version: texte(a.prompt_version),
@@ -139,7 +139,7 @@ export function parseAsks(v: unknown): Asks | null {
   try {
     const a = objet(v);
     return {
-      format: choix(a.format, ['swairm-asks/1']),
+      format: choix(a.format, ['aid-avis-liste/1', 'swairm-asks/1']),
       demandes: liste(a.demandes, (v) => {
         const d = objet(v);
         return {

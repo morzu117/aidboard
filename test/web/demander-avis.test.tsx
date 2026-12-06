@@ -47,7 +47,7 @@ test('coût, validation et aucun appel à l’ouverture ou pendant la frappe ; c
   await screen.findByText('Annulé');
   const appels = fetchImpl.mock.calls.filter(([url]) => url !== '/api/state');
   expect(appels).toHaveLength(1);
-  expect(appels[0]?.[0]).toBe('/api/swairm/ask');
+  expect(appels[0]?.[0]).toBe('/api/avis');
   expect(appels[0]?.[1]?.headers).toMatchObject({ 'X-AID-Confirm': 'ask' });
   expect(JSON.parse(String(appels[0]?.[1]?.body))).toEqual({
     question: '1. Tester ?',
@@ -81,16 +81,34 @@ test('attente, temps écoulé et annulation sans en-tête de confirmation', asyn
   terminer(new Response(JSON.stringify({ ok: false, kind: 'annule', readAt: 't' })));
   await screen.findByText('Annulé');
 });
-test('bouton absent sans swairm', async () => {
-  const h = setup(<Swarph />, snapshot());
-  await screen.findByText('Connecter cet A-I-D à swarph');
-  expect(screen.queryByRole('button', { name: 'Demander N avis' })).toBeNull();
-  expect(h.calls.some((c) => c.url.startsWith('/api/swairm'))).toBe(false);
+test('bouton actif et écran des avis accessibles sans binaire Swairm', async () => {
+  const h = setup(<Swarph />, snapshot(), '/swarph', {
+    'GET /api/avis/etat': json(200, etat),
+    'GET /api/avis': json(200, {
+      ok: true,
+      data: { format: 'aid-avis-liste/1', demandes: [], erreurs: [] },
+      readAt: 't',
+    }),
+  });
+  const bouton = (await screen.findByRole('button', {
+    name: 'Demander N avis',
+  })) as HTMLButtonElement;
+  await act(async () => FakeSocket.all[0]!.open());
+  await waitFor(() => expect(bouton.disabled).toBe(false));
+  await userEvent.click(bouton);
+  expect(screen.getByRole('dialog', { name: 'Demander N avis' })).toBeTruthy();
+  expect(h.calls).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ method: 'GET', url: '/api/avis/etat' }),
+      expect.objectContaining({ method: 'GET', url: '/api/avis' }),
+    ]),
+  );
+  expect(h.calls.some(({ method }) => method === 'POST')).toBe(false);
 });
 test('historique en lecture et ouverture sans nouvel appel', async () => {
-  const h = setup(<Swarph />, snapshot({ swairm: { enabled: true } }), '/', {
-    'GET /api/swairm/ask/etat': json(200, etat),
-    'GET /api/swairm/asks': json(200, {
+  const h = setup(<Swarph />, snapshot(), '/', {
+    'GET /api/avis/etat': json(200, etat),
+    'GET /api/avis': json(200, {
       ok: true,
       data: {
         demandes: [
@@ -105,7 +123,7 @@ test('historique en lecture et ouverture sans nouvel appel', async () => {
       },
       readAt: 't',
     }),
-    'GET /api/swairm/asks/20261109T071500Z-3f2a': json(200, {
+    'GET /api/avis/20261109T071500Z-3f2a': json(200, {
       ok: false,
       kind: 'format',
       readAt: 't',

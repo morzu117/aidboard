@@ -1,46 +1,11 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
+import { expect, test, vi } from 'vitest';
 import { join } from 'node:path';
-import { afterEach, expect, test, vi } from 'vitest';
 import { liensSwairm } from '../src/shared/swairm-board.js';
 import { BoardReader } from '../src/daemon/mesh/board.js';
 import { argumentsLectureValides } from '../src/daemon/mesh/proxy.js';
-import { parseStatut, SwairmStatut } from '../src/daemon/swairm/statut.js';
-import { lireBoardSwairm } from '../src/daemon/swairm/board.js';
 import { creerFauxProxy } from './fixtures/faux-proxy.js';
 
-const dossiers: string[] = [];
-afterEach(() => {
-  dossiers.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true }));
-});
-const sujet = (id = '12') => ({
-  id,
-  titre: 'Sujet',
-  etat: 'futur',
-  colonne: 'future',
-  en_pause: false,
-  pas: { total: 1, par_etat: { futur: 1 } },
-  maj: '2026-11-10',
-});
-const statut = {
-  format: 'swairm-status/1',
-  projets: [
-    {
-      projet: 'exemple/depot',
-      sujets: [sujet(), sujet('123'), sujet('sans')],
-      vols: [{ cible: '12', machine: 'machine-a', pid: 1, depuis: '2026-11-10', tenant: 'futur' }],
-    },
-  ],
-  erreurs: [{ projet: 'exemple/casse', board: '/tmp/board.db', erreur: 'illisible' }],
-};
-function script(contenu = `printf '%s' '${JSON.stringify(statut)}'`) {
-  const dossier = mkdtempSync(join(tmpdir(), 'aid-statut-'));
-  dossiers.push(dossier);
-  const bin = join(dossier, 'swairm');
-  writeFileSync(bin, `#!/bin/sh\n[ "$*" = 'status --json' ] || exit 2\n${contenu}\n`);
-  chmodSync(bin, 0o700);
-  return bin;
-}
 function lecteur(corps: unknown, extra = {}) {
   const read = vi.fn(async () => ({
     ok: true,
@@ -133,8 +98,7 @@ test('recherche proxy : corps gateway et q sans projet', async () => {
       args: { q: 'Swairm: ' },
     });
     expect(JSON.parse(proxy.lignes[0]!).args).not.toHaveProperty('project');
-    const assemblage = await lireBoardSwairm(board, new SwairmStatut(script()));
-    expect(assemblage.sujets[0]).toMatchObject({ id: '12', carte: 1 });
+    await board.chercherCartes('Swairm: ');
     expect(proxy.lignes).toHaveLength(1);
     expect(read).not.toHaveBeenCalled();
     expect(argumentsLectureValides('board.cards.list', { q: 'x'.repeat(1000) })).toBe(true);
@@ -143,103 +107,4 @@ test('recherche proxy : corps gateway et q sans projet', async () => {
   } finally {
     await proxy.fermer();
   }
-});
-
-test('statut : contrat strict, extensions et erreurs conservées', () => {
-  expect(parseStatut({ ...statut, inconnu: true })?.erreurs).toEqual(statut.erreurs);
-  expect(parseStatut(statut)?.projets[0]?.sujets[0]?.etat).toBe('futur');
-  for (const v of [
-    null,
-    {},
-    { ...statut, format: 'swairm-status/2' },
-    { ...statut, erreurs: [{}] },
-    { ...statut, projets: [{ ...statut.projets[0], sujets: [{ ...sujet(), en_pause: 'non' }] }] },
-    {
-      ...statut,
-      projets: [
-        { ...statut.projets[0], sujets: [{ ...sujet(), pas: { total: '1', par_etat: {} } }] },
-      ],
-    },
-  ])
-    expect(parseStatut(v)).toBeNull();
-});
-
-test('statut : faux binaire, fusion, cache de 5 s et expiration', async () => {
-  let temps = 0;
-  const bin = script();
-  const compteur = join(bin, '..', 'appels');
-  writeFileSync(
-    bin,
-    readFileSync(bin, 'utf8').replace('[ "$*"', `echo appel >> '${compteur}'\n[ "$*"`),
-  );
-  const lecteur = new SwairmStatut(bin, { now: () => temps });
-  const a = lecteur.lire();
-  expect(lecteur.lire()).toBe(a);
-  expect(await a).toMatchObject({ etat: 'ok' });
-  await lecteur.lire();
-  expect(readFileSync(compteur, 'utf8').trim().split('\n')).toHaveLength(1);
-  temps = 5000;
-  await lecteur.lire();
-  expect(readFileSync(compteur, 'utf8').trim().split('\n')).toHaveLength(2);
-});
-
-test('statut : absent, non configuré, format, sortie en échec et délai', async () => {
-  expect(await new SwairmStatut().lire()).toEqual({ etat: 'non-configure' });
-  expect(await new SwairmStatut('/tmp/aid-binaire-inexistant/swairm').lire()).toEqual({
-    etat: 'non-configure',
-  });
-  expect(await new SwairmStatut(script('echo {}')).lire()).toEqual({
-    etat: 'erreur',
-    erreur: 'format',
-  });
-  expect(await new SwairmStatut(script('exit 2')).lire()).toEqual({
-    etat: 'erreur',
-    erreur: 'lecture',
-  });
-  expect(await new SwairmStatut(script('exec sleep 1'), { delaiMs: 20 }).lire()).toEqual({
-    etat: 'erreur',
-    erreur: 'timeout',
-  });
-});
-
-test('assemblage : lien exact, sans carte, conflit et vol ciblé', async () => {
-  const { board } = lecteur({
-    searched: 10,
-    cards: [
-      { id: 1, body: 'Swairm: exemple/depot#12' },
-      { id: 2, body: 'Swairm: exemple/depot#123\nSwairm: exemple/depot#123' },
-      { id: 3, body: 'Swairm: exemple/depot#123' },
-    ],
-  });
-  const resultat = await lireBoardSwairm(board, new SwairmStatut(script()));
-  expect(resultat.sujets).toMatchObject([
-    { id: '12', carte: 1, conflit: [], vol: { cible: '12' } },
-    { id: '123', carte: null, conflit: [2, 3], vol: null },
-    { id: 'sans', carte: null, conflit: [], vol: null },
-  ]);
-  expect(resultat.cartes).toHaveLength(3);
-});
-
-test('assemblage : une erreur ne supprime pas la lecture réussie', async () => {
-  const { board } = lecteur(fixture('board'));
-  expect(await lireBoardSwairm(board, new SwairmStatut())).toMatchObject({
-    sujets: [],
-    cartes: [{ id: 1 }],
-    swairm: { etat: 'non-configure' },
-  });
-  expect(await lireBoardSwairm(board, new SwairmStatut(script('exit 2')))).toMatchObject({
-    sujets: [],
-    cartes: [{ id: 1 }],
-    swairm: { etat: 'erreur', erreur: 'lecture' },
-  });
-  const resultat = await lireBoardSwairm(lecteur({}).board, new SwairmStatut(script()));
-  expect(resultat).toMatchObject({
-    sujets: [
-      { id: '12', carte: null },
-      { id: '123', carte: null },
-      { id: 'sans', carte: null },
-    ],
-    board: { ok: false, kind: 'format' },
-    swairm: { etat: 'ok', data: { erreurs: statut.erreurs } },
-  });
 });

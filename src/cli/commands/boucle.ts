@@ -1,3 +1,4 @@
+import { libellesRefusAcceptation } from '../../shared/refus-acceptation.js';
 import { parseArgs } from 'node:util';
 import type { MesuresSujet } from '../../daemon/boucle/mesures-sujet.js';
 import type { ServiceBoucle } from '../../daemon/boucle/service.js';
@@ -10,7 +11,9 @@ import {
 } from '../../shared/affichage-mesures-boucle.js';
 import { callDaemon, resolveTarget } from '../client.js';
 
-const AIDE = `Usage : aid boucle mesures <sujet> [--json]
+const AIDE = `Usage : aid boucle statut <sujet> [--json]
+Affiche l’étape courante et l’historique de la boucle.
+        aid boucle mesures <sujet> [--json]
 Affiche le cumul du sujet et le détail de ses boucles et étapes.
         aid boucle preuves <sujet> [--json]
 Affiche les conditions du merge et son bloc de preuves.
@@ -85,14 +88,18 @@ export async function runBoucle(args: string[]): Promise<number> {
       console.error(AIDE);
       return 1;
     }
-    if ((commande !== 'mesures' && commande !== 'preuves') || !sujet || positionals.length !== 2) {
+    if (
+      (commande !== 'mesures' && commande !== 'preuves' && commande !== 'statut') ||
+      !sujet ||
+      positionals.length !== 2
+    ) {
       console.error(AIDE);
       return 1;
     }
     const { status, json } = await callDaemon(
       resolveTarget(resolvePaths()),
       'GET',
-      `/api/topics/${encodeURIComponent(sujet)}/boucle/${commande}`,
+      `/api/topics/${encodeURIComponent(sujet)}/boucle${commande === 'statut' ? '' : `/${commande}`}`,
     );
     if (status !== 200) {
       console.error(json.error ?? `Lecture des ${commande} impossible (HTTP ${status})`);
@@ -100,6 +107,36 @@ export async function runBoucle(args: string[]): Promise<number> {
     }
     if (values.json) {
       console.log(JSON.stringify(json, null, 2));
+    } else if (commande === 'statut') {
+      const etat = json as ReturnType<ServiceBoucle['lire']>;
+      console.log(etat.phase ?? 'Aucune boucle');
+      if (etat.escalade) console.log(`Escalade · ${etat.escalade.raison}`);
+      for (const etape of [
+        ...etat.historique,
+        ...(etat.etapeCourante ? [etat.etapeCourante] : []),
+      ]) {
+        const selection = etape.echelle;
+        const details = [
+          etape.type,
+          `tentative ${etape.tentative}`,
+          selection && `échelon ${selection.rang} · ${selection.fournisseur}`,
+          selection?.modele,
+          etape.acteur?.genre,
+          etape.modeleServi ?? etape.acteur?.modele,
+          etape.issue,
+          etape.refus &&
+            `Refus · ${libellesRefusAcceptation[etape.refus.raison]} · ${etape.refus.fichier}`,
+        ];
+        console.log(details.filter(Boolean).join(' · '));
+      }
+      for (const changement of etat.changements ?? []) {
+        console.log(
+          [changement.etape, changement.raison, changement.rang, changement.fournisseur]
+            .filter(Boolean)
+            .join(' · '),
+        );
+      }
+      if (etat.revueFournisseurUnique) console.log('Revue chez le seul fournisseur installé.');
     } else if (commande === 'preuves') {
       const { conditions, preuve, shaMerge, ecart } = json as ReturnType<
         ServiceBoucle['lirePreuves']

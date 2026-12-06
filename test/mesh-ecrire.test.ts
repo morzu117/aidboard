@@ -1,4 +1,3 @@
-import { propositionsSwairm } from '../src/daemon/swairm/propositions.js';
 import { envoiIncertain, libelleEnvoi } from '../web/src/data/ecritures.js';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -511,23 +510,34 @@ test('DM de 4 000 caractères ASCII : demande créée sans envoi au proxy', asyn
   expect(t.proxy.lignes).toHaveLength(0);
 });
 
-test('D288 : proposition liée à la confirmation, fermeture persistante uniquement après succès au téléphone', async () => {
+test('73.3 : une note ne consulte ni ne modifie sa proposition Swairm historique', async () => {
   const t = await preparer();
-  t.db
+  const { lastInsertRowid } = t.db
     .prepare(
       `INSERT INTO swairm_propositions (mesh, projet, sujet, etat, titre, carte, cree_a)
-    VALUES ('principal', 'exemple/depot', '41', 'merged', 'Un sujet', 42, '2026-11-10')`,
+       VALUES ('principal', 'exemple/depot', '41', 'merged', 'Un sujet', 42, '2026-11-10')`,
     )
     .run();
-  const p = propositionsSwairm(t.db)[0]!;
-  expect((await t.demander({ ...exemples[0], propositionSwairm: p.id + 1 })).statusCode).toBe(400);
-  expect((await t.demander({ ...exemples[1], propositionSwairm: p.id })).statusCode).toBe(400);
-  const r = await t.demander({ ...exemples[0], propositionSwairm: p.id });
-  expect(r.statusCode).toBe(202);
-  expect(t.proxy.lignes).toHaveLength(0);
-  expect(propositionsSwairm(t.db)).toHaveLength(1);
-  await t.oui(r.json().confirmation);
-  expect(t.proxy.lignes).toHaveLength(1);
-  expect(propositionsSwairm(t.db)).toEqual([]);
-  expect(propositionsSwairm(t.db)).toEqual([]);
+  const historique = t.db.prepare('SELECT * FROM swairm_propositions');
+  const avant = historique.all();
+  const preparerSql = vi.spyOn(t.db, 'prepare');
+  try {
+    const reponse = await t.demander({
+      ...exemples[0],
+      propositionSwairm: Number(lastInsertRowid),
+    });
+    expect([202, 400]).toContain(reponse.statusCode);
+    expect(t.proxy.lignes).toHaveLength(0);
+    if (reponse.statusCode === 202) {
+      const resultat = await t.oui(reponse.json().confirmation);
+      expect(resultat.envoi).toMatchObject({ code: 'succes' });
+      expect(t.proxy.lignes).toHaveLength(1);
+    }
+    expect.soft(historique.all()).toEqual(avant);
+    expect(
+      preparerSql.mock.calls.map(([sql]) => sql).filter((sql) => /swairm_propositions/i.test(sql)),
+    ).toEqual([]);
+  } finally {
+    preparerSql.mockRestore();
+  }
 });

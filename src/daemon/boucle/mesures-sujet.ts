@@ -43,9 +43,13 @@ export function lireMesuresSujet(enregistrements: ReturnType<typeof lirePourSuje
       id,
       phase: etat.phase,
       mesures: lireMesuresBoucle(etat.etapes, etat.chronologie),
-      etapes: etat.etapes.map(({ type, tentative, mesures }) => ({
+      changements: etat.changements ?? [],
+      etapes: etat.etapes.map(({ type, tentative, mesures, echelle, modeleServi, acteur }) => ({
         type,
         tentative,
+        echelle: echelle ?? null,
+        modeleServi: modeleServi ?? null,
+        acteur,
         mesures: mesures ? mesuresPubliques(mesures) : null,
       })),
     };

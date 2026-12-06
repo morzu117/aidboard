@@ -102,7 +102,6 @@ function snapshot(): StateSnapshot {
       },
     ],
     agentTransport: 'stream',
-    swairm: { enabled: true },
     mesh: {
       state: {
         ecritures: true,

@@ -13,16 +13,16 @@ import { FakeSocket, json, setup, snapshot } from './helpers.js';
 afterEach(cleanup);
 
 test('Swairm sans mesh : /swarph garde son contenu et la demande locale après la lecture des meshes', async () => {
-  const h = setup(<Swarph />, snapshot({ swairm: { enabled: true } }), '/swarph', {
+  const h = setup(<Swarph />, snapshot(), '/swarph', {
     'GET /api/meshes': json(200, [
       { nom: 'principal', cell: '', actif: false, erreur: null, etat: null, ecriture: false },
     ]),
-    'GET /api/swairm/ask/etat': json(200, {
+    'GET /api/avis/etat': json(200, {
       enCours: false,
       depuis: null,
       budgetUsd: 0.5,
     }),
-    'GET /api/swairm/asks': json(200, {
+    'GET /api/avis': json(200, {
       ok: true,
       data: { demandes: [] },
       readAt: '2026-11-13T10:00:00Z',
@@ -36,6 +36,12 @@ test('Swairm sans mesh : /swarph garde son contenu et la demande locale après l
   await waitFor(() => expect(bouton.disabled).toBe(false));
   expect(screen.queryByRole('region', { name: 'Demandes au mesh' })).toBeNull();
   expect(h.calls.some((c) => c.url.startsWith('/api/avis-mesh'))).toBe(false);
+  expect(h.calls).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ method: 'GET', url: '/api/avis/etat' }),
+      expect.objectContaining({ method: 'GET', url: '/api/avis' }),
+    ]),
+  );
 });
 
 for (const noms of [['principal'], ['principal', 'secondaire']]) {
@@ -55,10 +61,9 @@ for (const noms of [['principal'], ['principal', 'secondaire']]) {
       inbox: [],
       tailscaleManage: false,
     };
-    setup(
+    const h = setup(
       <Swarph />,
       snapshot({
-        swairm: { enabled: true },
         mesh: boite,
         meshes: Object.fromEntries(noms.map((nom) => [nom, boite])),
       }),
@@ -75,12 +80,12 @@ for (const noms of [['principal'], ['principal', 'secondaire']]) {
             ecriture: false,
           })),
         ),
-        'GET /api/swairm/ask/etat': json(200, {
+        'GET /api/avis/etat': json(200, {
           enCours: false,
           depuis: null,
           budgetUsd: 0.5,
         }),
-        'GET /api/swairm/asks': json(200, {
+        'GET /api/avis': json(200, {
           ok: true,
           data: { demandes: [] },
           readAt: '2026-11-13T10:00:00Z',
@@ -97,6 +102,12 @@ for (const noms of [['principal'], ['principal', 'secondaire']]) {
       ).toBe(false),
     );
     expect(screen.getByRole('region', { name: 'Déjà configuré' })).toBeTruthy();
+    expect(h.calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ method: 'GET', url: '/api/avis/etat' }),
+        expect.objectContaining({ method: 'GET', url: '/api/avis' }),
+      ]),
+    );
     expect(screen.queryByRole('combobox', { name: 'Mesh' }) !== null).toBe(noms.length > 1);
   });
 }

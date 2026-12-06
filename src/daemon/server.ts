@@ -11,7 +11,6 @@ import { CommitteeReader, CommitteeWriter } from './mesh/committee.js';
 import { registerAvisMeshRoutes } from './routes/avis-mesh.js';
 import { registerAidRoutes } from './routes/aid.js';
 import { SwairmPr } from './swairm/pr.js';
-import { SwairmStatut } from './swairm/statut.js';
 import { registerEcrituresRoutes } from './routes/ecritures.js';
 import { registerSwairmRoutes } from './routes/swairm.js';
 import { ServiceAvis } from './avis/service.js';
@@ -211,7 +210,6 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     deps.store,
     structural,
     deps.mesh ?? null,
-    !!deps.config.swairm.bin,
     deps.config.agents.transport,
     deps.meshes,
     deps.bwrapVersion,
@@ -234,8 +232,6 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
       strip: deps.config.env.strip,
     }),
     deps.board ?? null,
-    new SwairmStatut(deps.config.swairm.bin),
-    deps.db,
     new SwairmPr(deps.config.github.bin),
   );
   registerDaemonRoutes(app, {

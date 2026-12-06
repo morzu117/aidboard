@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, open, readdir, readFile, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { parseAsk, type Ask, type Asks } from '../../shared/swairm-ask.js';
+import { parseAsk, type Ask, type Asks } from '../../shared/avis.js';
 import {
   lancerFournisseur,
   validerAvis,
@@ -110,7 +110,7 @@ export async function lancerAvis(
     }),
   );
   const archive: Ask = {
-    format: 'swairm-ask/1',
+    format: 'aid-avis/1',
     id: '',
     genere_a: new Date().toISOString(),
     prompt_version: PROMPT_VERSION,
@@ -129,7 +129,7 @@ export async function lancerAvis(
 }
 
 export async function liste(dossier: string): Promise<Asks> {
-  const resultat: Asks = { format: 'swairm-asks/1', demandes: [], erreurs: [] };
+  const resultat: Asks = { format: 'aid-avis-liste/1', demandes: [], erreurs: [] };
   const fichiers = await readdir(dossier).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') return [];
     throw err;

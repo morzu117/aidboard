@@ -29,10 +29,12 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
+import { verifierBarrieres } from '../../acceptation/barrieres.js';
 import { verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
 import type { ConversationEvent } from '../../shared/conversation.js';
+import type { ReleveQuotaCompte } from '../conversation/driver.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
 import { artefactPresent, executer } from './conducteur.js';
@@ -54,10 +56,16 @@ import {
   type EtatBoucle,
   type EvenementBoucle,
   type Tentative,
+  type TraceLivraison,
 } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
 import { lirePerimetre } from './perimetre.js';
-import { bornerDelaiPreparation, budgetPreparationMs, lireReglagesBoucle } from './reglages.js';
+import {
+  bornerDelaiPreparation,
+  budgetPreparationMs,
+  lireReglagesBoucle,
+  type GenreAgent,
+} from './reglages.js';
 import {
   contexteConfigGitGlobale,
   lireManifesteBase,
@@ -91,12 +99,13 @@ type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
   ): ReturnType<DependancesConducteur['lancer']>;
 };
 type EvenementAgent =
-  | ({ type: 'turn_end'; texteFinal?: string | null } & Pick<
+  | ({ type: 'turn_end'; texteFinal?: string | null; ok?: boolean; error?: string } & Pick<
       Extract<ConversationEvent, { type: 'turn_end' }>,
       'usage' | 'durationMs' | 'costUsd'
     >)
   | Extract<ConversationEvent, { type: 'quota' }>
-  | { type: 'exit'; message?: string }
+  | ReleveQuotaCompte
+  | { type: 'exit'; code?: number | null; signal?: string | null; message?: string }
   | { type: 'needs_input'; question: string }
   | { type: 'session'; sessionId: string; modele?: string };
 interface Sujet {
@@ -478,6 +487,10 @@ export class ServiceBoucle {
       etapeCourante:
         courante?.issue === null && courante.type === typeCourant ? etapePublique(courante) : null,
       historique,
+      ...(etat?.changements && { changements: etat.changements }),
+      ...(etat?.revueFournisseurUnique !== undefined && {
+        revueFournisseurUnique: etat.revueFournisseurUnique,
+      }),
       ...(courante?.type === 'merge' && { conditions: conditionsPubliques(courante) }),
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
@@ -530,6 +543,10 @@ export class ServiceBoucle {
     return couvrirDiff(diff, etat.perimetre, etat.optionsAcceptation?.chemins ?? []);
   }
 
+  private agentDisponible(genre: GenreAgent) {
+    return this.deps.agents.disponible?.(genre) ?? true;
+  }
+
   private async reglages(sujet: Sujet, tete: string) {
     const disponible = this.deps.agents.disponible;
     const reglages = await lireReglagesBoucle(
@@ -537,10 +554,10 @@ export class ServiceBoucle {
       tete,
       disponible?.('codex') ? 'codex' : undefined,
     );
-    for (const genre of new Set(Object.values(reglages.genres))) {
-      if (disponible && !disponible(genre))
-        throw new AidHttpError(422, `${genre} introuvable dans le PATH du daemon`);
-    }
+    if (!reglages.echelle.some(({ fournisseur }) => this.agentDisponible(fournisseur)))
+      throw new AidHttpError(422, 'Aucun agent de l’échelle n’est installé');
+    if (!this.agentDisponible(reglages.genres.plan))
+      throw new AidHttpError(422, `${reglages.genres.plan} introuvable dans le PATH du daemon`);
     const livraisonDemandee = reglages.livraison;
     if (livraisonDemandee === 'preuves') {
       // Le même profil bubblewrap protège les agents et le gate.
@@ -935,6 +952,8 @@ export class ServiceBoucle {
         sujetId,
         etat: {
           phase: 'plan',
+          changements: [],
+          revueFournisseurUnique: false,
           reglages,
           livraison: reglages.livraison,
           ...(livraisonRepli && { livraisonRepli }),
@@ -950,6 +969,9 @@ export class ServiceBoucle {
           etapes: [
             {
               type: 'plan',
+              echelle: null,
+              echecsFond: 0,
+              echecsEnvironnement: 0,
               tentative: 1,
               agentId: null,
               debut,
@@ -1024,6 +1046,9 @@ export class ServiceBoucle {
       }
       Object.assign(boucle.etat, {
         go: tete,
+        fournisseursAuGo: (['claude', 'codex'] as const).filter((genre) =>
+          this.agentDisponible(genre),
+        ),
         heureGo: this.maintenant(),
         empreinteGo,
         metadonneesGit,
@@ -1208,6 +1233,75 @@ export class ServiceBoucle {
     };
   }
 
+  private choisirEchelon(
+    etat: EtatBoucle,
+    etape: Tentative,
+    echelle: NonNullable<EtatBoucle['reglages']>['echelle'],
+    rangMinimal: number,
+    memeEchelon = false,
+  ) {
+    if (etape.type !== 'dev' && etape.type !== 'acceptation') return;
+    const changements = (etat.changements ??= []);
+    const dernierRang = memeEchelon ? Math.min(rangMinimal, echelle.length) : echelle.length;
+    for (let rang = rangMinimal; rang <= dernierRang; rang++) {
+      const { fournisseur, modele = null } = echelle[rang - 1]!;
+      if (!this.agentDisponible(fournisseur)) {
+        changements.push({ etape: etape.type, raison: 'agent_absent', rang, fournisseur });
+        continue;
+      }
+      const precedente = etape.echelle;
+      etape.echelle = { rang, fournisseur, modele };
+      if (rang !== (precedente?.rang ?? 1)) {
+        etape.echecsFond = 0;
+        changements.push({ etape: etape.type, raison: 'echelle', ...etape.echelle });
+      }
+      return etape.echelle;
+    }
+  }
+
+  private reportQuota(etat: EtatBoucle, etape: Tentative) {
+    const genre = etape.acteur?.genre === 'claude' ? 'claude' : 'codex';
+    const autre = genre === 'claude' ? 'codex' : 'claude';
+    const autreDisponible = this.agentDisponible(autre);
+    if (etape.type === 'revue' && !autreDisponible && !this.agentDisponible(genre))
+      return 'revue_sans_fournisseur';
+    if (
+      !autreDisponible ||
+      etat.changements?.some(
+        ({ etape: type, raison }) => type === etape.type && raison === 'quota',
+      ) ||
+      (etape.type === 'revue' && autre === this.dernierDev(etat)?.acteur?.genre)
+    )
+      return 'quota';
+    return autre;
+  }
+
+  private dernierDev(etat: EtatBoucle) {
+    return etat.etapes.findLast(({ type, acteur }) => type === 'dev' && acteur);
+  }
+
+  private choisirRevue(etat: EtatBoucle, prefere: GenreAgent) {
+    const dernierDev = this.dernierDev(etat);
+    const autre: GenreAgent = prefere === 'claude' ? 'codex' : 'claude';
+    const disponibles = [prefere, autre].filter((genre) => this.agentDisponible(genre));
+    const independant = disponibles.find((genre) => genre !== dernierDev?.acteur?.genre);
+    const devReporte = etat.changements?.some(
+      ({ etape, raison }) => etape === 'dev' && raison === 'quota',
+    );
+    const uniqueAuGo = (etat.fournisseursAuGo ?? disponibles).length === 1;
+    const fournisseur = independant ?? (uniqueAuGo && !devReporte ? disponibles[0] : undefined);
+    etat.revueFournisseurUnique = !!fournisseur && !independant;
+    const precedente = etat.etapes.findLast(({ type, acteur }) => type === 'revue' && acteur);
+    if (independant && independant !== (precedente?.acteur?.genre ?? prefere)) {
+      (etat.changements ??= []).push({
+        etape: 'revue',
+        raison: 'revue_independante',
+        fournisseur: independant,
+      });
+    }
+    return fournisseur;
+  }
+
   private async conduire(
     boucle: Boucle,
     sujet: Sujet,
@@ -1231,10 +1325,43 @@ export class ServiceBoucle {
       }
       const contexte = await this.contexte(boucle, sujet);
       const etape = boucle.etat.etapes.at(-1)!;
+      let fournisseur: GenreAgent | undefined;
       if (action.type === 'lancer_etape' || action.type === 'lancer_gate') {
         const type = action.type === 'lancer_gate' ? 'gate' : action.etape;
         etape.echeance = etape.debut + contexte.reglages.delais[type] * 60_000;
         if (action.type === 'lancer_etape') {
+          if (boucle.etat.fournisseursAuGo?.some((genre) => !this.agentDisponible(genre)))
+            return await this.escalader(boucle, 'fournisseur_absent');
+          if (etape.fournisseurReport) {
+            fournisseur = etape.fournisseurReport;
+            if (action.etape === 'revue') {
+              if (fournisseur === this.dernierDev(boucle.etat)?.acteur?.genre)
+                return await this.escalader(boucle, 'quota');
+              boucle.etat.revueFournisseurUnique = false;
+            }
+            if (!this.agentDisponible(fournisseur)) return await this.escalader(boucle, 'quota');
+          } else if (action.etape === 'dev' || action.etape === 'acceptation') {
+            const choix = this.choisirEchelon(
+              boucle.etat,
+              etape,
+              contexte.reglages.echelle ?? [
+                { fournisseur: contexte.reglages.genres[action.etape] },
+              ],
+              action.rangMinimal ?? etape.echelle?.rang ?? 1,
+              action.memeEchelon,
+            );
+            if (!choix) {
+              const raison = action.memeEchelon ? 'cannot_evaluate' : 'echelle_epuisee';
+              return await this.escalader(boucle, raison);
+            }
+            fournisseur = choix.fournisseur;
+          } else if (action.etape === 'revue') {
+            fournisseur = this.choisirRevue(boucle.etat, contexte.reglages.genres.review);
+            if (!fournisseur) {
+              const aucun = !this.agentDisponible('claude') && !this.agentDisponible('codex');
+              return await this.escalader(boucle, aucun ? 'revue_sans_fournisseur' : 'quota');
+            }
+          }
           const page = action.etape === 'dev' ? 'dev-handoff' : 'plan';
           if (action.etape !== 'revue')
             boucle.etat.revisionAttendue = this.pageMemoire(boucle.etat, sujet, page)?.revision;
@@ -1255,6 +1382,9 @@ export class ServiceBoucle {
         lancer: (options) =>
           this.deps.agents.lancer({
             ...options,
+            ...(fournisseur && { genre: fournisseur }),
+            ...(!etape.fournisseurReport &&
+              etape.echelle?.modele && { modele: etape.echelle.modele }),
             sujetId: sujet.id,
             consignerGroupe: contexte.gate.consignerGroupe,
           }),
@@ -1275,9 +1405,40 @@ export class ServiceBoucle {
             throw new Error('Session déjà utilisée par une autre étape');
           etape.agentId = acteur.sessionId;
           etape.acteur = acteur;
+          if (
+            action.type === 'lancer_etape' &&
+            action.etape === 'revue' &&
+            boucle.etat.revueFournisseurUnique &&
+            fournisseur
+          ) {
+            etape.revueFournisseurUnique = true;
+            (boucle.etat.changements ??= []).push({
+              etape: 'revue',
+              raison: 'fournisseur_unique',
+              fournisseur,
+            });
+          }
+          if (action.type === 'lancer_etape' && etape.fournisseurReport) {
+            const changements = (boucle.etat.changements ??= []);
+            if (
+              !changements.some(({ etape, raison }) => etape === action.etape && raison === 'quota')
+            )
+              changements.push({
+                etape: action.etape,
+                raison: 'quota',
+                fournisseur: etape.fournisseurReport,
+              });
+          }
           this.sauver(boucle);
         },
-        escalader: (raison, constats) => this.escalader(boucle, raison, constats),
+        escalader: (raison, constats) =>
+          this.escalader(
+            boucle,
+            action.type === 'lancer_gate' && raison === 'cannot_evaluate'
+              ? 'controle_impossible'
+              : raison,
+            constats,
+          ),
         lancerGate: this.deps.lancerGate,
         gate: {
           isolation: () => {
@@ -1304,7 +1465,12 @@ export class ServiceBoucle {
         this.gates.delete(sujet.id);
         if (cause === 'arreter' || cause === 'fermer') return;
         if (await this.planChange(boucle, sujet)) return;
-        if (cause === 'tic') {
+        if (
+          cause === 'tic' ||
+          (boucle.etat.resultatGate?.issue === 'cannot_evaluate' &&
+            etape.echeance !== null &&
+            this.maintenant() >= etape.echeance)
+        ) {
           await this.appliquer(boucle, sujet, { type: 'tic' });
           return;
         }
@@ -1318,6 +1484,7 @@ export class ServiceBoucle {
           type: 'gate_termine',
           tete: resultat.tete,
           issue: resultat.issue,
+          codeSortie: resultat.codeSortie,
         });
       }
     } catch {
@@ -1367,9 +1534,10 @@ export class ServiceBoucle {
     evenement: EvenementAgent,
     reponse?: { texteFinal: string | null | undefined },
   ) {
-    if (this.fermeture || (evenement.type === 'quota' && evenement.statut === 'allowed')) return;
+    if (this.fermeture) return;
     if (this.preparation?.agentId === sessionId) {
-      if (evenement.type === 'session') return;
+      if (evenement.type === 'quota' && evenement.statut === 'allowed') return;
+      if (evenement.type === 'session' || evenement.type === 'quota_compte') return;
       await this.avecVerrou(verrouPreparation, async () => {
         const tentative = this.preparation;
         if (tentative?.agentId !== sessionId) return;
@@ -1410,11 +1578,44 @@ export class ServiceBoucle {
       const boucle = this.chercher(ligne.sujet_id);
       const etape = boucle?.etat.etapes.at(-1);
       if (!boucle || etape?.agentId !== sessionId || etape.issue !== null) return;
+      if (evenement.type === 'quota_compte') {
+        if (
+          etape.acteur?.genre === 'codex' &&
+          Number.isFinite(evenement.usedPercent) &&
+          evenement.usedPercent >= 0
+        ) {
+          etape.quotaCompteEpuise = evenement.usedPercent >= 100;
+          this.sauver(boucle);
+        }
+        return;
+      }
       if (evenement.type === 'quota') {
+        if (evenement.statut === 'allowed') {
+          delete etape.quotaRefuse;
+          delete etape.quotaCompteEpuise;
+          this.sauver(boucle);
+          return;
+        }
+        if (
+          evenement.statut === 'rejected' &&
+          (etape.acteur?.genre === 'claude' ||
+            (etape.acteur?.genre === 'codex' && evenement.kind === 'usageLimitExceeded'))
+        ) {
+          etape.quotaRefuse = true;
+          this.sauver(boucle);
+        }
         this.mesurerEvenement(boucle, etape, evenement);
         return;
       }
-      if (evenement.type === 'turn_end') this.mesurerEvenement(boucle, etape, evenement, reception);
+      if (evenement.type === 'turn_end') {
+        if (evenement.ok === true) {
+          etape.tourReussi = true;
+          delete etape.quotaRefuse;
+          delete etape.quotaCompteEpuise;
+          this.sauver(boucle);
+        }
+        this.mesurerEvenement(boucle, etape, evenement, reception);
+      }
       const sujet = this.sujet(boucle.sujetId);
       try {
         if (await this.planChange(boucle, sujet)) return;
@@ -1433,8 +1634,23 @@ export class ServiceBoucle {
             etape.modeleServi = evenement.modele;
           }
           this.sauver(boucle);
-        } else if (evenement.type === 'exit') {
-          await this.escalader(boucle, 'cannot_evaluate');
+        } else if (
+          evenement.type === 'exit' ||
+          (evenement.type === 'turn_end' &&
+            evenement.ok === false &&
+            (etape.quotaRefuse || etape.quotaCompteEpuise))
+        ) {
+          const reportQuota =
+            etape.quotaRefuse || etape.quotaCompteEpuise
+              ? this.reportQuota(boucle.etat, etape)
+              : undefined;
+          if (!reportQuota) await this.deps.agents.arreter(sessionId);
+          if (boucle.etat.phaseSuspendue) {
+            boucle.etat.phase = boucle.etat.phaseSuspendue;
+            delete boucle.etat.phaseSuspendue;
+            delete boucle.etat.escalade;
+          }
+          await this.appliquer(boucle, sujet, { ...evenement, type: 'sortie_agent', reportQuota });
         } else if (evenement.type === 'needs_input') {
           if (boucle.etat.phase === 'escalade') return;
           boucle.etat.phaseSuspendue = boucle.etat.phase;
@@ -1514,20 +1730,24 @@ export class ServiceBoucle {
       await this.escalader(boucle, 'scope', changementsDepot);
       return;
     }
-    let testsModifies = false;
-    if (etape.type === 'dev' && tests) {
-      const touches = (
-        await this.git(sujet, 'diff', '--name-only', '-z', tests.tete, tete, '--')
-      ).split('\0');
-      const chemins = contexte.gate.acceptation?.chemins ?? [];
-      testsModifies = touches.some(
-        (fichier) =>
-          tests.fichiers.includes(fichier) ||
-          chemins.some((chemin) => fichier.startsWith(chemin.replace(/\/+$/, '') + '/')),
-      );
+    let refusDev;
+    if (etape.type === 'dev') {
+      try {
+        refusDev = await verifierBarrieres({
+          depot: sujet.worktree,
+          base: tests?.tete ?? contexte.teteDepart,
+          tete,
+          fichiers: tests?.fichiers ?? [],
+          chemins: tests ? (contexte.gate.acceptation?.chemins ?? []) : [],
+          lireGit: gitBoucle,
+        });
+      } catch {
+        await this.appliquer(boucle, sujet, { type: 'controle_impossible', tete });
+        return;
+      }
     }
     // Le relevé d’entrée du gate couvre aussi la sortie d’un dev qui lui passe la main.
-    const versGate = etape.type === 'dev' && artefact && !testsModifies;
+    const versGate = etape.type === 'dev' && artefact && !refusDev;
     if (!versGate) {
       const changements = empreinte
         ? comparerEmpreintes(
@@ -1548,9 +1768,8 @@ export class ServiceBoucle {
       await this.appliquer(boucle, sujet, { type: 'tete_modifiee', tete });
       return;
     }
-    if (testsModifies) {
-      boucle.etat.tete = tete;
-      await this.appliquer(boucle, sujet, { type: 'tests_modifies' });
+    if (refusDev) {
+      await this.appliquer(boucle, sujet, { type: 'tests_modifies', tete, refus: refusDev });
       return;
     }
     if (!artefact) {
@@ -1901,6 +2120,10 @@ export class ServiceBoucle {
       const [patchId] = (await gitBoucle(depot, ['patch-id', '--stable'], patch))
         .trim()
         .split(/\s+/);
+      const acteurEffectif = (type: 'dev' | 'revue'): TraceLivraison['dev'] => {
+        const { acteur } = etat.etapes.findLast((etape) => etape.type === type) ?? {};
+        return acteur ? { fournisseur: acteur.genre, modele: acteur.modele } : null;
+      };
       nomErreur = 'preuve';
       etape.preuve = construirePreuve(
         repo,
@@ -1913,6 +2136,12 @@ export class ServiceBoucle {
         faits.acceptation?.points.slice() ?? [],
         etat.resultatGate?.codeSortie ?? NaN,
         etat.interventions ?? 0,
+        {
+          dev: acteurEffectif('dev'),
+          revue: acteurEffectif('revue'),
+          revueFournisseurUnique: etat.revueFournisseurUnique ?? false,
+          changements: etat.changements ?? [],
+        },
       );
       etape.tentativeMerge = true;
       this.sauver(boucle);

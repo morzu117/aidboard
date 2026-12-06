@@ -54,7 +54,7 @@ function Contenu() {
           Cockpit du commandant
         </Link>
       )}
-      {state?.swairm?.enabled && <DemandesAvis />}
+      <DemandesAvis />
       {mesh ? (
         <section className="groupe" data-node="swarph.configure" aria-label="Déjà configuré">
           <article className="element">

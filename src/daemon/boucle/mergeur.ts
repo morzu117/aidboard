@@ -3,7 +3,7 @@ import { jsonCanonique, type ParametresActions } from '../../shared/pda.js';
 import type { Db } from '../db.js';
 import type { EntreeAction } from '../confirmations/porte.js';
 import { lire } from './depot.js';
-import type { EtatBoucle, PreuveMerge } from './etat.js';
+import type { EtatBoucle, PreuveMerge, TraceLivraison } from './etat.js';
 import { lireReglagesBoucle } from './reglages.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -147,6 +147,7 @@ export function construirePreuve(
   points: string[],
   codeSortie: number,
   interventions: number,
+  trace?: TraceLivraison,
 ): PreuveMerge {
   const nombres = points.map(Number);
   if (
@@ -180,6 +181,8 @@ export function construirePreuve(
       points: nombres,
       gate: { codeSortie, points: points.length },
       interventions,
+      ...trace,
+      revueFournisseurUnique: trace?.revueFournisseurUnique ?? false,
     },
   };
 }
