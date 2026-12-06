@@ -184,6 +184,13 @@ _Acceptation._ Un testeur Codex a écrit 18 cas dans `test/boucle/passage-servic
 
 L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des actions et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
 
+_Acceptation._ Un testeur Codex a écrit :
+- deux tests de l'API (champ `passages`, escalade fusionnée par ordre chronologique, boucle ancienne vide) ;
+- cinq cas de la CLI dans `test/boucle/passages-cli.test.ts` : texte, `--json` validé par `lirePassage`, les deux états vides en code 0, et un sujet inconnu en code 1 ;
+- deux e2e dans `e2e/boucle-passages.spec.ts`, avec le vrai daemon, bwrap et les clics sur Boucle, Lancer et GO. L'un mène la boucle nominale jusqu'au merge et relit les blocs reçus par le dev et par la revue. L'autre mène un handoff invalide jusqu'à l'escalade `ambiguity`.
+
+Une seule ligne existante a changé (`routes.test.ts`). Le faux agent de scénario ne reçoit que des ajouts.
+
 ## 5. Réponses de Julien (6 décembre)
 
 1. Le périmètre couvre le handoff et l'enveloppe. Tout reste local, sans export vers le mesh.
