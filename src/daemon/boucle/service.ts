@@ -1046,6 +1046,9 @@ export class ServiceBoucle {
       }
       Object.assign(boucle.etat, {
         go: tete,
+        fournisseursAuGo: (['claude', 'codex'] as const).filter((genre) =>
+          this.agentDisponible(genre),
+        ),
         heureGo: this.maintenant(),
         empreinteGo,
         metadonneesGit,
@@ -1285,7 +1288,8 @@ export class ServiceBoucle {
     const devReporte = etat.changements?.some(
       ({ etape, raison }) => etape === 'dev' && raison === 'quota',
     );
-    const fournisseur = independant ?? (devReporte ? undefined : disponibles[0]);
+    const uniqueAuGo = (etat.fournisseursAuGo ?? disponibles).length === 1;
+    const fournisseur = independant ?? (uniqueAuGo && !devReporte ? disponibles[0] : undefined);
     etat.revueFournisseurUnique = !!fournisseur && !independant;
     const precedente = etat.etapes.findLast(({ type, acteur }) => type === 'revue' && acteur);
     if (independant && independant !== (precedente?.acteur?.genre ?? prefere)) {
@@ -1326,6 +1330,8 @@ export class ServiceBoucle {
         const type = action.type === 'lancer_gate' ? 'gate' : action.etape;
         etape.echeance = etape.debut + contexte.reglages.delais[type] * 60_000;
         if (action.type === 'lancer_etape') {
+          if (boucle.etat.fournisseursAuGo?.some((genre) => !this.agentDisponible(genre)))
+            return await this.escalader(boucle, 'fournisseur_absent');
           if (etape.fournisseurReport) {
             fournisseur = etape.fournisseurReport;
             if (action.etape === 'revue') {
@@ -1399,6 +1405,19 @@ export class ServiceBoucle {
             throw new Error('Session déjà utilisée par une autre étape');
           etape.agentId = acteur.sessionId;
           etape.acteur = acteur;
+          if (
+            action.type === 'lancer_etape' &&
+            action.etape === 'revue' &&
+            boucle.etat.revueFournisseurUnique &&
+            fournisseur
+          ) {
+            etape.revueFournisseurUnique = true;
+            (boucle.etat.changements ??= []).push({
+              etape: 'revue',
+              raison: 'fournisseur_unique',
+              fournisseur,
+            });
+          }
           if (action.type === 'lancer_etape' && etape.fournisseurReport) {
             const changements = (boucle.etat.changements ??= []);
             if (
@@ -1515,8 +1534,9 @@ export class ServiceBoucle {
     evenement: EvenementAgent,
     reponse?: { texteFinal: string | null | undefined },
   ) {
-    if (this.fermeture || (evenement.type === 'quota' && evenement.statut === 'allowed')) return;
+    if (this.fermeture) return;
     if (this.preparation?.agentId === sessionId) {
+      if (evenement.type === 'quota' && evenement.statut === 'allowed') return;
       if (evenement.type === 'session' || evenement.type === 'quota_compte') return;
       await this.avecVerrou(verrouPreparation, async () => {
         const tentative = this.preparation;
@@ -1570,11 +1590,16 @@ export class ServiceBoucle {
         return;
       }
       if (evenement.type === 'quota') {
+        if (evenement.statut === 'allowed') {
+          delete etape.quotaRefuse;
+          delete etape.quotaCompteEpuise;
+          this.sauver(boucle);
+          return;
+        }
         if (
           evenement.statut === 'rejected' &&
           (etape.acteur?.genre === 'claude' ||
-            (etape.acteur?.genre === 'codex' &&
-              (evenement.kind === 'usageLimitExceeded' || evenement.kind === 'rateLimitExceeded')))
+            (etape.acteur?.genre === 'codex' && evenement.kind === 'usageLimitExceeded'))
         ) {
           etape.quotaRefuse = true;
           this.sauver(boucle);
@@ -1582,7 +1607,15 @@ export class ServiceBoucle {
         this.mesurerEvenement(boucle, etape, evenement);
         return;
       }
-      if (evenement.type === 'turn_end') this.mesurerEvenement(boucle, etape, evenement, reception);
+      if (evenement.type === 'turn_end') {
+        if (evenement.ok === true) {
+          etape.tourReussi = true;
+          delete etape.quotaRefuse;
+          delete etape.quotaCompteEpuise;
+          this.sauver(boucle);
+        }
+        this.mesurerEvenement(boucle, etape, evenement, reception);
+      }
       const sujet = this.sujet(boucle.sujetId);
       try {
         if (await this.planChange(boucle, sujet)) return;

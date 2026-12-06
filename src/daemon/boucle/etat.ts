@@ -27,7 +27,7 @@ export interface EchelonEffectif {
 
 export interface ChangementBoucle {
   etape: EtapeAgent;
-  raison: 'echelle' | 'agent_absent' | 'revue_independante' | 'quota';
+  raison: 'echelle' | 'agent_absent' | 'revue_independante' | 'quota' | 'fournisseur_unique';
   fournisseur: GenreAgent;
   rang?: number;
   modele?: string | null;
@@ -83,6 +83,9 @@ export interface Tentative {
   quotaRefuse?: true;
   quotaCompteEpuise?: boolean;
   fournisseurReport?: GenreAgent;
+  tourReussi?: true;
+  environnement?: 'erreur_lancement';
+  revueFournisseurUnique?: true;
   verdictsMerge?: string[];
   conditionsMerge?: (ConditionMerge | ConditionRefusee)[];
   derniereCi?: number;
@@ -115,6 +118,7 @@ export interface EtatBoucle {
   acceptation: boolean;
   redevCap: number;
   changements?: ChangementBoucle[];
+  fournisseursAuGo?: GenreAgent[];
   revueFournisseurUnique?: boolean;
   redevs: number;
   tete: string;
@@ -247,6 +251,8 @@ export function transition(
       const suite = lancer(phase, etatDepart);
       const nouvelle = suite.etat.etapes.at(-1)!;
       nouvelle.echecsFond = monte ? 0 : echecsFond;
+      if (!monte && precedente?.fournisseurReport)
+        nouvelle.fournisseurReport = precedente.fournisseurReport;
       suite.etat = { ...suite.etat, ...portes, redevs: etat.redevs + 1 };
       suite.actions = [
         ...actions,
@@ -504,9 +510,20 @@ export function transition(
           { ...etat, etapes: clore('delai_depasse') },
           reportQuota ? arreter() : [],
         );
-      if (reportQuota || evenement.signal) {
+      const erreurLancement = !reportQuota && !evenement.signal && !tentative.tourReussi;
+      if (reportQuota || evenement.signal || erreurLancement) {
         const echecsEnvironnement = (tentative.echecsEnvironnement ?? 0) + 1;
-        const fini = { ...etat, etapes: clore('cannot_evaluate') };
+        const fini = {
+          ...etat,
+          etapes: erreurLancement
+            ? etapes({
+                issue: 'cannot_evaluate',
+                fin: maintenant,
+                teteArrivee: etat.tete,
+                environnement: 'erreur_lancement',
+              })
+            : clore('cannot_evaluate'),
+        };
         const actions = reportQuota ? arreter() : [];
         if (echecsEnvironnement > (etat.reglages?.envCap ?? 3))
           return escalader('environnement_repete', fini, actions);

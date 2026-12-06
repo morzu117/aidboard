@@ -421,6 +421,13 @@ export async function startDaemon(
             modele,
             consignerGroupe,
           });
+          if (genre === 'claude') {
+            // Le gestionnaire réserve les relevés allowed à la mesure du compte.
+            agents.getStream(agent.id)?.driver.onEvent((evenement) => {
+              if (evenement.type === 'quota' && evenement.statut === 'allowed')
+                void boucle.traiterEvenementAgent(agent.id, evenement).catch(journalBoucle);
+            });
+          }
           const lectureSeule = role === 'plan' || role === 'review';
           let texteFinal: string | null | undefined;
           agents.observerBoucle(agent.id, (evenement) => {
