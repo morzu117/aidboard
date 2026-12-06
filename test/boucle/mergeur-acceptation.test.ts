@@ -74,6 +74,7 @@ type Options = {
   prExistante?: boolean;
   arme?: boolean;
   revue?: 'independante' | 'unique' | 'reportee';
+  changementDev?: 'echelle' | 'quota';
 };
 
 const nettoyages: Array<() => void | Promise<void>> = [];
@@ -244,13 +245,16 @@ async function preparer(options: Options = {}) {
   const distant = join(dossier, 'exemple', 'depot.git');
   // Le nom du dépôt de l'URL est celui renvoyé par le faux gh.
   sh(clone, 'remote', 'set-url', 'origin', pathToFileURL(distant).href);
+  const reglagesEchelle = options.changementDev
+    ? '  echelle: [{ fournisseur: claude, modele: sonnet }, { fournisseur: codex, modele: modele-choisi-fictif }]\n'
+    : '';
   const manifeste = (livraison: 'humain' | 'preuves') => `project: { namespace: aid }
 phases: [plan, acceptation, dev, review]
 capabilities: { dev_agent: claude, review_agent: codex }
 gates: { gate: "exit 0" }
-acceptation: { chemins: ["test/"], lancer: { "test/": "node {fichiers}" } }
+${options.changementDev ? 'guardrails: { redev_cap: 1 }\n' : ''}acceptation: { chemins: ["test/"], lancer: { "test/": "node {fichiers}" } }
 boucle:
-  livraison: ${livraison}
+${reglagesEchelle}  livraison: ${livraison}
   strategie_merge: ${options.strategie ?? 'squash'}
   delais: { merge: 2, ci: 5 }
 `;
@@ -291,6 +295,10 @@ boucle:
   const appareil = options.arme ? await pda.appareil() : undefined;
   let codexInstalle = options.revue === undefined || options.revue === 'independante';
   let sessionRevue = 'session-review';
+  let sessionDev = 'session-dev';
+  let lancementsDev = 0;
+  let gatesRouges = options.changementDev === 'echelle' ? 2 : 0;
+  let fournisseurRevue: 'claude' | 'codex';
 
   function ouvrir() {
     actions = { store: new EventStore(db), paths, queue: new WorkspaceQueue() };
@@ -333,12 +341,17 @@ boucle:
       porte,
       maintenant: () => heure,
       agents: {
-        lancer: async ({ role, genre }: { role: RoleEtape; genre: 'claude' | 'codex' }) => ({
-          sessionId: role === 'review' ? sessionRevue : `session-${role}`,
-          role,
-          genre,
-          modele: 'modele-fictif',
-        }),
+        lancer: async ({ role, genre }: { role: RoleEtape; genre: 'claude' | 'codex' }) => {
+          if (role === 'review') fournisseurRevue = genre;
+          if (role === 'dev') sessionDev = `session-dev-${++lancementsDev}`;
+          return {
+            sessionId:
+              role === 'review' ? sessionRevue : role === 'dev' ? sessionDev : `session-${role}`,
+            role,
+            genre,
+            modele: 'modele-fictif',
+          };
+        },
         ecrire: async () => {},
         arreter: async () => {},
         disponible: (genre: 'claude' | 'codex') => genre === 'claude' || codexInstalle,
@@ -356,8 +369,9 @@ boucle:
       }),
       lancerGate: async ({ tete }: { tete: string }) => ({
         tete,
-        issue: 'pass' as const,
-        codeSortie: 0,
+        ...(gatesRouges-- > 0
+          ? { issue: 'fail' as const, codeSortie: 1 }
+          : { issue: 'pass' as const, codeSortie: 0 }),
         dureeMs: 1,
         journal: `${textePrive} ${join(dossier, 'rapport-prive')}`,
         fichiersAcceptation: ['test/note.cjs'],
@@ -404,14 +418,30 @@ boucle:
     );
     await service.traiterEvenementAgent('session-acceptation', { type: 'turn_end' });
     expect(service.lire(sujet)).toMatchObject({ phase: 'dev' });
-    await service.traiterEvenementAgent('session-dev', {
+    if (options.changementDev === 'quota') {
+      await service.traiterEvenementAgent(sessionDev, {
+        type: 'quota',
+        statut: 'rejected',
+        kind: 'five_hour',
+        resetsAt: null,
+      });
+      await service.traiterEvenementAgent(sessionDev, { type: 'exit', code: 1, signal: null });
+    }
+    const essaisRouges = gatesRouges;
+    for (let essai = 0; essai < essaisRouges; essai++) {
+      commitFile(depot, 'note.md', `Note intermédiaire ${essai}.`);
+      await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'append' }, { author: 'test' });
+      await service.traiterEvenementAgent(sessionDev, { type: 'turn_end' });
+      expect(service.lire(sujet)).toMatchObject({ phase: 'dev' });
+    }
+    await service.traiterEvenementAgent(sessionDev, {
       type: 'session',
-      sessionId: 'session-dev',
-      modele: 'claude-modele-fictif',
+      sessionId: sessionDev,
+      modele: options.changementDev ? 'codex-dev-servi-fictif' : 'claude-modele-fictif',
     });
     commitFile(depot, 'note.md', 'Une note.');
-    await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'create' }, { author: 'test' });
-    await service.traiterEvenementAgent('session-dev', { type: 'turn_end' });
+    await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'append' }, { author: 'test' });
+    await service.traiterEvenementAgent(sessionDev, { type: 'turn_end' });
     expect(service.lire(sujet)).toMatchObject({ phase: 'revue' });
     if (options.revue === 'reportee') {
       expect(service.lire(sujet).etapeCourante?.acteur?.genre).toBe('claude');
@@ -429,7 +459,7 @@ boucle:
     await service.traiterEvenementAgent(sessionRevue, {
       type: 'session',
       sessionId: sessionRevue,
-      modele: codexInstalle ? 'codex-modele-fictif' : 'claude-revue-fictive',
+      modele: fournisseurRevue === 'codex' ? 'codex-modele-fictif' : 'claude-revue-fictive',
     });
     return sh(depot, 'rev-parse', 'HEAD');
   }
@@ -784,8 +814,14 @@ test.each([
     expect(preuve.aid).toMatchObject({
       dev: { fournisseur: 'claude', modele: 'claude-modele-fictif' },
       revue: { fournisseur, modele },
-      changements:
-        revue === 'reportee' ? [{ etape: 'revue', raison: 'quota', fournisseur: 'codex' }] : [],
+      changements: [
+        ...(revue === 'independante'
+          ? []
+          : [{ etape: 'revue', raison: 'fournisseur_unique', fournisseur: 'claude' }]),
+        ...(revue === 'reportee'
+          ? [{ etape: 'revue', raison: 'quota', fournisseur: 'codex' }]
+          : []),
+      ],
     });
     expect(preuve.aid.revueFournisseurUnique).toBe(drapeau);
   },
@@ -1013,3 +1049,34 @@ test('en mode humain la boucle livrée ne pousse, n’ouvre et ne merge rien', a
   expect(montage.appelsGh('create')).toEqual([]);
   expect(montage.appelsGh('merge')).toEqual([]);
 }, 20_000);
+
+test.each([
+  { raison: 'echelle', detail: { rang: 2, modele: 'modele-choisi-fictif' } },
+  { raison: 'quota', detail: {} },
+] as const)(
+  '73.9 : la boucle livre une preuve aid-preuve/1 après un changement de dev ($raison)',
+  async ({ raison, detail }) => {
+    const montage = await preparer({ changementDev: raison });
+    const tete = await entrerEnAttente(montage);
+    await montage.tic(2 * minute);
+    verifierMerge(montage, 'squash', tete);
+
+    const corps = sh(montage.distant, 'show', '-s', '--format=%B', 'refs/aid/fusion');
+    const bloc = corps.match(/^```aid-preuve\/1\r?\n([\s\S]*?)\r?\n```$/m)?.[1];
+    expect(bloc).toBeDefined();
+    expect(JSON.parse(bloc!)).toMatchObject({
+      head: tete,
+      aid: {
+        version: 1,
+        dev: { fournisseur: 'codex', modele: 'codex-dev-servi-fictif' },
+        revue: { fournisseur: 'claude', modele: 'claude-revue-fictive' },
+        revueFournisseurUnique: false,
+        changements: [
+          { etape: 'dev', raison, fournisseur: 'codex', ...detail },
+          { etape: 'revue', raison: 'revue_independante', fournisseur: 'claude' },
+        ],
+      },
+    });
+  },
+  20_000,
+);

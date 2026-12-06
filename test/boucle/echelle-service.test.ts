@@ -128,11 +128,12 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
     envoyer,
     installes,
     appels: () => lancer.mock.calls.map(([appel]) => appel),
-    async go() {
+    async go(avantGo?: () => void) {
       await expect(service.lancer(sujet), 'La boucle doit lancer le plan').resolves.toBeUndefined();
       await page('plan', '## 73.4 — Note fictive\nModifier la note.');
       await envoyer({ type: 'turn_end' });
       expect(lire()).toMatchObject({ phase: 'attente_go' });
+      avantGo?.();
       await service.go(sujet);
     },
     async finirAcceptation(
@@ -204,30 +205,88 @@ test('un gate rouge utilise deux essais par échelon avec redev_cap=1, puis épu
   ]);
 }, 20_000);
 
-test('une sortie de fond en acceptation monte malgré le texte de l’agent', async () => {
-  const boucle = monter({ acceptation: true });
-  await boucle.go();
-  expect(boucle.lire().phase).toBe('acceptation');
-  for (let essai = 0; essai < 2; essai++) {
-    const sortie = {
-      type: 'exit',
-      code: 1,
-      signal: null,
-      message: "erreur d'environnement",
-    } as const;
-    await boucle.envoyer(sortie);
-  }
-  expect(boucle.lire()).toMatchObject({
-    phase: 'acceptation',
-    etapeCourante: {
-      echelle: { rang: 2 },
-      echecsFond: 0,
-      echecsEnvironnement: 0,
-      acteur: { genre: 'codex' },
-    },
-    changements: [{ etape: 'acceptation', raison: 'echelle', rang: 2 }],
-  });
-}, 20_000);
+const sortieNonNulle = {
+  type: 'exit',
+  code: 1,
+  signal: null,
+  message: 'Message fictif de l’agent',
+} as const;
+
+test.each(['dev', 'acceptation'] as const)(
+  '73.9 : deux sorties avant tout tour réussi en %s épuisent env_cap sans montée',
+  async (etape) => {
+    const boucle = monter({ acceptation: etape === 'acceptation' });
+    await boucle.go();
+    // Le budget de fond déjà entamé doit rester intact après un échec de lancement.
+    const echecsFond = etape === 'dev' ? 1 : 0;
+    if (etape === 'dev') await boucle.gate('fail');
+    const avant = boucle.lire().etapeCourante!;
+    await boucle.envoyer(sortieNonNulle);
+    expect(boucle.lire()).toMatchObject({
+      phase: etape,
+      etapeCourante: {
+        tentative: avant.tentative + 1,
+        echelle: { rang: 1, fournisseur: 'claude', modele: 'sonnet' },
+        echecsFond,
+        echecsEnvironnement: 1,
+        acteur: { genre: 'claude' },
+      },
+      historique: expect.arrayContaining([
+        expect.objectContaining({
+          type: etape,
+          tentative: avant.tentative,
+          issue: 'erreur_lancement',
+        }),
+      ]),
+      changements: [],
+    });
+    expect(boucle.lire().etapeCourante?.agentId).not.toBe(avant.agentId);
+
+    await boucle.envoyer(sortieNonNulle);
+    expect(boucle.lire()).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: 'environnement_repete' },
+      etapeCourante: null,
+      changements: [],
+    });
+    expect(boucle.appels().map(({ role, genre }) => [role, genre])).toEqual([
+      ['plan', 'claude'],
+      ...(etape === 'dev' ? [['dev', 'claude']] : []),
+      [etape, 'claude'],
+      [etape, 'claude'],
+    ]);
+  },
+  20_000,
+);
+
+test.each(['dev', 'acceptation'] as const)(
+  '73.9 : une sortie non nulle après un tour réussi en %s compte au fond',
+  async (etape) => {
+    const boucle = monter({ acceptation: etape === 'acceptation' });
+    await boucle.go();
+    for (let essai = 0; essai < 2; essai++) {
+      const agent = boucle.lire().etapeCourante?.agentId;
+      // Le tour réussit, mais sans artefact : la boucle redemande la pièce au même agent.
+      await boucle.envoyer({ type: 'turn_end', ok: true });
+      expect(boucle.lire()).toMatchObject({
+        phase: etape,
+        etapeCourante: { agentId: agent, echecsFond: essai, echecsEnvironnement: 0 },
+      });
+      await boucle.envoyer(sortieNonNulle);
+      expect(boucle.lire()).toMatchObject({
+        phase: etape,
+        etapeCourante: {
+          echelle: { rang: essai + 1 },
+          echecsFond: essai === 0 ? 1 : 0,
+          echecsEnvironnement: 0,
+          acteur: { genre: essai === 0 ? 'claude' : 'codex' },
+        },
+        changements: essai === 0 ? [] : [{ etape, raison: 'echelle', rang: 2 }],
+      });
+    }
+  },
+  20_000,
+);
 
 test.each([
   ['délai', 'delai_depasse'],
@@ -368,14 +427,14 @@ test('refuse dès le lancement une échelle sans aucun agent installé', async (
   expect(boucle.lire().phase).toBeNull();
 }, 20_000);
 
-test('vérifie les fournisseurs disponibles au lancement de la revue', async () => {
-  const boucle = monter();
-  await boucle.go();
-  boucle.installes.clear();
+test('73.9 : un fournisseur présent au GO qui disparaît bloque la revue', async () => {
+  const boucle = monter({ presents: ['claude'] });
+  await boucle.go(() => boucle.installes.add('codex'));
+  boucle.installes.delete('codex');
   await boucle.gate('pass');
   expect(boucle.lire()).toMatchObject({
     phase: 'escalade',
-    escalade: { raison: 'revue_sans_fournisseur' },
+    escalade: { raison: 'fournisseur_absent' },
   });
   expect(boucle.appels().filter(({ role }) => role === 'review')).toEqual([]);
 }, 20_000);
@@ -466,7 +525,7 @@ test('saute aussi un échelon absent rencontré après des échecs de fond', asy
 }, 20_000);
 
 test.each(['plan', 'revue'] as const)(
-  'les sorties en échec de fond en %s ne démarrent jamais un échelon',
+  'les sorties non nulles en %s ne démarrent jamais un échelon',
   async (etape) => {
     const boucle = monter();
     if (etape === 'plan') {

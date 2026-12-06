@@ -16,14 +16,26 @@ interface Lancement {
 }
 
 test.each([
-  { premier: 'claude', report: 'codex', motif: 'rejected et sortie' },
-  { premier: 'claude', report: 'codex', motif: 'rejected et résultat en erreur' },
-  { premier: 'codex', report: 'claude', motif: 'fenêtre primaire à 100 % et sortie' },
-  { premier: 'codex', report: 'claude', motif: 'fenêtre secondaire à 100 % et tour failed' },
-  { premier: 'codex', report: 'claude', motif: 'refus RPC structuré' },
+  { premier: 'claude', report: 'codex', motif: 'rejected et sortie', etape: 'plan' },
+  { premier: 'claude', report: 'codex', motif: 'rejected et résultat en erreur', etape: 'plan' },
+  {
+    premier: 'codex',
+    report: 'claude',
+    motif: 'fenêtre primaire à 100 % et sortie',
+    etape: 'plan',
+  },
+  {
+    premier: 'codex',
+    report: 'claude',
+    motif: 'fenêtre secondaire à 100 % et tour failed',
+    etape: 'plan',
+  },
+  { premier: 'codex', report: 'claude', motif: 'refus RPC structuré', etape: 'plan' },
+  { premier: 'claude', report: 'codex', motif: 'rejected et sortie', etape: 'dev' },
+  { premier: 'codex', report: 'claude', motif: 'fenêtre primaire à 100 % et sortie', etape: 'dev' },
 ] as const)(
-  '$premier ($motif) : le plan reporté chez $report reçoit le même profil bwrap et environnement',
-  async ({ premier, report, motif }) => {
+  '$premier ($motif) : le rôle $etape reporté chez $report reçoit le même profil bwrap et environnement',
+  async ({ premier, report, motif, etape }) => {
     const { racine } = bac();
     const { clone } = makeOriginAndClone(racine);
     commitFile(
@@ -70,7 +82,8 @@ exec "$@"
     const pilote = join(racine, 'pilote.mjs');
     writeFileSync(
       pilote,
-      `import { createInterface } from 'node:readline';
+      `import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 const [genre, ...args] = process.argv.slice(2);
 if (args.includes('--version')) {
   console.log(genre === 'claude' ? '2.1.0' : 'codex-cli 0.166.0');
@@ -78,6 +91,10 @@ if (args.includes('--version')) {
 }
 const bloquer = genre === ${JSON.stringify(premier)};
 const motif = ${JSON.stringify(motif)};
+const terminerPlan = ${JSON.stringify(etape === 'dev')} &&
+  JSON.parse(readFileSync(${JSON.stringify(journal)}, 'utf8').split('\\n')[0]).agentId === process.env.AID_AGENT;
+const plan = ${JSON.stringify('## 73.9 — Note fictive\nModifier la note.')};
+const fil = terminerPlan ? 'fil-plan-fictif' : 'fil-fictif';
 let signale = false;
 const envoyer = (message) => console.log(JSON.stringify(message));
 const sortir = () => process.stdout.write('', () => process.exit(1));
@@ -86,6 +103,10 @@ for await (const ligne of createInterface({ input: process.stdin })) {
   if (genre === 'claude') {
     if (message.type !== 'user' || !bloquer || signale) continue;
     signale = true;
+    if (terminerPlan) {
+      envoyer({ type: 'result', subtype: 'success', result: plan });
+      continue;
+    }
     envoyer({
       type: 'rate_limit_event',
       rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour' },
@@ -94,9 +115,19 @@ for await (const ligne of createInterface({ input: process.stdin })) {
     else envoyer({ type: 'result', subtype: 'error_during_execution', is_error: true });
   } else if (message.id !== undefined) {
     const repondre = (result) => envoyer({ jsonrpc: '2.0', id: message.id, result });
-    if (message.method === 'thread/start') repondre({ thread: { id: 'fil-fictif' } });
+    if (message.method === 'thread/start') repondre({ thread: { id: fil } });
     else if (message.method === 'turn/start' && bloquer && !signale) {
       signale = true;
+      if (terminerPlan) {
+        const turn = { id: 'tour-plan-fictif', status: 'completed' };
+        repondre({ turn });
+        envoyer({
+          method: 'item/completed',
+          params: { threadId: fil, turnId: turn.id, item: { id: 'reponse-fictive', type: 'agentMessage', text: plan, phase: 'final_answer' } },
+        });
+        envoyer({ method: 'turn/completed', params: { threadId: fil, turn } });
+        continue;
+      }
       if (motif === 'refus RPC structuré') {
         envoyer({
           jsonrpc: '2.0',
@@ -113,7 +144,7 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         params: { rateLimits: { primary: { usedPercent: sortie ? 100 : 23 }, secondary: { usedPercent: sortie ? 23 : 100 } } },
       });
       if (sortie) sortir();
-      else envoyer({ method: 'turn/completed', params: { threadId: 'fil-fictif', turn } });
+      else envoyer({ method: 'turn/completed', params: { threadId: fil, turn } });
     } else repondre({});
   }
 }
@@ -156,13 +187,24 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         () => expect(lire().length, 'Le plan doit passer par le témoin bwrap').toBeGreaterThan(0),
         { timeout: 2_000, interval: 100 },
       );
+      if (etape === 'dev') {
+        await vi.waitFor(
+          async () => {
+            const vue = await daemon.d.app.inject(route);
+            expect(vue.json()).toMatchObject({ phase: 'attente_go' });
+          },
+          { timeout: 4_000, interval: 100 },
+        );
+        const go = await daemon.d.app.inject({ ...route, url: route.url + '/go', method: 'POST' });
+        expect(go.statusCode).toBe(200);
+      }
       await vi.waitFor(
         async () => {
           const vue = await daemon.d.app.inject(route);
-          expect(vue.json(), 'Le pilote doit déclencher le report de plan').toMatchObject({
-            phase: 'plan',
+          expect(vue.json(), JSON.stringify(vue.json().escalade)).toMatchObject({
+            phase: etape,
             etapeCourante: { tentative: 2, acteur: { genre: report } },
-            changements: [{ etape: 'plan', raison: 'quota', fournisseur: report }],
+            changements: [{ etape, raison: 'quota', fournisseur: report }],
           });
         },
         { timeout: 4_000, interval: 100 },
@@ -171,7 +213,7 @@ for await (const ligne of createInterface({ input: process.stdin })) {
       const agentNormal = daemon.d.agents.spawn({
         topicId: sujet,
         kind: report,
-        roleBoucle: 'plan',
+        roleBoucle: etape,
       });
       const vue = (await daemon.d.app.inject(route)).json();
       const agentReporte = vue.etapeCourante.agentId;
@@ -180,7 +222,11 @@ for await (const ligne of createInterface({ input: process.stdin })) {
           const lancements = lire();
           const lancementReporte = lancements.find(({ agentId }) => agentId === agentReporte);
           const lancementNormal = lancements.find(({ agentId }) => agentId === agentNormal.id);
-          if (lancements.length === 3 && lancementReporte && lancementNormal) {
+          if (
+            lancements.length === (etape === 'plan' ? 3 : 4) &&
+            lancementReporte &&
+            lancementNormal
+          ) {
             return { lancementReporte, lancementNormal };
           }
         },
@@ -193,6 +239,14 @@ for await (const ligne of createInterface({ input: process.stdin })) {
         const args = argv.slice(0, separateur);
         expect(args).toContain('--ro-bind');
         expect(args).toContain(worktree);
+        if (etape === 'dev') {
+          expect(
+            args.some(
+              (arg, index) =>
+                arg === '--bind' && args[index + 1] === worktree && args[index + 2] === worktree,
+            ),
+          ).toBe(true);
+        }
         expect(argv[separateur + 1]).toBe(join(racine, report));
         return args.map((argument) => argument.replaceAll(agentId, '<agent>'));
       };
