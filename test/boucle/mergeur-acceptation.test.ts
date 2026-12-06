@@ -73,7 +73,7 @@ type Options = {
   strategie?: 'merge' | 'squash';
   prExistante?: boolean;
   arme?: boolean;
-  revue?: 'independante' | 'unique' | 'reportee';
+  revue?: 'independante' | 'unique' | 'bloquee';
   changementDev?: 'echelle' | 'quota';
 };
 
@@ -294,7 +294,7 @@ ${reglagesEchelle}  livraison: ${livraison}
   let reponses: ReponseRelais[] = [];
   const appareil = options.arme ? await pda.appareil() : undefined;
   let codexInstalle = options.revue === undefined || options.revue === 'independante';
-  let sessionRevue = 'session-review';
+  const sessionRevue = 'session-review';
   let sessionDev = 'session-dev';
   let lancementsDev = 0;
   let gatesRouges = options.changementDev === 'echelle' ? 2 : 0;
@@ -443,7 +443,7 @@ ${reglagesEchelle}  livraison: ${livraison}
     await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'append' }, { author: 'test' });
     await service.traiterEvenementAgent(sessionDev, { type: 'turn_end' });
     expect(service.lire(sujet)).toMatchObject({ phase: 'revue' });
-    if (options.revue === 'reportee') {
+    if (options.revue === 'bloquee') {
       expect(service.lire(sujet).etapeCourante?.acteur?.genre).toBe('claude');
       await service.traiterEvenementAgent(sessionRevue, {
         type: 'quota',
@@ -452,9 +452,8 @@ ${reglagesEchelle}  livraison: ${livraison}
         resetsAt: null,
       });
       codexInstalle = true;
-      const sessionBloquee = sessionRevue;
-      sessionRevue = 'session-review-reportee';
-      await service.traiterEvenementAgent(sessionBloquee, { type: 'exit', code: 1, signal: null });
+      await service.traiterEvenementAgent(sessionRevue, { type: 'exit', code: 1, signal: null });
+      return sh(depot, 'rev-parse', 'HEAD');
     }
     await service.traiterEvenementAgent(sessionRevue, {
       type: 'session',
@@ -581,6 +580,7 @@ ${reglagesEchelle}  livraison: ${livraison}
     arreter: () => service.arreter(sujet),
     tic,
     reprendre,
+    avantTriage,
     livrer,
     fabriquerBaseConcurrente,
     confirmer,
@@ -789,7 +789,6 @@ test('réutilise la PR du sujet et emploie la stratégie merge configurée', asy
 test.each([
   { revue: 'unique', fournisseur: 'claude', modele: 'claude-revue-fictive', drapeau: true },
   { revue: 'independante', fournisseur: 'codex', modele: 'codex-modele-fictif', drapeau: false },
-  { revue: 'reportee', fournisseur: 'codex', modele: 'codex-modele-fictif', drapeau: false },
 ] as const)(
   '73.8 : aid-preuve/1 publie revueFournisseurUnique=$drapeau pour la revue $revue',
   async ({ revue, fournisseur, modele, drapeau }) => {
@@ -818,15 +817,31 @@ test.each([
         ...(revue === 'independante'
           ? []
           : [{ etape: 'revue', raison: 'fournisseur_unique', fournisseur: 'claude' }]),
-        ...(revue === 'reportee'
-          ? [{ etape: 'revue', raison: 'quota', fournisseur: 'codex' }]
-          : []),
       ],
     });
     expect(preuve.aid.revueFournisseurUnique).toBe(drapeau);
   },
   20_000,
 );
+
+test('73.10 : une revue unique bloquée par le quota escalade si Codex apparaît après le GO', async () => {
+  const montage = await preparer({ revue: 'bloquee' });
+  await montage.avantTriage();
+  await montage.tic(2 * minute);
+
+  const etat = montage.lire();
+  expect(etat).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'quota' },
+    etapeCourante: null,
+    changements: [{ etape: 'revue', raison: 'fournisseur_unique', fournisseur: 'claude' }],
+  });
+  expect(etat.historique.filter(({ type }) => type === 'revue')).toMatchObject([
+    { tentative: 1, revueFournisseurUnique: true, acteur: { genre: 'claude' } },
+  ]);
+  expect(montage.appelsGh('merge')).toEqual([]);
+  expect(sh(montage.distant, 'for-each-ref', 'refs/aid/fusion')).toBe('');
+}, 20_000);
 
 test('revérifie les tests d’acceptation et refuse leur altération à l’expiration du délai', async () => {
   const montage = await preparer();
