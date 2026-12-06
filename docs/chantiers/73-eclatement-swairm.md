@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8.** Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 6, 6 décembre 2026 : la relecture du lab sur 73.4 et 73.5 (DM 116880), six corrections en DM111, point 73.9.** Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8. Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -87,6 +87,19 @@ Le relevé du code (5 décembre) montre ce qui reste.
 - Si l'autre fournisseur est aussi bloqué, absent, ou déjà utilisé comme report dans cette étape, la boucle escalade avec la raison `quota`.
 - **La revue n'est jamais chez le fournisseur du dernier dev effectif** (lab, DM 116696, contrainte 1). Le daemon le vérifie au moment de lancer chaque revue, après une montée comme après un report, et pas seulement par construction. Si aucun fournisseur valide n'est disponible, la boucle escalade avec la raison `revue_sans_fournisseur`. Un test couvre le cas d'une revue bloquée par le quota alors que le dev a déjà basculé chez l'autre fournisseur.
 - Le report est un événement de la boucle, visible dans la vue et dans la mesure du sujet.
+
+### DM111. Les corrections de la relecture du lab (DM 116880, révision 6)
+
+Le lab a relu 73.4 et 73.5 à 02575e8 : aucun constat bloquant, six corrections, toutes reprises.
+
+1. **Une sortie de l'agent avant tout tour réussi est un échec d'environnement**, `erreur_lancement` (bwrap qui échoue, CLI qui plante, authentification refusée au démarrage), comme dans la préparation. Elle est relancée sur le même échelon, compte sous `guardrails.env_cap`, ne compte jamais comme échec de fond et ne fait jamais monter l'échelle. Une sortie non nulle après au moins un tour réussi reste un échec de fond. Le test `echelle-service.test.ts:207`, qui faisait le choix inverse, est aligné.
+2. **Un relevé de quota ne vaut que tant qu'il est actuel.** Le drapeau de quota d'une tentative est effacé par un relevé `allowed` du même fournisseur et après un tour réussi. Un `rejected` passager suivi d'un vrai échec de fond reste un échec de fond.
+3. **`rateLimitExceeded` ne déclenche pas le report.** Seuls le statut `rejected` de Claude, une fenêtre Codex à 100 % et le refus `usageLimitExceeded` le font. Une rafale brève ne consomme pas le seul report.
+4. **La revue à fournisseur unique est enregistrée dans l'étape de revue** et dans `etat.changements` (raison `fournisseur_unique`), pour qu'une revue indépendante ultérieure ne l'efface pas. Le champ de la preuve (73.8) reste.
+5. **L'ensemble des fournisseurs installés est figé au GO.** Si un fournisseur présent au GO manque au lancement d'une étape, la boucle escalade (`fournisseur_absent`) au lieu de replier la revue sur le fournisseur du dev. L'exception à fournisseur unique ne vaut que si l'ensemble figé au GO n'a qu'un fournisseur.
+6. **Le fournisseur de report suit les tentatives suivantes de la même étape** (relance après un gate rouge, par exemple), jusqu'à la prochaine montée d'échelle. La montée applique l'échelon suivant et écrit son changement comme d'habitude. Les échecs de fond pendant le report comptent sur l'échelon courant, dont le rang ne change pas.
+
+Ajouts de tests demandés en note par le lab : une preuve construite par la boucle après une montée et après un report (et non une trace fabriquée), et l'isolation du report pour le rôle dev (lecture-écriture), en plus du rôle plan.
 
 ### DM107. Le fournisseur qui reçoit le code
 
@@ -181,6 +194,10 @@ Le drapeau `revueFournisseurUnique` entre dans `aid-preuve/1`.
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) dans `test/boucle/mergeur-acceptation.test.ts` : `aid.revueFournisseurUnique` est un booléen explicite de la preuve, `true` quand la revue a eu lieu chez le seul fournisseur installé, `false` pour une revue indépendante ou après un report. Le testeur note que la condition de merge « fournisseurs » exige déjà deux fournisseurs différents : une boucle à fournisseur unique ne fusionne pas seule, et le drapeau sert de trace.
 
 _Révision._ Code écrit par un dev Codex distinct (df59477) : 3 lignes ajoutées, aucune modifiée. Un état ancien donne `false`. Gate du dev vert, e2e de merge et de quota verts.
+
+### 73.9 Les corrections de la relecture du lab (DM111, révision 6)
+
+Les six corrections de DM111 et les deux ajouts de tests.
 
 ## 5. Réponses de Julien (5 décembre)
 
