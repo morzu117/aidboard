@@ -1,3 +1,4 @@
+import type { AidPassage } from '../../shared/aid-passage.js';
 import type { AidHandoff } from '../../shared/aid-handoff.js';
 import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
@@ -89,6 +90,7 @@ export interface Tentative {
   echeance: number | null;
   issue: Issue | null;
   handoff?: HandoffEtape;
+  passage?: AidPassage;
   refus?: RefusAcceptation;
   fin?: number;
   relance?: boolean;
@@ -149,6 +151,7 @@ export interface EtatBoucle {
   gate: ResultatEtape | null;
   revue: ResultatEtape | null;
   etapes: Tentative[];
+  passagesEscalade?: AidPassage[];
   groupes?: GroupeBoucle[];
 }
 

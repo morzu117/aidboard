@@ -1,3 +1,4 @@
+import { construirePassage, type AidPassage } from '../../shared/aid-passage.js';
 import type { EventStore } from '../events/store.js';
 import type { Porte } from '../confirmations/porte.js';
 import { conditionsMerge, type FaitsMerge } from './conditions-merge.js';
@@ -252,6 +253,26 @@ function textePublic(texte: string) {
   const home = homedir();
   return home.length > 1 ? texte.replaceAll(home, '~') : texte;
 }
+
+class ErreurPassage extends Error {}
+
+function passageValide(donnees: Omit<AidPassage, 'id' | 'schema' | 'aid'> & { aid: object }) {
+  const resultat = construirePassage({ id: randomUUID(), ...donnees });
+  if (!resultat.ok) throw new ErreurPassage(resultat.raison);
+  return resultat.passage;
+}
+
+const ACTIONS_ETAPE = {
+  plan: 'aid.plan.rendre',
+  acceptation: 'aid.acceptation.livrer',
+  dev: 'aid.dev.livrer',
+  gate: 'aid.gate.rendre',
+  revue: 'aid.revue.rendre',
+  triage: 'aid.triage.router',
+  merge: 'aid.merge.fusionner',
+} as const;
+
+type RevueValidee = Extract<ReturnType<typeof lireRevue>, { ok: true }>;
 
 export const SEUIL_SORTIE_PRECOCE_MS = 10 * 60_000;
 export const TAILLE_MAX_REPONSE_BOUCLE = 256 * 1024;
@@ -1119,7 +1140,104 @@ export class ServiceBoucle {
     });
   }
 
-  private async appliquer(boucle: Boucle, sujet: Sujet, evenement: EvenementBoucle) {
+  private passageEtape(boucle: Boucle, sujet: Sujet, etape: Tentative, revue?: RevueValidee) {
+    const { etat } = boucle;
+    const { type, issue, handoff, tentative } = etape;
+    const tete = etape.teteArrivee ?? etat.tete;
+    const construit = type === 'dev' || type === 'acceptation';
+    const arret = construit && issue === 'fail' && handoff?.agent.outcome === 'fail';
+    const action = arret ? (`aid.${type}.arreter` as const) : ACTIONS_ETAPE[type];
+    const codeSortie =
+      etape.preuve && 'codeSortie' in etape.preuve ? etape.preuve.codeSortie : undefined;
+    let outcome: AidPassage['outcome'] = 'cannot_evaluate';
+    if (type === 'gate' && issue !== 'delai_depasse' && codeSortie !== undefined)
+      outcome = codeSortie === 0 ? 'pass' : 'fail';
+    else if (type === 'revue' && revue)
+      outcome = issue === 'pass' && !revue.findings.length ? 'pass' : 'fail';
+    else if (type === 'merge' && issue !== 'delai_depasse')
+      outcome = issue === 'pass' ? 'pass' : 'fail';
+    else if (arret) outcome = 'fail';
+    else if (issue === 'pass' && (!construit || handoff?.agent.outcome === 'pass'))
+      outcome = 'pass';
+
+    const artefacts: AidPassage['artefacts'] = [];
+    const rolePage = construit
+      ? `${type}-handoff`
+      : type === 'revue'
+        ? 'review'
+        : type === 'plan'
+          ? type
+          : undefined;
+    const page =
+      rolePage && (handoff || revue || outcome === 'pass')
+        ? this.pageMemoire(etat, sujet, rolePage)
+        : undefined;
+    if (page && !page.closed)
+      artefacts.push({ type: 'page', ref: page.slug, revision: page.revision });
+    if (construit && etape.teteDepart && tete !== etape.teteDepart) {
+      artefacts.push(
+        { type: 'commit', ref: tete },
+        { type: 'diff', ref: `${etape.teteDepart}..${tete}` },
+      );
+    }
+    if (type === 'gate' && etat.resultatGate?.tete === tete && etape.preuve) {
+      artefacts.push({ type: 'rapport_gate', ref: `${boucle.id}/gate/${tentative}` });
+    }
+    if (type === 'merge' && etape.preuve && 'base' in etape.preuve) {
+      artefacts.push({ type: 'preuve', ref: `aid-preuve/1@${etat.shaMerge ?? tete}` });
+    }
+
+    const jeton = construit
+      ? 'built-head'
+      : type === 'gate' || type === 'revue'
+        ? 'validated-head'
+        : 'head';
+    const evidence = [`${jeton}=${tete}`];
+    if (codeSortie !== undefined) evidence.push(`gate=${codeSortie}`);
+    if (handoff) evidence.push(`fichiers=${handoff.daemon.fichiers.length}`);
+
+    return passageValide({
+      action,
+      tache: `${etat.namespace ?? 'aid'}/${sujet.slug}`,
+      etape: type,
+      tentative,
+      outcome,
+      tete,
+      evidence: evidence.join(' '),
+      artefacts,
+      aid: {
+        ...(handoff && { handoff }),
+        ...(revue && { verdicts: revue.verdicts, findings: revue.findings }),
+        ...(etape.route && { route: etape.route }),
+        ...(issue === 'delai_depasse' && { issue }),
+      },
+    });
+  }
+
+  private consignerPassageEscalade(boucle: Boucle, raison: string, question?: string) {
+    const { etat } = boucle;
+    const passages = (etat.passagesEscalade ??= []);
+    passages.push(
+      passageValide({
+        action: 'aid.boucle.escalader',
+        tache: `${etat.namespace ?? 'aid'}/${this.sujet(boucle.sujetId).slug}`,
+        etape: 'escalade',
+        tentative: passages.length + 1,
+        outcome: 'cannot_evaluate',
+        tete: etat.tete,
+        evidence: `head=${etat.tete}`,
+        artefacts: [],
+        aid: { issue: raison, ...(question && { question }) },
+      }),
+    );
+  }
+
+  private async appliquer(
+    boucle: Boucle,
+    sujet: Sujet,
+    evenement: EvenementBoucle,
+    revue?: RevueValidee,
+  ) {
     const avant = boucle.etat;
     const precedente = avant.etapes.at(-1);
     const ancienAgent = precedente?.agentId ?? undefined;
@@ -1138,6 +1256,12 @@ export class ServiceBoucle {
       await this.preempterPreparation(performance.now());
     boucle.etat = etat;
     this.mesurerTransition(boucle, avant, maintenant);
+    const debut = Math.max(0, avant.etapes.length - 1);
+    for (const [index, etape] of etat.etapes.slice(debut).entries()) {
+      if (etape.issue !== null && (avant.etapes[debut + index]?.issue ?? null) === null) {
+        etape.passage = this.passageEtape(boucle, sujet, etape, revue);
+      }
+    }
     this.sauver(boucle);
     for (const action of actions) {
       if (evenement.type === 'arreter' && action.type === 'arreter_etape') continue;
@@ -1167,9 +1291,11 @@ export class ServiceBoucle {
       etape.fin = this.maintenant();
       etape.teteArrivee = boucle.etat.tete;
       collecter(() => this.mesurerFin(boucle, etape, performance.now()));
+      etape.passage = this.passageEtape(boucle, this.sujet(boucle.sujetId), etape);
     }
     boucle.etat.phase = 'escalade';
     boucle.etat.escalade = { raison, ...(conditions && { conditions }) };
+    this.consignerPassageEscalade(boucle, raison);
     boucle.etat.constats = constats;
     collecter(() => this.actualiserChronologie(boucle, this.maintenant(), performance.now()));
     this.sauver(boucle);
@@ -1204,6 +1330,21 @@ export class ServiceBoucle {
               .filter(Boolean),
           }
         : undefined;
+    const passage = (type: Tentative['type']) =>
+      etat.etapes.findLast((tentative) => tentative.type === type)?.passage;
+    const precedente = etat.etapes.at(-2);
+    const passages =
+      etape.type === 'dev'
+        ? [
+            precedente?.type === 'gate' || precedente?.type === 'triage'
+              ? precedente.passage
+              : passage('acceptation'),
+          ]
+        : etape.type === 'revue'
+          ? [passage('dev'), passage('gate')]
+          : etape.type === 'triage'
+            ? [passage('revue')]
+            : [];
     return {
       depot: sujet.worktree,
       slug: sujet.slug,
@@ -1219,6 +1360,7 @@ export class ServiceBoucle {
         sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug },
         commitTests: etat.tests?.commits.join(', '),
         findings: etat.findings,
+        passages: passages.filter((passage) => passage !== undefined),
         rapportGate: etat.resultatGate?.journal,
         diff: revue
           ? await this.git(sujet, 'diff', '--no-ext-diff', '--no-textconv', go, etat.tete, '--')
@@ -1518,7 +1660,8 @@ export class ServiceBoucle {
           codeSortie: resultat.codeSortie,
         });
       }
-    } catch {
+    } catch (erreur) {
+      if (erreur instanceof ErreurPassage) throw erreur;
       await this.escalader(boucle, 'cannot_evaluate');
     } finally {
       if (action.type === 'lancer_gate') this.gates.delete(sujet.id);
@@ -1706,6 +1849,7 @@ export class ServiceBoucle {
           boucle.etat.phaseSuspendue = boucle.etat.phase;
           boucle.etat.phase = 'escalade';
           boucle.etat.escalade = { raison: 'needs_input', question: evenement.question };
+          this.consignerPassageEscalade(boucle, 'needs_input', evenement.question);
           delete boucle.etat.constats;
           collecter(() => {
             const monotone = performance.now();
@@ -1725,7 +1869,8 @@ export class ServiceBoucle {
             reponse ? reponse.texteFinal : evenement.texteFinal,
           );
         }
-      } catch {
+      } catch (erreur) {
+        if (erreur instanceof ErreurPassage) throw erreur;
         await this.escalader(boucle, 'cannot_evaluate');
       }
     });
@@ -1948,7 +2093,7 @@ export class ServiceBoucle {
           ...Object.values(revue.verdicts.points),
         ];
         boucle.etat.findings = JSON.stringify(revue.findings);
-        await this.appliquer(boucle, sujet, { type: 'revue_terminee', tete, issue });
+        await this.appliquer(boucle, sujet, { type: 'revue_terminee', tete, issue }, revue);
         await this.appliquer(boucle, sujet, {
           type: 'triage_termine',
           categories: revue.categories,
@@ -2267,6 +2412,7 @@ export class ServiceBoucle {
         throw new Error('Commit produit par le merge illisible');
       }
     } catch (erreur) {
+      if (erreur instanceof ErreurPassage) throw erreur;
       const message = erreur instanceof Error ? erreur.message : 'Merge impossible';
       const preuve = boucle.etat.etapes.at(-1)?.preuve;
       if (preuve && 'base' in preuve) {
@@ -2404,6 +2550,8 @@ export class ServiceBoucle {
           : undefined,
       );
     for (const boucle of depotBoucle.reprendre(this.deps.db, this.maintenant())) {
+      const etape = boucle.etat.etapes.at(-1)!;
+      etape.passage = this.passageEtape(boucle, this.sujet(boucle.sujetId), etape);
       await escalader(boucle);
     }
     for (const id of this.sujetsActifs()) {
