@@ -149,6 +149,8 @@ Ce document. Il est relu par le lab et par Julien avant tout code.
 
 Deux modules partagés : `src/shared/aid-handoff.ts` et `src/shared/aid-passage.ts`. Chacun porte ses types, son analyseur strict (extraction du bloc, taille, clés interdites, vocabulaires fermés) et son constructeur. Les tests couvrent chaque refus.
 
+_Acceptation._ Un testeur Codex a écrit 76 cas dans `test/shared/aid-handoff.test.ts` et `aid-passage.test.ts`. Ils fixent `lireHandoff(page)`, `construirePassage(donnees)` et `lirePassage(texte)`, qui rendent `{ ok: true, … } | { ok: false, raison }`. Chaque refus de DM115 et DM117 a son cas : clés de fait réservées au daemon, frontière de 256 Kio, clés interdites à chaque niveau, les dix actions `aid.*`, UUID canonique, `evidence` à 4 000 et 4 001 caractères, jetons `built-head=` et `validated-head=`. Les tests sont rouges à l'import sur la base.
+
 ### 74.3 Le handoff du dev et du testeur dans la boucle (DM115, DM116)
 
 - `artefactPresent` exige un bloc valide pour le dev et pour le testeur lancés par la boucle.
