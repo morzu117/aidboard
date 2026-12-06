@@ -38,7 +38,7 @@ import { estFenetreQuotaClaude } from '../conversation/claude.js';
 import type { ReleveQuotaCompte } from '../conversation/driver.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
-import { artefactPresent, executer } from './conducteur.js';
+import { artefactPresent, executer, lireHandoffEtape } from './conducteur.js';
 import {
   comparerEmpreintes,
   constatsEmpreinteHome,
@@ -394,8 +394,11 @@ export class ServiceBoucle {
       const position = avant.etapes.length - 1;
       const ancienne = avant.etapes[position];
       const precedente = etapes[position];
-      if (ancienne?.issue === null && precedente && precedente.issue !== null)
+      if (ancienne?.issue === null && precedente && precedente.issue !== null) {
         this.mesurerFin(boucle, precedente, monotone);
+        if (precedente.handoff)
+          precedente.handoff.daemon.dureeMs = precedente.mesures?.dureeMs ?? null;
+      }
       for (const etape of etapes.slice(position + 1)) {
         etape.mesures = mesuresVides(etape.type);
         if (etape.type === 'triage') etape.mesures.dureeMs = 0;
@@ -1240,9 +1243,9 @@ export class ServiceBoucle {
           return page.body;
       },
       lireMessagesCommits: async (_depot: string, depart: string) =>
-        (await this.git(sujet, 'log', '--format=%B%x00', `${depart}..HEAD`))
+        (await this.git(sujet, 'log', '-z', '--format=%B', `${depart}..HEAD`))
           .split('\0')
-          .filter((message) => message.trim()),
+          .slice(0, -1),
     };
   }
 
@@ -1374,7 +1377,10 @@ export class ServiceBoucle {
               return await this.escalader(boucle, aucun ? 'revue_sans_fournisseur' : 'quota');
             }
           }
-          const page = action.etape === 'dev' ? 'dev-handoff' : 'plan';
+          const page =
+            action.etape === 'dev' || action.etape === 'acceptation'
+              ? `${action.etape}-handoff`
+              : 'plan';
           if (action.etape !== 'revue')
             boucle.etat.revisionAttendue = this.pageMemoire(boucle.etat, sujet, page)?.revision;
           if (action.etape === 'plan' || action.etape === 'acceptation') {
@@ -1468,6 +1474,17 @@ export class ServiceBoucle {
           consignerResultat: async (resultat, alertes) => {
             boucle.etat.resultatGate = resultat;
             etape.preuve = { codeSortie: resultat.codeSortie ?? undefined };
+            const dev = boucle.etat.etapes.findLast(({ type }) => type === 'dev');
+            if (dev?.handoff && dev.handoff.daemon.tete === resultat.tete) {
+              const resume = resultat.journal.match(/^\s*Tests[ \t]+(.*)$/m)?.[1];
+              const total =
+                resume?.match(/\((\d+)\)\s*$/)?.[1] ??
+                resume?.match(/^(\d+)\s+(?:passed|failed)\s*$/)?.[1];
+              dev.handoff.daemon.gate = {
+                codeSortie: resultat.codeSortie,
+                tests: total === undefined ? null : Number(total),
+              };
+            }
             if (boucle.etat.phase !== 'escalade')
               boucle.etat.constats = alertes.map(({ fichier, raison }) => `${fichier} : ${raison}`);
             this.sauver(boucle);
@@ -1750,13 +1767,18 @@ export class ServiceBoucle {
     if (etape.type === 'plan' && !refus && texteFinal?.trim())
       await this.enregistrerReponse(boucle, sujet, 'plan', texteFinal);
     const lectures = this.lectures(boucle, sujet, garderPage);
-    const artefact =
+    const handoff =
+      etape.type === 'dev' || etape.type === 'acceptation'
+        ? await lireHandoffEtape(etape.type, contexte.slug, lectures)
+        : null;
+    let artefact =
       etape.type === 'revue'
         ? revue?.ok === true
-        : !refus && (await artefactPresent(etape.type, contexte, lectures));
+        : !refus && (await artefactPresent(etape.type, contexte, lectures, handoff));
     if (artefact && etape.agentId) await this.deps.agents.arreter(etape.agentId);
     if (await this.planChange(boucle, sujet)) return;
     const tete = await this.git(sujet, 'rev-parse', 'HEAD');
+    if (handoff?.outcome === 'pass' && tete === contexte.teteDepart) artefact = false;
     const { go, empreinte, tests } = boucle.etat;
     const changementsDepot = await this.verifierDepot(boucle, sujet);
     if (changementsDepot.length) {
@@ -1780,7 +1802,7 @@ export class ServiceBoucle {
       }
     }
     // Le relevé d’entrée du gate couvre aussi la sortie d’un dev qui lui passe la main.
-    const versGate = etape.type === 'dev' && artefact && !refusDev;
+    const versGate = etape.type === 'dev' && artefact && handoff?.outcome === 'pass' && !refusDev;
     if (!versGate) {
       const changements = empreinte
         ? comparerEmpreintes(
@@ -1805,12 +1827,70 @@ export class ServiceBoucle {
       await this.appliquer(boucle, sujet, { type: 'tests_modifies', tete, refus: refusDev });
       return;
     }
+    if (!artefact && !etape.relance) {
+      await this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
+      return;
+    }
+    if (artefact && (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))) {
+      await this.escalader(boucle, 'scope');
+      return;
+    }
+    if (handoff && etape.acteur) {
+      const fichiers = (
+        await gitBoucle(sujet.worktree, [
+          'diff',
+          '--name-status',
+          '--no-renames',
+          '--no-ext-diff',
+          contexte.teteDepart,
+          tete,
+          '--',
+        ])
+      )
+        .split('\n')
+        .filter(Boolean);
+      const { genre, modele } = etape.acteur;
+      etape.handoff = {
+        agent: handoff,
+        daemon: {
+          tete,
+          fichiers,
+          dureeMs: null,
+          agent: { genre, modele, echelon: etape.echelle ?? null },
+        },
+      };
+      if (etape.type === 'acceptation') {
+        const marques = await this.git(
+          sujet,
+          'log',
+          '--format=%H%x00%(trailers:key=Acceptation,valueonly)%x00',
+          `${contexte.teteDepart}..${tete}`,
+        );
+        const champs = marques.split('\0');
+        const commits: string[] = [];
+        for (let i = 0; i + 1 < champs.length; i += 2) {
+          if (champs[i + 1]?.trim()) commits.push(champs[i]!.trim());
+        }
+        etape.handoff.daemon.commitsAcceptation = commits;
+      }
+    }
     if (!artefact) {
       await this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
       return;
     }
-    if (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all')) {
-      await this.escalader(boucle, 'scope');
+    if (handoff?.outcome === 'fail' && (etape.type === 'dev' || etape.type === 'acceptation')) {
+      await this.appliquer(boucle, sujet, {
+        type: 'etape_terminee',
+        etape: etape.type,
+        tete,
+        issue: 'fail',
+      });
+      if (etape.type === 'dev') {
+        await this.appliquer(boucle, sujet, {
+          type: 'triage_termine',
+          categories: [handoff.arret.categorie],
+        });
+      }
       return;
     }
     switch (etape.type) {

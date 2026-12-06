@@ -1,4 +1,5 @@
 import { homedir, tmpdir } from 'node:os';
+import { lireHandoff, type AidHandoff } from '../../shared/aid-handoff.js';
 import {
   avertissements,
   comparerEmpreintes,
@@ -192,27 +193,41 @@ async function porteTrailerAcceptation(message: string): Promise<boolean> {
   return /^Acceptation:[ \t]*\S/im.test(trailers);
 }
 
+export async function lireHandoffEtape(
+  etape: 'acceptation' | 'dev',
+  slug: string,
+  deps: LecturesArtefact,
+): Promise<AidHandoff | null> {
+  const page = await deps.lirePage(`aid/${etape}-handoff/${slug}`);
+  const resultat = lireHandoff(page ?? '');
+  if (!resultat.ok) return null;
+  const { handoff } = resultat;
+  if (handoff.outcome !== 'pass' && handoff.outcome !== 'fail') return null;
+  if (etape === 'acceptation' && !handoff.points) return null;
+  return handoff;
+}
+
 export async function artefactPresent(
   etape: Tentative['type'],
   contexte: ContexteConduite,
   deps: LecturesArtefact,
+  handoff?: AidHandoff | null,
 ): Promise<boolean> {
   switch (etape) {
     case 'plan':
       return Boolean((await deps.lirePage(`aid/plan/${contexte.slug}`))?.trim());
-    case 'acceptation': {
+    case 'acceptation':
+    case 'dev': {
+      const livraison =
+        handoff === undefined ? await lireHandoffEtape(etape, contexte.slug, deps) : handoff;
+      if (livraison?.outcome === 'fail') return true;
+      if (livraison?.outcome !== 'pass') return false;
       const messages = await deps.lireMessagesCommits(contexte.depot, contexte.teteDepart);
+      if (etape === 'dev') return messages.length > 0;
       for (const message of messages) {
         if (await porteTrailerAcceptation(message)) return true;
       }
       return false;
-    }
-    case 'dev': {
-      const messages = await deps.lireMessagesCommits(contexte.depot, contexte.teteDepart);
-      return (
-        messages.length > 0 &&
-        Boolean((await deps.lirePage(`aid/dev-handoff/${contexte.slug}`))?.trim())
-      );
     }
     case 'revue':
     case 'gate':

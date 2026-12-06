@@ -1,3 +1,4 @@
+import type { AidHandoff } from '../../shared/aid-handoff.js';
 import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
 import type { GroupeBoucle } from './groupes.js';
@@ -67,6 +68,18 @@ export interface PreuveMerge {
   comptes?: never;
 }
 
+export interface HandoffEtape {
+  agent: AidHandoff;
+  daemon: {
+    tete: string;
+    fichiers: string[];
+    dureeMs: number | null;
+    agent: { genre: string; modele: string; echelon: EchelonEffectif | null };
+    gate?: { codeSortie: number | null; tests: number | null };
+    commitsAcceptation?: string[];
+  };
+}
+
 export interface Tentative {
   type: Etape | 'triage' | 'merge';
   sousEtat?: SousEtatMerge;
@@ -75,6 +88,7 @@ export interface Tentative {
   debut: number;
   echeance: number | null;
   issue: Issue | null;
+  handoff?: HandoffEtape;
   refus?: RefusAcceptation;
   fin?: number;
   relance?: boolean;
@@ -143,7 +157,7 @@ export type EvenementBoucle =
   | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
   | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
   | { type: 'controle_impossible'; tete: string }
-  | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string }
+  | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string; issue?: 'fail' }
   | { type: 'gate_termine'; tete: string; issue: Issue; codeSortie?: number | null }
   | {
       type: 'sortie_agent';
@@ -329,8 +343,12 @@ export function transition(
         ...etat,
         ...portes,
         tete: evenement.tete,
-        etapes: clore('pass', evenement.tete),
+        etapes: clore(evenement.issue ?? 'pass', evenement.tete),
       };
+      if (evenement.issue === 'fail') {
+        if (evenement.etape === 'dev') return { etat: { ...suite, phase: 'triage' }, actions: [] };
+        return escalader('finding', suite);
+      }
       return evenement.etape === 'dev' ? lancer('gate', suite) : lancer('dev', suite, true);
     },
     gate_termine: () => {
