@@ -168,6 +168,14 @@ _Acceptation._ Un testeur Codex a écrit 14 cas dans `test/boucle/handoff-servic
 
 Le daemon construit et enregistre l'enveloppe de chaque étape. `messageEtape` la transmet à l'agent suivant.
 
+_Acceptation._ Un testeur Codex a écrit 18 cas dans `test/boucle/passage-service.test.ts`, sans toucher aucun test existant.
+- L'enveloppe est dans le champ `passage` des données de l'étape. Le handoff y figure sous `aid.handoff`.
+- La boucle verte suit cet ordre : `aid.plan.rendre`, `aid.acceptation.livrer`, `aid.dev.livrer`, `aid.gate.rendre`, `aid.revue.rendre`, `aid.triage.router`, `aid.merge.fusionner`. Le triage qui suit la revue a son enveloppe, comme le veut DM117.
+- Chaque règle d'`outcome` a son cas. La preuve courte est composée par le daemon, sans le texte de l'agent.
+- Le dev et la revue reçoivent l'enveloppe de l'étape d'avant.
+- Le plafond de 4 000 caractères est vérifié sur chaque texte libre transmis.
+- Une boucle ancienne se relit sans enveloppe.
+
 ### 74.5 L'API, la CLI et les e2e (DM119)
 
 L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des actions et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
