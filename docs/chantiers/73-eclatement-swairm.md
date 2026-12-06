@@ -229,6 +229,8 @@ _Acceptation._ Tests écrits par deux testeurs Codex (sessions distinctes) dans 
 
 _Révision._ Code écrit par le dev Codex (deuxième session ; la première s'est arrêtée sur deux tests anciens de la revue, alignés après décision du manager), puis un dernier test ancien aligné (`mergeur-acceptation.test.ts`, une revue unique bloquée par le quota escalade sans preuve). 29 lignes existantes touchées, toutes dans le périmètre du point. Gate du manager : 5 797 réussites. Un seul échec, `echelle-service.test.ts`, vient de l'environnement : un fichier écrit dans le vrai HOME par la session du manager pendant le test. Le fichier relancé seul passe (44/44). e2e : 208/208.
 
+_Révision DM113._ Après la relecture du lab sur #221, un testeur ajoute trois cas : un signal tardif relance au même échelon, une revue n'est jamais reportée, et le second re-GO lâche le report en inscrivant l'abandon. Le dev écrit le code en touchant 8 lignes existantes. Gate du manager : 5 799 réussites, sans échec. e2e : 208/208.
+
 ## 5. Réponses de Julien (5 décembre)
 
 - **Périmètre : retrait, échelle, quota.** Le planificateur devient un chantier à part.
