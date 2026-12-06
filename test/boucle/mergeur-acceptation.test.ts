@@ -8,6 +8,7 @@ import cookie from '@fastify/cookie';
 import { afterEach, expect, test, vi } from 'vitest';
 import * as acceptation from '../../src/acceptation/verifier.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import * as conditionsMerge from '../../src/daemon/boucle/conditions-merge.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import type { RoleEtape } from '../../src/daemon/boucle/reglages.js';
 import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
@@ -72,6 +73,7 @@ type Options = {
   strategie?: 'merge' | 'squash';
   prExistante?: boolean;
   arme?: boolean;
+  revue?: 'independante' | 'unique' | 'reportee';
 };
 
 const nettoyages: Array<() => void | Promise<void>> = [];
@@ -287,6 +289,8 @@ boucle:
   let file: FilePda | undefined;
   let reponses: ReponseRelais[] = [];
   const appareil = options.arme ? await pda.appareil() : undefined;
+  let codexInstalle = options.revue === undefined || options.revue === 'independante';
+  let sessionRevue = 'session-review';
 
   function ouvrir() {
     actions = { store: new EventStore(db), paths, queue: new WorkspaceQueue() };
@@ -330,13 +334,14 @@ boucle:
       maintenant: () => heure,
       agents: {
         lancer: async ({ role, genre }: { role: RoleEtape; genre: 'claude' | 'codex' }) => ({
-          sessionId: `session-${role}`,
+          sessionId: role === 'review' ? sessionRevue : `session-${role}`,
           role,
           genre,
           modele: 'modele-fictif',
         }),
         ecrire: async () => {},
         arreter: async () => {},
+        disponible: (genre: 'claude' | 'codex') => genre === 'claude' || codexInstalle,
       },
       isolationGate: () => ({
         bwrapBin: 'isolation-fictive',
@@ -408,10 +413,23 @@ boucle:
     await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'create' }, { author: 'test' });
     await service.traiterEvenementAgent('session-dev', { type: 'turn_end' });
     expect(service.lire(sujet)).toMatchObject({ phase: 'revue' });
-    await service.traiterEvenementAgent('session-review', {
+    if (options.revue === 'reportee') {
+      expect(service.lire(sujet).etapeCourante?.acteur?.genre).toBe('claude');
+      await service.traiterEvenementAgent(sessionRevue, {
+        type: 'quota',
+        statut: 'rejected',
+        kind: 'five_hour',
+        resetsAt: null,
+      });
+      codexInstalle = true;
+      const sessionBloquee = sessionRevue;
+      sessionRevue = 'session-review-reportee';
+      await service.traiterEvenementAgent(sessionBloquee, { type: 'exit', code: 1, signal: null });
+    }
+    await service.traiterEvenementAgent(sessionRevue, {
       type: 'session',
-      sessionId: 'session-review',
-      modele: 'codex-modele-fictif',
+      sessionId: sessionRevue,
+      modele: codexInstalle ? 'codex-modele-fictif' : 'claude-revue-fictive',
     });
     return sh(depot, 'rev-parse', 'HEAD');
   }
@@ -426,7 +444,7 @@ boucle:
         points: { '71.4': 'pass' },
       },
     };
-    await service.traiterEvenementAgent('session-review', {
+    await service.traiterEvenementAgent(sessionRevue, {
       type: 'turn_end',
       texteFinal: textePrive + '\n\n```json\n' + JSON.stringify(revue) + '\n```',
     });
@@ -737,6 +755,42 @@ test('réutilise la PR du sujet et emploie la stratégie merge configurée', asy
   expect(sh(montage.distant, 'rev-parse', 'refs/heads/main^1')).toBe(montage.base);
   expect(sh(montage.distant, 'rev-parse', 'refs/heads/main^2')).toBe(tete);
 }, 20_000);
+
+test.each([
+  { revue: 'unique', fournisseur: 'claude', modele: 'claude-revue-fictive', drapeau: true },
+  { revue: 'independante', fournisseur: 'codex', modele: 'codex-modele-fictif', drapeau: false },
+  { revue: 'reportee', fournisseur: 'codex', modele: 'codex-modele-fictif', drapeau: false },
+] as const)(
+  '73.8 : aid-preuve/1 publie revueFournisseurUnique=$drapeau pour la revue $revue',
+  async ({ revue, fournisseur, modele, drapeau }) => {
+    if (revue === 'unique') {
+      // Le contrôle de merge exige encore des fournisseurs différents.
+      const evaluer = conditionsMerge.conditionsMerge;
+      vi.spyOn(conditionsMerge, 'conditionsMerge').mockImplementation((faits) =>
+        evaluer(faits).map((condition) =>
+          condition.nom === 'fournisseurs' ? { ...condition, vraie: true } : condition,
+        ),
+      );
+    }
+    const montage = await preparer({ revue });
+    const tete = await entrerEnAttente(montage);
+    await montage.tic(2 * minute);
+    verifierMerge(montage, 'squash', tete);
+
+    const corps = sh(montage.distant, 'show', '-s', '--format=%B', 'refs/aid/fusion');
+    const bloc = corps.match(/^```aid-preuve\/1\r?\n([\s\S]*?)\r?\n```$/m)?.[1];
+    expect(bloc).toBeDefined();
+    const preuve = JSON.parse(bloc!) as { aid: { revueFournisseurUnique?: boolean } };
+    expect(preuve.aid).toMatchObject({
+      dev: { fournisseur: 'claude', modele: 'claude-modele-fictif' },
+      revue: { fournisseur, modele },
+      changements:
+        revue === 'reportee' ? [{ etape: 'revue', raison: 'quota', fournisseur: 'codex' }] : [],
+    });
+    expect(preuve.aid.revueFournisseurUnique).toBe(drapeau);
+  },
+  20_000,
+);
 
 test('revérifie les tests d’acceptation et refuse leur altération à l’expiration du délai', async () => {
   const montage = await preparer();
