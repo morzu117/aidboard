@@ -2106,6 +2106,7 @@ export class ServiceBoucle {
         {
           dev: acteurEffectif('dev'),
           revue: acteurEffectif('revue'),
+          revueFournisseurUnique: etat.revueFournisseurUnique ?? false,
           changements: etat.changements ?? [],
         },
       );

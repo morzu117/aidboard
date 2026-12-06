@@ -182,6 +182,7 @@ export function construirePreuve(
       gate: { codeSortie, points: points.length },
       interventions,
       ...trace,
+      revueFournisseurUnique: trace?.revueFournisseurUnique ?? false,
     },
   };
 }

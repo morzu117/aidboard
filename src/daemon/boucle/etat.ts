@@ -34,6 +34,7 @@ export interface ChangementBoucle {
 }
 
 export interface TraceLivraison {
+  revueFournisseurUnique: boolean;
   dev: { fournisseur: string; modele: string } | null;
   revue: { fournisseur: string; modele: string } | null;
   changements: ChangementBoucle[];
