@@ -199,6 +199,8 @@ _Révision._ Code écrit par un dev Codex distinct (df59477) : 3 lignes ajoutée
 
 Les six corrections de DM111 et les deux ajouts de tests.
 
+_Acceptation._ Tests écrits par un testeur Codex (session distincte) dans `test/boucle/echelle-service.test.ts`, `quota-service.test.ts`, `quota-lancement.test.ts` et `mergeur-acceptation.test.ts` : 13 cas rouges sur la base, un ou plusieurs par correction. Les tests qui faisaient le choix inverse sont alignés, dont `echelle-service.test.ts:207`. Une sortie avant tout tour réussi clôt la tentative en `erreur_lancement`. Les deux preuves construites par la boucle et l'isolation du report pour le rôle dev passaient déjà sur la base.
+
 ## 5. Réponses de Julien (5 décembre)
 
 - **Périmètre : retrait, échelle, quota.** Le planificateur devient un chantier à part.
