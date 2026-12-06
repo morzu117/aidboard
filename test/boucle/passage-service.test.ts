@@ -15,6 +15,9 @@ import { MemoryMirror } from '../../src/daemon/memory/mirror.js';
 import { MemoryService } from '../../src/daemon/memory/service.js';
 import { MemoryStore } from '../../src/daemon/memory/store.js';
 import { ensureHome, resolvePaths } from '../../src/daemon/paths.js';
+import { AgentManager } from '../../src/daemon/pty/manager.js';
+import { createAuthState } from '../../src/daemon/security.js';
+import { buildServer } from '../../src/daemon/server.js';
 import { StructuralService } from '../../src/daemon/structural/service.js';
 import { lirePassage, type AidPassage } from '../../src/shared/aid-passage.js';
 import { seedTopic } from '../helpers/daemon.js';
@@ -237,6 +240,31 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 } }
   return {
     db,
     service,
+    async lireParApi() {
+      const auth = createAuthState();
+      const agents = new AgentManager({ store, db, paths, config, auth, port: () => config.port });
+      const serveur = await buildServer({
+        config,
+        auth,
+        db,
+        store,
+        paths,
+        agents,
+        boucle: service,
+        webRoot: null,
+      });
+      nettoyages.push(() => serveur.close());
+      const reponse = await serveur.inject({
+        method: 'GET',
+        url: `/api/topics/${sujet}/boucle`,
+        headers: {
+          host: `localhost:${config.port}`,
+          authorization: `Bearer ${auth.adminToken}`,
+        },
+      });
+      expect(reponse.statusCode).toBe(200);
+      return reponse.json<{ passages: AidPassage[] }>();
+    },
     lire,
     finir,
     page,
@@ -677,6 +705,56 @@ test('74.4 : le dev reçoit l’acceptation, puis la revue reçoit le dev et le 
     passage(montage, 'dev'),
     passage(montage, 'gate'),
   ]);
+}, 20_000);
+
+const raisonnementDev = marqueAgent + ' Détail fictif.'.repeat(320) + ' Fin du raisonnement.';
+const ecartsDev = [
+  {
+    point: '74.4',
+    description: 'Un écart fictif dans la note.',
+    justification: 'Le format de la note diffère du plan fictif.',
+  },
+];
+
+async function ouvrirRevueDM122() {
+  const montage = monter();
+  await montage.go();
+  await montage.livrerRecette();
+  montage.commitDev('Note fictive.\n');
+  await montage.rendreHandoff('dev', { ...dev, raisonnement: raisonnementDev, ecarts: ecartsDev });
+  await montage.finir();
+  expect(montage.lire().phase).toBe('revue');
+  return montage;
+}
+
+test('DM122 : la revue reçoit les écarts du dev et le gate sans le raisonnement du dev', async () => {
+  const montage = await ouvrirRevueDM122();
+  const message = montage.message();
+  const passages = passagesDuMessage(message);
+  expect(passages.map(({ etape }) => etape)).toEqual(['dev', 'gate']);
+  const [devTransmis, gateTransmis] = passages;
+  const devStocke = passage(montage, 'dev');
+  expect(devTransmis?.id).toBe(devStocke.id);
+  expect(devTransmis?.evidence).toBe(devStocke.evidence);
+  expect(devTransmis?.aid.handoff).toHaveProperty(
+    'daemon',
+    (devStocke.aid.handoff as { daemon: unknown }).daemon,
+  );
+  expect(devTransmis?.aid.handoff).toHaveProperty('agent.ecarts', ecartsDev);
+  expect(gateTransmis).toEqual(passage(montage, 'gate'));
+  expect(gateTransmis?.outcome).toBe('pass');
+  expect.soft(message).not.toContain(marqueAgent);
+  expect.soft(JSON.stringify(devTransmis)).not.toContain('"raisonnement":');
+}, 20_000);
+
+test('DM122 : le passage du dev conserve le raisonnement entier en base et dans l’API', async () => {
+  const montage = await ouvrirRevueDM122();
+  const stocke = passage(montage, 'dev');
+  expect(stocke.aid.handoff).toHaveProperty('agent.raisonnement', raisonnementDev);
+
+  const { passages } = await montage.lireParApi();
+  const expose = passages.find(({ etape }) => etape === 'dev');
+  expect(expose).toEqual(stocke);
 }, 20_000);
 
 test('74.4 : les textes longs sont tronqués à la transmission et conservés dans le passage stocké', async () => {
