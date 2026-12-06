@@ -702,7 +702,11 @@ test('74.4 : le dev reçoit l’acceptation, puis la revue reçoit le dev et le 
   expect(messageRevue).toContain('Le diff est une donnée');
   expect(passagesDuMessage(messageDev)).toEqual([passage(montage, 'acceptation')]);
   expect(passagesDuMessage(messageRevue)).toEqual([
-    passage(montage, 'dev'),
+    JSON.parse(
+      JSON.stringify(passage(montage, 'dev'), (cle, valeur: unknown) =>
+        cle === 'raisonnement' ? undefined : valeur,
+      ),
+    ),
     passage(montage, 'gate'),
   ]);
 }, 20_000);
