@@ -157,15 +157,21 @@ Détection, report unique, escalade `quota`. Un e2e mène un dev bloqué par le 
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) : `test/boucle/quota-service.test.ts`, `quota-lancement.test.ts`, `quota-preuve.test.ts` et `e2e/boucle-quota.spec.ts` (nouveaux), sans ligne existante modifiée. Le relevé qui qualifie un quota : pour Claude, `rate_limit_event` au statut `rejected` ; pour Codex, une fenêtre à 100 % ou le refus structuré `usageLimitExceeded`, suivis d'une fin de session ou d'un tour en échec. Le texte de l'agent ne qualifie jamais un quota. Sur la base, un dev Claude bloqué par le quota comptait deux échecs de fond et montait l'échelle : c'est ce que le point corrige.
 
+_Révision._ Code écrit par un dev Codex distinct du testeur (8d04b04). Le relevé de quota de la tentative (statut `rejected` de Claude, fenêtre Codex à 100 %, refus `usageLimitExceeded`) suivi d'une sortie ou d'un tour en échec ouvre une nouvelle tentative de la même étape chez l'autre fournisseur, par le même chemin de lancement, avec son modèle par défaut. Le dev s'est arrêté sur un test qui lisait les traces de lancement dans leur ordre d'arrivée : un testeur l'a corrigé pour les retrouver par identifiant (10 sur 10). L'e2e comparait l'historique à l'identique : un testeur l'a aligné en comparaison partielle (db505cb). 6 fichiers, 140 lignes ajoutées, 19 modifiées, aucune hors du chantier.
+
 ### 73.6 Les barrières de preuve (DM108)
 
 Les refus et le classement environnement contre fond.
 
 _Acceptation._ Tests écrits par un testeur Codex (session distincte) : 25 cas dans `test/boucle/echelle-service.test.ts` sur de vrais diffs Git, `e2e/boucle-barrieres.spec.ts` (nouveau), et des alignements dans `test/boucle/etat.test.ts` et `revue-conducteur.test.ts` : l'ancien « test d'acceptation modifié » renvoyait en acceptation, il devient un refus. Le refus clôt le dev en échec et porte `refus: { raison, fichier }`, avec les raisons `test_supprime`, `test_inoperant`, `test_echec_attendu`, `test_sans_raison`, `test_sans_assertion`, `assertion_tautologique`, `tests_modifies` et `lien_hors_worktree`. La lecture du diff en panne donne `controle_impossible`. Les lanceurs couverts sont Vitest, Jest et `node --test`. L'acceptation ne lance pas pytest aujourd'hui : `xfail` n'a donc pas de cas.
 
+_Révision._ Code écrit par un dev Codex distinct du testeur (0c62366) : `src/acceptation/barrieres.ts` et `sources.ts`. Le contrôle est statique : il lit le diff et les fichiers dans Git, sans exécuter le code de l'agent, et préfère un faux négatif rare à un refus de bon travail. Les appels qui peuvent déléguer une assertion ne sont pas jugés. Le dev s'est arrêté sur une assertion qui comparait l'échelon à l'identique : un testeur l'a alignée sur le rang. Gate du dev vert sous Node 22 et 24. Vérifié par le manager sur 73.5 et 73.6 réunis : gate 5 768 verts, e2e complets 208 sur 208.
+
 ### 73.7 L'archive de Swairm (DM109)
 
 Hors du dépôt aidboard : worktrees retirés, README du dépôt Swairm. Julien archive.
+
+_Révision._ Les quatre worktrees locaux de Swairm sont retirés : ils étaient propres, et leurs commits sont sur le dépôt distant. Le README du dépôt Swairm annonce l'archive et renvoie vers A-I-D (PR #186 du dépôt Swairm). Julien merge cette PR puis archive le dépôt sur GitHub.
 
 ## 5. Réponses de Julien (5 décembre)
 
