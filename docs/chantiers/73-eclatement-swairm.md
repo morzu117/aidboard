@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 7, 6 décembre 2026 : les restes non bloquants de la dernière relecture du lab (DM 116926) en DM112, point 73.10, après le merge de #220 (oui de Julien).** Révision 6, 6 décembre 2026 : la relecture du lab sur 73.4 et 73.5 (DM 116880), six corrections en DM111, point 73.9. Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8. Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
+| État | **Révision 8, 6 décembre 2026 : la relecture du lab sur #221 (DM 117119) en DM113, toujours au point 73.10.** Révision 7, 6 décembre 2026 : les restes non bloquants de la dernière relecture du lab (DM 116926) en DM112, point 73.10, après le merge de #220 (oui de Julien).** Révision 6, 6 décembre 2026 : la relecture du lab sur 73.4 et 73.5 (DM 116880), six corrections en DM111, point 73.9. Révision 5, 6 décembre 2026 : DM110 met la revue chez le seul fournisseur installé dans la preuve (lab, DM 116858), point 73.8. Révision 4, 5 décembre 2026 : DM103 garde l'archivage d'un mesh sur les tables Swairm. Révision 3, 5 décembre 2026 : DM107 borne le modèle et les plafonds venus du dépôt.** Révision 2, 5 décembre 2026 : DM105 précise ce que fait chaque échec d'environnement. Révision 1, 5 décembre 2026 : les quatre contraintes du lab (DM 116696) reprises en DM105, DM106, DM108 et DM110.** Révision 0 : sujet de la note d'idéation du 17 novembre (§1 et §6.5), choisi par Julien le 5 décembre. Ses réponses sont en §5. Le lab a été prévenu avant le premier point (DM 116695). |
 | Emplacement final | `docs/chantiers/73-eclatement-swairm.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 72. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -112,6 +112,13 @@ Le lab a relu 02575e8..fc94545 sans constat bloquant, et #220 a été mergée. J
 5. **Le relais des `allowed` de Claude vers la boucle** (`src/daemon/main.ts`) a un test qui passe par le daemon, pas par une injection directe dans `traiterEvenementAgent`.
 6. **La décision de report s'appuie sur l'ensemble figé au GO.** Un fournisseur du GO absent au moment du quota escalade `fournisseur_absent`, et non `quota`. La cible du report doit appartenir à l'ensemble figé au GO **et** être présente au moment du report. Un fournisseur apparu après le GO ne sert jamais de report (lab, DM 117071). La règle vaut pour toutes les étapes, revue comprise, sans exception. Une revue chez Claude seul, bloquée par le quota alors que Codex est apparu après le GO, escalade `quota`. Une revue bloquée alors qu'un fournisseur du GO manque escalade `fournisseur_absent`.
 
+### DM113. La relecture du lab sur #221 (DM 117119, révision 8)
+
+1. **Un signal n'est jamais une sortie tardive.** Une sortie par signal (un SIGKILL pour manque de mémoire, par exemple) suit toujours DM105 : relance sur le même échelon sous `env_cap`, quelle que soit sa durée. La règle des 10 minutes ne vaut que pour une sortie par code, sans signal. Un test couvre un signal après le seuil.
+2. **Une revue ne se reporte jamais.** Avec l'ensemble figé au GO, une revue n'a plus de cible de report possible. Avec deux fournisseurs, la seule autre cible est le fournisseur du dernier dev. Avec un seul fournisseur, l'autre est hors de l'ensemble. Une revue bloquée par le quota escalade donc `quota`, ou `fournisseur_absent` d'après DM112 point 6. DM106 est lu ainsi : seuls le plan, l'acceptation et le dev se reportent. La branche de revue sous `fournisseurReport` est retirée du service. Le test de la revue unique perd ses assertions qui comparaient le premier lancement à lui-même.
+3. **Le re-GO qui suit une escalade `fournisseur_absent` lâche le report.** La boucle escalade une fois quand le fournisseur de report manque. Le re-GO suivant est la décision humaine. La tentative relancée part alors sans `fournisseurReport`, chez le fournisseur que donne l'échelle, et `changements` inscrit l'abandon du report (raison `fournisseur_absent`). Ce n'est pas un retour silencieux : l'escalade a eu lieu, et la trace reste.
+4. **L'ensemble figé ne borne que les reports.** Le choix d'un échelon et celui du relecteur indépendant suivent la présence en direct des fournisseurs. Un fournisseur apparu après le GO peut donc servir un échelon ou relire, mais jamais recevoir un report. L'asymétrie est voulue : le report est une décision automatique prise sous contrainte, l'échelle et la revue suivent la sonde comme avant.
+
 ### DM107. Le fournisseur qui reçoit le code
 
 - Monter l'échelle ou reporter sur quota envoie le code du sujet à un autre fournisseur. Les deux fournisseurs sont déjà ceux que Julien utilise pour le dev et la revue : rien de neuf ne sort de la machine.
@@ -214,9 +221,9 @@ _Acceptation._ Tests écrits par un testeur Codex (session distincte) dans `test
 
 _Révision._ Code écrit par un dev Codex distinct (7b94dd0) : 65 lignes ajoutées, 8 modifiées, dans `etat.ts`, `service.ts` et `main.ts`. Il s'est arrêté deux fois, à raison. La première fois, l'issue `erreur_lancement` était refusée par la contrainte de la migration 041 : tranché en DM111 point 1 (`cannot_evaluate` avec un motif). La seconde, une assertion comparait l'acteur à l'identique : alignée par un testeur. Vérifié par le manager sur la branche entière : gate 5 784 verts, e2e complets 208 sur 208.
 
-### 73.10 Les restes de la relecture du lab (DM112, révision 7)
+### 73.10 Les restes de la relecture du lab (DM112, révision 7 ; DM113, révision 8)
 
-Les six points de DM112.
+Les six points de DM112, puis les trois corrections de DM113 (points 1 à 3 ; le point 4 n'est qu'une note).
 
 _Acceptation._ Tests écrits par deux testeurs Codex (sessions distinctes) dans `test/boucle/quota-service.test.ts` et `quota-lancement.test.ts`, avec un ou plusieurs cas par point et par précision du lab (DM 117071). Le seuil est la constante exportée `SEUIL_SORTIE_PRECOCE_MS`, de `src/daemon/boucle/service.ts`, testée à ses deux bords. Le relais des `allowed` passe par un faux processus Claude et le vrai daemon. Le test « un tour réussi rend le quota précédent caduc » est aligné : il ne vaut plus que pour Claude.
 
