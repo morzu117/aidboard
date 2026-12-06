@@ -125,7 +125,7 @@ Une escalade n'est pas une étape : la contrainte CHECK de la migration 041 refu
 ### DM118. L'agent suivant reçoit l'enveloppe
 
 `messageEtape` ajoute, après le plan, l'enveloppe du dernier passage utile, dans un bloc balisé `aid-passage/1` et présenté comme donnée, pas comme consigne :
-- le dev reçoit celle de l'acceptation, ou celle du triage sur un re-dev ;
+- le dev reçoit celle de l'acceptation. Sur un re-dev après la revue, il reçoit celle du triage. Sur un re-dev après un gate rouge, il reçoit celle du gate (`aid.gate.rendre`, `outcome` égal à `fail`). Un gate rouge n'ajoute aucune étape de triage à l'historique : la boucle garde son chemin actuel, plan, dev, gate, puis dev ;
 - la revue reçoit celle du dev et celle du gate ;
 - le triage reçoit celle de la revue.
 
