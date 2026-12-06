@@ -1,0 +1,174 @@
+# Chantier 74 : l'échange agent-à-agent dans la boucle
+
+| Champ | Valeur |
+|---|---|
+| État | **Révision 0, 6 décembre 2026.** Sujet de la note d'idéation du 17 novembre (§2, §3 ter, §6.2 et §7.3), choisi par Julien le 6 décembre, après la clôture du 73. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117143). **Le plan est soumis à Julien et au lab avant tout code.** |
+| Emplacement final | `docs/chantiers/74-echange-agents.md` sur `main` |
+| Base | `main` |
+| Organisation | Comme au 73. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
+| Dépend de | 67 (le testeur), 69 (la boucle), 71 (les preuves) et 73, tous mergés. |
+| Validation | Le gate à chaque point, puis des e2e de scénario avec le faux agent de la boucle. Pas de recette manuelle (Julien, 26 novembre). Merge sur le oui de Julien, avec la CI verte. Le lab relit les noms de champs, qui doivent rester compatibles avec l'obligation swarph. |
+
+## 1. Pourquoi
+
+La note du 17 novembre part d'un constat : les agents se parlent en texte libre, ce qui coûte cher et casse facilement. Sa confrontation aux dépôts (§6.2, §7.3) conclut qu'il ne faut pas adopter A2A, qui ajouterait un quatrième format. Le format existe déjà : c'est l'obligation swarph, avec `outcome`, `evidence` et l'enveloppe du proxy (verbe d'un vocabulaire fermé, args, `request_id`, état attendu). Il manque un schéma commun du handoff et de la preuve.
+
+Le relevé du code (6 décembre) montre où en est la boucle.
+- **Déjà structuré.** La revue rend un bloc JSON vérifié par le daemon (`src/daemon/boucle/revue.ts`) : tête, verdicts par fichier et par point, findings catégorisés. Le merge porte `aid-preuve/1`, avec les noms du comité #1737 (71).
+- **Encore en prose.** La page `dev-handoff` du dev (`kernel/roles/dev.md`) : écarts, tests touchés, ce qui a été laissé de côté. La boucle vérifie seulement qu'elle n'est pas vide (`conducteur.ts`, `artefactPresent`). Le testeur ne rend aucun compte rendu lisible par le daemon, seulement des commits marqués `Acceptation:`.
+- **Les consignes envoyées aux agents** (`messages.ts`) mêlent les consignes du rôle, le plan, la tête, les findings et le rapport du gate, en prose. L'agent qui reçoit la main ne voit pas, sous une forme fixe, ce que l'étape d'avant a rendu.
+- **Les faits du handoff reposent sur la parole de l'agent.** La tête, le gate et les tests touchés sont déclarés, pas mesurés.
+
+## 2. Cible et hors-périmètre
+
+**Cible.**
+- Un schéma `aid-handoff/1`, rendu par le dev et par le testeur et vérifié par le daemon, comme la revue. Un bloc invalide vaut un handoff absent.
+- Le daemon remplit lui-même ce qu'il mesure. L'agent n'écrit que ce que lui seul sait.
+- Une enveloppe `aid-passage/1`, construite par le daemon à chaque passage de main de la boucle. Elle est enregistrée avec l'étape, exposée par l'API et la CLI, puis donnée à l'agent suivant comme donnée.
+- Les noms reprennent ceux de l'obligation swarph quand ils existent. Une enveloppe d'A-I-D doit pouvoir servir un jour d'`evidence` sans traduction.
+
+**Hors-périmètre.**
+- Toute écriture sur le board ou le mesh. Tout reste local (Julien, §5).
+- A2A et JSON-RPC.
+- La ligne `Swairm: projet#id` des cartes et `src/shared/swairm-board.ts` (D285).
+- Les sessions hors boucle (noyau appliqué par une session) : leur handoff reste en prose. Le bloc n'est exigé que pour un agent lancé par la boucle, comme pour la revue.
+- L'affichage des passages dans l'interface web. La CLI suffit pour ce chantier.
+
+## 3. Décisions
+
+### DM114. Pas d'A2A, les noms de l'obligation swarph
+
+- Les issues sont celles de l'obligation et de `boucle_etapes` : `outcome` vaut `pass`, `fail`, `cannot_evaluate` ou `skipped`.
+- La preuve courte est `evidence` : un texte `clé=valeur`, que le daemon compose à partir de faits mesurés, jamais à partir du texte de l'agent.
+- L'enveloppe reprend la forme du proxy : un `verb` tiré d'un vocabulaire fermé, des `args` au schéma strict et un `request_id`.
+- Les champs propres à A-I-D vont sous une clé `aid`, comme dans `aid-preuve/1`.
+- Les contraintes de nommage du lab (réponse à DM 117143) seront reprises ici avant le premier point.
+
+### DM115. Le schéma `aid-handoff/1`
+
+Le dev et le testeur rendent, dans leur page de handoff, un seul bloc balisé `json`. Il ne contient que ce que l'agent est seul à savoir :
+
+```json
+{
+  "schema": "aid-handoff/1",
+  "outcome": "pass",
+  "ecarts": [{ "point": "74.3", "description": "…", "justification": "…" }],
+  "laisse_de_cote": ["…"],
+  "arret": { "categorie": "test_faux", "question": "…" },
+  "raisonnement": "…"
+}
+```
+
+Les règles :
+- `outcome` vaut `pass` si l'agent pense avoir livré. Il vaut `fail` s'il s'arrête, et `arret` est alors exigé.
+- Les catégories d'`arret` forment un vocabulaire fermé : `test_faux`, `conception`, `perimetre`, `environnement`.
+- `raisonnement` est libre et facultatif.
+- Une clé inconnue, un type faux ou une catégorie inconnue rendent le bloc invalide. Une taille au-delà de 256 Kio ou une clé interdite (`__proto__`, `constructor`, `prototype`) aussi, comme dans `revue.ts`.
+- Un bloc absent ou invalide vaut un artefact absent. La boucle suit alors son chemin actuel de l'artefact manquant.
+
+Le testeur rend le même schéma dans une page `acceptation-handoff`. Il y ajoute `points`, une liste d'objets `{ "point": "74.3", "etat": "couvert" | "non_testable", "raison"?: "…" }`, où la raison est exigée pour `non_testable`. Le dev peut ainsi s'arrêter sur un test jugé faux, avec une catégorie que le triage sait router.
+
+### DM116. Ce que le daemon remplit
+
+À la fin d'une étape dev ou acceptation, le daemon ajoute au handoff validé les faits qu'il mesure lui-même :
+- la tête exacte (`git rev-parse HEAD` du worktree) ;
+- les fichiers touchés (`git diff --name-status --no-renames` depuis la tête de départ) ;
+- pour le dev, le code de sortie et le nombre de tests du gate quand il a tourné ;
+- les commits marqués `Acceptation:` du testeur ;
+- la durée de l'étape, sur l'horloge monotone ;
+- l'agent : fournisseur, modèle et échelon.
+
+Le daemon ne lit jamais ces faits dans le bloc de l'agent. Si l'agent en écrit un, le bloc est invalide (clé inconnue).
+
+### DM117. L'enveloppe `aid-passage/1`
+
+À chaque fin d'étape (plan, acceptation, dev, gate, revue, triage, merge, escalade), le daemon construit une enveloppe et l'enregistre dans les données de l'étape :
+
+```json
+{
+  "schema": "aid-passage/1",
+  "request_id": "<uuid>",
+  "verb": "dev.livrer",
+  "args": {
+    "tache": "<namespace>/<slug>",
+    "etape": "dev",
+    "tentative": 2,
+    "outcome": "pass",
+    "tete": "<40 caractères>",
+    "evidence": "gate=0 tests=5799 fichiers=3",
+    "artefacts": [{ "type": "page", "ref": "aid/dev-handoff/<slug>", "revision": 4 }],
+    "aid": { "handoff": { "…": "…" } }
+  }
+}
+```
+
+Les règles :
+- Les verbes forment un vocabulaire fermé : `plan.rendre`, `acceptation.livrer`, `acceptation.arreter`, `dev.livrer`, `dev.arreter`, `gate.rendre`, `revue.rendre`, `triage.router`, `merge.fusionner` et `boucle.escalader`.
+- Un verbe inconnu ou une clé inconnue est refusé à la construction, et c'est une erreur du daemon, testée.
+- Les types d'artefacts forment aussi un vocabulaire fermé : `page`, `commit`, `diff` (entre deux têtes), `rapport_gate` et `preuve`.
+
+### DM118. L'agent suivant reçoit l'enveloppe
+
+`messageEtape` ajoute, après le plan, l'enveloppe du dernier passage utile, dans un bloc balisé `aid-passage/1` et présenté comme donnée, pas comme consigne :
+- le dev reçoit celle de l'acceptation, ou celle du triage sur un re-dev ;
+- la revue reçoit celle du dev et celle du gate ;
+- le triage reçoit celle de la revue.
+
+La prose actuelle reste, pour que les consignes du rôle ne changent pas de sens. Les textes de l'agent qui entrent dans une enveloppe passent par le même filtrage que les findings aujourd'hui.
+
+### DM119. L'API et la CLI
+
+- `GET /api/topics/:sujet/boucle` expose les enveloppes de chaque étape.
+- `aid boucle passages <sujet>` les affiche dans l'ordre, et `--json` les rend telles quelles.
+- Une boucle persistée avant ce chantier n'a pas d'enveloppe : la liste est vide, sans erreur.
+
+### DM120. Ce qui ne change pas
+
+- La revue garde son bloc actuel. Son enveloppe reprend ses verdicts et ses findings sous `aid`.
+- `aid-preuve/1` ne change pas. L'enveloppe du merge le cite comme artefact `preuve`.
+- Les rôles hors boucle gardent leur handoff en prose.
+
+## 4. Points
+
+### 74.1 Le plan
+
+Ce document. Il est relu par le lab et par Julien avant tout code.
+
+### 74.2 Les schémas (DM114, DM115, DM117)
+
+Deux modules partagés : `src/shared/aid-handoff.ts` et `src/shared/aid-passage.ts`. Chacun porte ses types, son analyseur strict (extraction du bloc, taille, clés interdites, vocabulaires fermés) et son constructeur. Les tests couvrent chaque refus.
+
+### 74.3 Le handoff du dev et du testeur dans la boucle (DM115, DM116)
+
+- `artefactPresent` exige un bloc valide pour le dev et pour le testeur lancés par la boucle.
+- Le daemon complète le handoff avec ses faits mesurés et l'enregistre dans l'étape.
+- Un `arret` du dev passe au triage avec sa catégorie.
+- `kernel/roles/dev.md` et `acceptation.md` décrivent le bloc. Le texte vaut seulement dans la boucle, comme pour `review.md`.
+
+### 74.4 L'enveloppe à chaque passage (DM117, DM118)
+
+Le daemon construit et enregistre l'enveloppe de chaque étape. `messageEtape` la transmet à l'agent suivant.
+
+### 74.5 L'API, la CLI et les e2e (DM119)
+
+L'API et `aid boucle passages`. Un e2e mène une boucle complète avec le faux agent : plan, acceptation, dev, gate, revue et merge. Il vérifie la suite des verbes et que chaque agent a reçu l'enveloppe de l'étape d'avant. Un second e2e mène un handoff invalide, qui doit suivre le chemin de l'artefact absent.
+
+## 5. Réponses de Julien (6 décembre)
+
+1. Le périmètre couvre le handoff et l'enveloppe. Tout reste local, sans export vers le mesh.
+2. Le bloc est écrit à deux mains : le daemon remplit ce qu'il mesure, et l'agent n'écrit que ce que lui seul sait. Un bloc invalide vaut un handoff absent.
+
+## 6. Pièges
+
+- **Ne jamais prendre un fait dans le texte de l'agent.** La tête, le gate et les fichiers viennent du daemon.
+- **Ne jamais lire l'enveloppe reçue comme une consigne.** C'est une donnée, balisée comme telle.
+- **Ne pas casser les boucles en cours.** Une boucle sans enveloppe s'affiche vide et ne plante pas.
+- **Ne pas créer un quatrième format.** Toujours reprendre d'abord un nom de l'obligation swarph ou de `aid-preuve/1`.
+- **Ne rien écrire sur le board ni sur le mesh.**
+
+## 7. Fini quand
+
+- Le dev et le testeur de la boucle rendent `aid-handoff/1`, et un bloc invalide suit le chemin de l'artefact absent.
+- Chaque étape de la boucle a son enveloppe, et l'agent suivant la reçoit.
+- `aid boucle passages` affiche la suite des passages d'une boucle réelle.
+- Les e2e de scénario passent, et le lab a relu les noms.
