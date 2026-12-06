@@ -298,7 +298,9 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
       return boucle.designerSuivant(sujetId);
     });
     const chemin = '/api/topics/:id/boucle';
-    app.get<{ Params: { id: string } }>(chemin, async (req) => boucle.lire(req.params.id));
+    app.get<{ Params: { id: string } }>(chemin, async (req) =>
+      boucle.lireAvecPassages(req.params.id),
+    );
     app.get<{ Params: { id: string } }>(`${chemin}/mesures`, async (req) =>
       boucle.lireMesures(req.params.id),
     );

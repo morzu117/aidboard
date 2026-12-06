@@ -1,4 +1,5 @@
 import { libellesRefusAcceptation } from '../../shared/refus-acceptation.js';
+import { lirePassage } from '../../shared/aid-passage.js';
 import { parseArgs } from 'node:util';
 import type { MesuresSujet } from '../../daemon/boucle/mesures-sujet.js';
 import type { ServiceBoucle } from '../../daemon/boucle/service.js';
@@ -13,6 +14,8 @@ import { callDaemon, resolveTarget } from '../client.js';
 
 const AIDE = `Usage : aid boucle statut <sujet> [--json]
 Affiche l’étape courante et l’historique de la boucle.
+        aid boucle passages <sujet> [--json]
+Affiche les passages des étapes et des escalades dans l’ordre chronologique.
         aid boucle mesures <sujet> [--json]
 Affiche le cumul du sujet et le détail de ses boucles et étapes.
         aid boucle preuves <sujet> [--json]
@@ -89,21 +92,45 @@ export async function runBoucle(args: string[]): Promise<number> {
       return 1;
     }
     if (
-      (commande !== 'mesures' && commande !== 'preuves' && commande !== 'statut') ||
+      (commande !== 'mesures' &&
+        commande !== 'preuves' &&
+        commande !== 'statut' &&
+        commande !== 'passages') ||
       !sujet ||
       positionals.length !== 2
     ) {
       console.error(AIDE);
       return 1;
     }
+    const suffixe = commande === 'statut' || commande === 'passages' ? '' : `/${commande}`;
     const { status, json } = await callDaemon(
       resolveTarget(resolvePaths()),
       'GET',
-      `/api/topics/${encodeURIComponent(sujet)}/boucle${commande === 'statut' ? '' : `/${commande}`}`,
+      `/api/topics/${encodeURIComponent(sujet)}/boucle${suffixe}`,
     );
     if (status !== 200) {
       console.error(json.error ?? `Lecture des ${commande} impossible (HTTP ${status})`);
       return 1;
+    }
+    if (commande === 'passages') {
+      const etat = json as ReturnType<ServiceBoucle['lireAvecPassages']>;
+      const passages = etat.passages ?? [];
+      if (values.json) {
+        for (const passage of passages) {
+          const resultat = lirePassage(JSON.stringify(passage));
+          if (!resultat.ok) throw new Error(resultat.raison);
+        }
+        console.log(JSON.stringify(passages, null, 2));
+      } else if (passages.length === 0) {
+        console.log(etat.phase === null ? 'Aucune boucle' : 'Aucun passage');
+      } else {
+        for (const { action, outcome, tete, evidence } of passages) {
+          console.log(
+            `${action} · ${outcome} · ${tete.slice(0, 7)} · ${evidence.replace(/\r\n|[\r\n]/g, ' ')}`,
+          );
+        }
+      }
+      return 0;
     }
     if (values.json) {
       console.log(JSON.stringify(json, null, 2));

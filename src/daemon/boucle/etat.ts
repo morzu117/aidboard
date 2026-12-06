@@ -152,6 +152,7 @@ export interface EtatBoucle {
   revue: ResultatEtape | null;
   etapes: Tentative[];
   passagesEscalade?: AidPassage[];
+  positionsPassagesEscalade?: Record<string, number>;
   groupes?: GroupeBoucle[];
 }
 

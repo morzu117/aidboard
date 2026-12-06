@@ -487,9 +487,45 @@ export class ServiceBoucle {
     return lireMesuresSujet(depotBoucle.lirePourSujet(this.deps.db, sujetId));
   }
 
+  private lirePassages(etat: EtatBoucle | undefined): AidPassage[] {
+    if (!etat) return [];
+    const { etapes, chronologie, passagesEscalade = [], positionsPassagesEscalade } = etat;
+    const passagesParPosition = new Map<number, AidPassage[]>();
+    // Pour les escalades déjà persistées, les dernières attentes situent les suspensions.
+    const attentes = (chronologie?.attentes ?? []).map(([debut]) => debut);
+    if (chronologie?.attenteDepuis !== undefined) attentes.push(chronologie.attenteDepuis);
+    const debutsEscalade = attentes.slice(Math.max(0, attentes.length - passagesEscalade.length));
+    for (const [index, passage] of passagesEscalade.entries()) {
+      const debut = debutsEscalade[index];
+      const suivante =
+        debut === undefined ? -1 : etapes.findIndex(({ fin }) => fin === undefined || fin > debut);
+      const position =
+        positionsPassagesEscalade?.[passage.id] ?? (suivante < 0 ? etapes.length : suivante);
+      const escalades = passagesParPosition.get(position) ?? [];
+      escalades.push(passage);
+      passagesParPosition.set(position, escalades);
+    }
+
+    const passages: AidPassage[] = [];
+    for (const [index, { passage }] of etapes.entries()) {
+      passages.push(...(passagesParPosition.get(index) ?? []));
+      if (passage) passages.push(passage);
+    }
+    passages.push(...(passagesParPosition.get(etapes.length) ?? []));
+    return passages;
+  }
+
   lire(sujetId: string) {
+    return this.projeter(this.sujet(sujetId), this.chercher(sujetId)?.etat);
+  }
+
+  lireAvecPassages(sujetId: string) {
     const sujet = this.sujet(sujetId);
     const etat = this.chercher(sujetId)?.etat;
+    return { ...this.projeter(sujet, etat), passages: this.lirePassages(etat) };
+  }
+
+  private projeter(sujet: Sujet, etat: EtatService | undefined) {
     const mesures = etat && collecter(() => lireMesuresBoucle(etat.etapes, etat.chronologie));
     const tempsParEtapeMs: Record<string, number> = {};
     const historique = [];
@@ -1230,6 +1266,10 @@ export class ServiceBoucle {
         aid: { issue: raison, ...(question && { question }) },
       }),
     );
+    const passage = passages.at(-1)!;
+    const positions = (etat.positionsPassagesEscalade ??= {});
+    // Une étape suspendue rendra son passage après l’escalade, à sa clôture.
+    positions[passage.id] = etat.etapes.length - (etat.etapes.at(-1)?.issue === null ? 1 : 0);
   }
 
   private async appliquer(

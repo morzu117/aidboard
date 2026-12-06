@@ -76,6 +76,9 @@ Depuis le terminal, utilisez `aid boucle mesures <sujet>` avec l'identifiant du 
 La commande affiche le cumul et le détail par boucle et par étape. Avec `--json`, elle
 rend la réponse de l'API.
 
+`aid boucle passages <sujet> [--json]` affiche les passages des étapes et des escalades
+dans l’ordre chronologique. Avec `--json`, la commande rend la liste des enveloppes complètes.
+
 ## Ce qu'A-I-D fait et ne fait pas
 
 - Il écoute **uniquement sur `127.0.0.1`** et refuse de démarrer ailleurs. Le lien d'ouverture porte un token aléatoire
