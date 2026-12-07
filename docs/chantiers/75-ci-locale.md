@@ -1,0 +1,139 @@
+# Chantier 75 : la CI locale, la PR gardée
+
+| Champ | Valeur |
+|---|---|
+| État | **Révision 0, 7 décembre 2026.** Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
+| Emplacement final | `docs/chantiers/75-ci-locale.md` sur `main` |
+| Base | `main` |
+| Organisation | Comme au 74. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. L'installation sur l'hôte et les réglages GitHub sont des gestes d'administration, décrits en §4. |
+| Dépend de | 64 (la CI une fois par PR), 65 (l'isolation), 71 (le merge sur preuves), tous mergés. |
+| Validation | Le gate à chaque point. Pour finir, une vraie PR jugée par la CI locale, puis la bascule. Merge avec la CI verte (Julien, 7 décembre). Le lab relit le plan et les conditions de confiance (DM124 à DM126). |
+
+## 1. Pourquoi
+
+La note du 17 novembre veut sortir de GitHub, pour l'indépendance et pour les coûts. Le 24 novembre, le 64 a d'abord réduit la CI : un seul passage par PR, et le gate avant la poussée. Il reste que le jugement d'une PR vit chez GitHub Actions : 6 jobs, environ 36 minutes, sur des machines qu'on ne contrôle pas, avec des relances pour délai.
+
+Le relevé du code (7 décembre) :
+- **La CI** : `.github/workflows/ci.yml` lance sur chaque PR les jobs `gate (node 22)`, `gate (node 24)`, `isolation`, `labo serveur` (Docker), `e2e` (Playwright et bwrap) et `contrat-cli` (installe les CLI Codex et Vibe). `app.yml` construit l'app sous Windows et Ubuntu quand `app/` change. `release.yml` publie les versions.
+- **Le merge de la boucle** (`src/daemon/boucle/mergeur.ts`, 71) lit `statusCheckRollup` sur la tête de la PR (condition 10 de DM82) et la protection de la base (condition 13), puis fusionne par `gh pr merge --match-head-commit`.
+- **La protection de `main`** est un ruleset GitHub : checks requis, branche à jour, sans contournement (64, DM40).
+- **Chez le lab** (DM 117517) : son relevé des PR et ses relectures lisent les PR par l'API GitHub. Aucun robot de fusion swarph sur aidboard, aucun nom de check attendu, aucun webhook.
+
+## 2. Cible et hors-périmètre
+
+**Cible.**
+- Les six jobs de `ci.yml` tournent sur un hôte de CI à nous, à partir d'un checkout propre de la tête exacte, dans un conteneur jetable sans secret.
+- Le résultat est publié sur la tête de la PR par une identité dédiée, qui ne sait rien faire d'autre. Le ruleset exige ce résultat et fixe sa source.
+- La PR reste la trace : validation à une tête de commit, fusion par un tiers. Rien ne change pour le lab, ni pour la boucle.
+- Bascule directe (Julien, §5) : dès que la CI locale juge une vraie PR, le ruleset l'exige et `ci.yml` est retiré.
+
+**Hors-périmètre.**
+- Les releases, la vérification de mise à jour et `release.yml` (Julien, §5).
+- `app.yml` : la construction Windows ne tourne pas sur l'hôte. Le workflow reste, déclenché seulement quand `app/` change.
+- La suppression de la PR (GitHub comme simple miroir, fast-forward local). Le lab demande de ne pas changer d'accord pour suivre swarph (DM 117517). Si A-I-D va un jour dans ce sens, il partagera le modèle de la carte #1737 plutôt que d'en écrire un second.
+- Le board et le mesh.
+
+## 3. Décisions
+
+### DM123. L'hôte de CI et ses deux comptes
+
+- L'hôte de CI est la machine où tournent déjà les agents Codex de cell-gestion (Julien, §5). Son nom n'entre jamais dans le dépôt.
+- Deux comptes Unix dédiés, aucun des deux n'étant celui des agents :
+  - `aid-ci` exécute les jobs. Il ne détient **aucun** secret. Il lance les conteneurs avec Podman sans privilèges (rootless).
+  - `aid-ci-statut` détient seul la clé privée de l'identité GitHub (DM124) et publie les résultats. Il n'exécute jamais le code d'une PR.
+- Les deux communiquent par un dossier de résultats : `aid-ci` y écrit, `aid-ci-statut` lit, et aucun n'a accès au dossier personnel de l'autre. Un résultat se lit comme une donnée validée par schéma, jamais comme une commande.
+- Les agents Codex et le daemon n'ont accès à aucun des deux comptes (lab, DM 117517, b).
+
+### DM124. L'identité qui publie
+
+- Une GitHub App dédiée, installée sur le seul dépôt `aidboard`, avec la seule permission **Checks : écriture**, en plus de la lecture des métadonnées, imposée par GitHub. Elle n'a ni `contents`, ni `pull_requests`, ni droit de merge.
+- On publie des **check runs**, pas des statuts de commit. Le lab proposait un statut (DM 117517). Le check run donne la même garantie, avec deux avantages : le ruleset sait fixer l'App source d'un check requis, et la sortie du check run porte le journal lui-même (DM126). Il n'y a donc aucune page à héberger. Ce choix est soumis au lab.
+- Un check run est toujours posé sur le SHA exact de 40 caractères, jamais sur une branche (lab, a).
+- Les noms restent ceux d'aujourd'hui : `gate (node 22)`, `gate (node 24)`, `isolation`, `labo serveur`, `e2e`, `contrat-cli`. Le mergeur, les scripts de cell-gestion et l'habitude de lecture ne changent pas.
+- La clé privée est créée par Julien sur GitHub et copiée par lui sur l'hôte, dans le dossier de `aid-ci-statut` (mode 600). Elle ne transite jamais par le mesh, un fil de discussion, le dépôt ni un agent.
+
+### DM125. Le ruleset fixe la source
+
+- Le ruleset de `main` exige les six checks **et** fixe leur source à l'App de DM124 (lab, c : « le point le plus important »). Sans cela, quiconque peut écrire sur le dépôt pourrait poser un succès factice.
+- Le mode strict reste : une branche doit contenir la tête de `main` (64, DM40 ; 71, condition 13).
+- Ce réglage est un geste de Julien sur GitHub, fait à la bascule (75.6).
+
+### DM126. Ce que fait le runner
+
+- **Découverte.** Toutes les 60 secondes, `git ls-remote` lit `refs/pull/*/head` et `refs/heads/*` du dépôt. C'est une lecture publique, sans jeton. Une tête de PR n'est jugée que si elle est **aussi** la tête d'une branche du dépôt lui-même. Une PR venue d'un fork n'est jamais exécutée.
+- **Une tête à la fois.** La dernière tête de chaque PR passe dans une file. Une tête déjà jugée ne repasse pas. Si une PR reçoit une tête neuve pendant son jugement, celui en cours est annulé et ses checks sont clos comme `cancelled`, comme le fait `concurrency` aujourd'hui.
+- **Checkout propre.** Un clone neuf dans un dossier jetable, `git checkout --detach <SHA>`, puis vérification que `HEAD` vaut exactement ce SHA. Le merge local avec la base n'est pas fait : GitHub juge la tête de PR, et le mode strict garantit qu'elle contient `main`.
+- **Conteneur jetable.** Chaque job tourne dans un conteneur Podman neuf, à partir d'une image construite depuis `ci/Containerfile` dans le dépôt (Node 22 ou 24, outils de compilation, bubblewrap, dépendances de Chromium). Le conteneur ne monte que le checkout, sans aucun secret et sans le dossier de résultats. Il est détruit à la fin.
+- **Les jobs** reprennent exactement les commandes de `ci.yml`. Le labo serveur a besoin d'un Docker : il reçoit la socket Podman de `aid-ci`, qui ne détient aucun secret. Le contrat CLI garde l'accès réseau pour installer les CLI aux versions figées. Ce que chaque job exige du conteneur (bwrap imbriqué, socket) est mesuré en 75.2 avant d'être écrit.
+- **Le journal** est la sortie du check run (lab, d) : la tête, le digest de l'image, la commande, le code de sortie, la durée, puis la fin du journal du job, bornée à la taille admise par GitHub. Les secrets n'y entrent pas, puisque le conteneur n'en a pas. Le texte passe quand même par le masquage de `src/shared/nettoyage.ts`.
+- **Concurrence.** Les jobs d'une tête tournent au plus deux à la fois, pour laisser le processeur aux agents. Ce nombre est un réglage.
+- **Panne.** Un job qui ne peut pas conclure (image absente, Podman en panne, délai dépassé) clôt son check avec `failure` et la raison dans le journal, jamais `success`. Le runner ne pose jamais `neutral` ni `skipped`, que le mergeur traite déjà comme faux (71, condition 10).
+
+### DM127. Le mergeur ne change pas
+
+- La condition 10 de DM82 lit `statusCheckRollup`, qui contient les check runs de l'App comme ceux d'Actions. Le mergeur relit déjà les checks sur la tête courante juste avant de fusionner, et `--match-head-commit` refuse une tête déplacée (lab, e).
+- Une seule garde est ajoutée : chaque check requis doit venir de l'App que le ruleset désigne. Le mergeur lit déjà la protection de la base (condition 13). Il y lit aussi, pour chaque check requis, l'App source fixée, et la compare à l'App qui a publié le check run dans `statusCheckRollup`. Un écart rend la condition fausse, avec son nom. Le ruleset garantit déjà cette règle (DM125). La boucle la vérifie quand même, puisqu'une protection mal réglée ne doit pas passer en silence (71 : « chaque refus est nommé »). Aucun identifiant n'entre dans le dépôt ni dans `agent.yml`. Un check requis sans App fixée garde le comportement d'aujourd'hui. Une règle illisible rend la condition fausse, avec la raison `illisible`, comme les autres.
+
+### DM128. Ce qui ne change pas
+
+- La PR, la relecture du lab sur la tête, la fusion par un tiers, `aid-preuve/1`.
+- Le hook `pre-push` du 64 et le gate de cell-gestion avant chaque poussée.
+- `release.yml` et `app.yml`.
+
+## 4. Points
+
+### 75.1 Le plan
+
+Ce document, relu par le lab.
+
+### 75.2 La faisabilité, mesurée (DM126)
+
+Après l'installation de Podman et des deux comptes (gestes d'administration, §4 bis), un agent Codex fait tourner chacun des six jobs dans un conteneur rootless de `aid-ci`, sur la tête de `main`, et mesure : réussite, durée, ce que le job exige (bwrap imbriqué, socket Podman, réseau). Aucun code n'entre dans le dépôt. Le rapport fixe le `Containerfile` et les options de lancement de chaque job. Si un job ne tourne pas en rootless, le plan est révisé avant 75.3.
+
+### 75.3 Le runner (DM126)
+
+Un module `ci/` dans le dépôt, hors du paquet npm, avec ses tests dans le gate : la découverte, la file, le checkout, le lancement des jobs derrière une interface (le lanceur Podman réel et un faux pour les tests), l'annulation et l'écriture des résultats. Le testeur écrit d'abord les tests, avec un faux dépôt git et un faux lanceur.
+
+### 75.4 Le publieur (DM124)
+
+Le côté `aid-ci-statut` : la lecture d'un résultat validé par schéma, le jeton d'installation obtenu depuis la clé de l'App, la création et la clôture des check runs. Testé contre un faux serveur HTTP. La clé n'est jamais journalisée, et un résultat invalide n'est jamais publié comme succès.
+
+### 75.5 La garde du mergeur (DM127)
+
+La condition sur l'App source, testée sur les faits du mergeur.
+
+### 75.6 L'installation et la bascule (DM125)
+
+- Les unités systemd des deux comptes, et `docs/ci-locale.md` : l'installation pas à pas, sans nom d'hôte.
+- Julien crée l'App, l'installe sur `aidboard` et copie la clé sur l'hôte.
+- Une première PR est jugée en parallèle par Actions et par la CI locale, pour comparer les résultats.
+- Julien règle le ruleset (DM125). La PR qui retire `ci.yml` est la première jugée par la seule CI locale.
+
+### 4 bis. Gestes d'administration sur l'hôte
+
+Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podman, créer `aid-ci` et `aid-ci-statut`, activer `loginctl enable-linger` pour leurs services. Ils sont notés dans `docs/ci-locale.md`, sans nom d'hôte.
+
+## 5. Réponses de Julien (7 décembre)
+
+1. Le périmètre : CI locale, PR gardée. Gate et e2e tournent en local dans un conteneur jetable. Le résultat est publié sur la tête de la PR, et les workflows sont réduits au minimum.
+2. Les releases restent sur GitHub, hors chantier.
+3. L'hôte de CI est la machine des agents, sous un compte dédié. Il faut y installer Podman (ou Docker).
+4. La bascule est directe : dès que la CI locale marche, le ruleset l'exige et Actions est coupé.
+5. Merge avec la CI verte, sans demander à chaque fois.
+
+## 6. Pièges
+
+- **Ne jamais exécuter le code d'une PR là où vit une clé.** Le compte qui exécute n'a aucun secret, et le compte qui publie n'exécute rien.
+- **Ne jamais juger une tête qui n'est pas celle d'une branche du dépôt.** Les PR de fork ne passent pas.
+- **Ne jamais publier un succès qu'on n'a pas mesuré.** Une panne vaut `failure`, avec sa raison.
+- **Ne jamais poser un check sur un nom de branche.** Toujours le SHA de 40 caractères.
+- **Ne jamais écrire un nom d'hôte, une IP, un identifiant d'App ni une clé dans le dépôt.** Le mergeur lit l'App attendue dans le ruleset, et les exemples gardent des valeurs fictives.
+- **Ne pas couper Actions avant que le ruleset exige les checks de l'App.** Sinon `main` resterait un temps sans filet.
+- **Ne pas affamer les agents.** Au plus deux jobs à la fois.
+
+## 7. Fini quand
+
+- Une PR est jugée par la CI locale, sur sa tête exacte, avec les six checks publiés par l'App et leur journal.
+- Le ruleset exige ces six checks et fixe leur source à l'App.
+- `ci.yml` est retiré, et la boucle fusionne une PR jugée par la seule CI locale.
+- Le lab a relu les conditions de confiance.
