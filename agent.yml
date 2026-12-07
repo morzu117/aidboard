@@ -41,3 +41,13 @@ stack:
   maquettes: "design/maquettes/ est lu par programme : ne jamais le reformater (Prettier l'ignore)."
   reseau: "Le daemon n'écoute que sur 127.0.0.1."
   plans: "docs/chantiers/ : un plan par chantier, un point = un commit."
+
+boucle:
+  # DM139 — checks attendus par le mergeur.
+  checks_attendus:
+    - contrat-cli
+    - isolation
+    - gate (node 22)
+    - gate (node 24)
+    - labo serveur
+    - e2e

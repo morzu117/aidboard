@@ -408,6 +408,21 @@ describe('publieur de la CI locale', { timeout: delaiTest }, () => {
     expect(checks()).toHaveLength(0);
   });
 
+  it('déduplique en essai et republie sous le nom officiel à la bascule', async () => {
+    await ecrireResultat();
+    const essai = { ...config, essai: true };
+    const officiel = { ...config, essai: false };
+
+    expect(await api.publierTout(essai)).toBe(1);
+    expect.soft(await api.publierTout(essai)).toBe(0);
+    expect.soft(await api.publierTout(officiel)).toBe(1);
+    expect.soft(await api.publierTout(officiel)).toBe(0);
+    expect(checks().map(({ corps }) => corps)).toEqual([
+      expect.objectContaining({ name: `${resultat.nomCheck} (local)` }),
+      expect.objectContaining({ name: resultat.nomCheck }),
+    ]);
+  });
+
   it('garde une trace privée sous resultats et déduplique même après rechargement', async () => {
     const chemin = await ecrireResultat();
     expect(await api.publierTout(config)).toBe(1);

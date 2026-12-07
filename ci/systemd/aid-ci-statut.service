@@ -6,6 +6,7 @@ After=network-online.target
 [Service]
 Type=exec
 User=aid-ci-statut
+# Le service lit le journal des jobs dans l’espace aid-ci.
 ExecStart=/opt/aid-ci/node/bin/node /opt/aid-ci/dist-ci/statut.mjs
 Restart=always
 RestartSec=5s
@@ -13,8 +14,6 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# Ce groupe permet la lecture de l’ensemble du journal système.
-SupplementaryGroups=systemd-journal
 StateDirectory=aid-ci-statut
 StateDirectoryMode=0700
 ReadWritePaths=/var/lib/aid-ci-statut

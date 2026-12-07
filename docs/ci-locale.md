@@ -23,6 +23,7 @@ La CI d'A-I-D tourne sur l'hôte de CI, et non sur GitHub Actions (chantier 75).
 | `/etc/systemd/system/aid-ci-job@.service` | root | 644 | L'unité modèle |
 | `/etc/systemd/system/aid-ci-statut.service` | root | 644 | Le service du statut |
 | `/etc/polkit-1/rules.d/50-aid-ci.rules` | root | 644 | La règle polkit |
+| `/etc/systemd/journald@aid-ci.conf` | root | 644 | Les plafonds de l'espace de journal des jobs |
 
 `/var/lib/aid-ci` est en mode 711 pour que le superviseur puisse lire la place libre de `travail` (garde des 15 Go) sans pouvoir y lister ni y lire quoi que ce soit.
 
@@ -41,7 +42,8 @@ Chaque étape se fait depuis le compte d'administration (DM129), jamais depuis u
 6. **La configuration.** Écrire `/etc/aid-ci/config.json`, avec exactement sept champs : `depot` (l'URL HTTPS du dépôt, sans identifiants), `api` (l'URL HTTPS de l'API GitHub), `appId` et `installationId` (des nombres), puis les chemins absolus `cle`, `travail` et `resultats`. Un champ inconnu, absent ou mal formé arrête le service, avec un message qui ne cite aucune valeur.
 7. **Les unités.** Copier `ci/systemd/aid-ci-job@.service` et `ci/systemd/aid-ci-statut.service` dans `/etc/systemd/system/`, puis `systemctl daemon-reload`.
 8. **La règle polkit.** Copier `ci/polkit/50-aid-ci.rules` dans `/etc/polkit-1/rules.d/`. Elle permet à `aid-ci-statut` les seuls verbes `start` et `stop`, sur les seules unités dont le nom suit `^aid-ci-job@[0-9a-f]{40}-[a-z0-9-]+\.service$`.
-9. **Vérification à blanc.** Sous `aid-ci-statut`, `systemctl start` d'une unité au nom valide est accepté. Un nom avec une espace, un autre suffixe ou le verbe `restart` sont refusés.
+9. **L'espace de journal des jobs** (DM137). Copier `ci/systemd/journald@aid-ci.conf` dans `/etc/systemd/`, puis démarrer `systemd-journald@aid-ci.socket`. Une fois le dossier `/var/log/journal/<machine-id>.aid-ci` créé, y poser une ACL de lecture pour `aid-ci-statut` et la même ACL par défaut (`setfacl -m u:aid-ci-statut:rX -m d:u:aid-ci-statut:r`). Vérifier sous `aid-ci-statut` que `journalctl --namespace=aid-ci` se lit, et que `journalctl` seul ne montre rien d'autre.
+10. **Vérification à blanc.** Sous `aid-ci-statut`, `systemctl start` d'une unité au nom valide est accepté. Un nom avec une espace, un autre suffixe ou le verbe `restart` sont refusés.
 
 ## Gestes d'administration (4 bis)
 
@@ -60,7 +62,7 @@ L'App n'a que la permission **Checks : écriture**, plus la lecture des métadon
 
 Un compte d'agent ne doit être dans aucun groupe qui donne root sur l'hôte. Après l'installation, on vérifie que le compte des agents n'est ni dans `sudo`, ni dans `docker`, ni dans `lxd`, ni dans `libvirt`, ni dans `disk`. Le relevé du 7 décembre ne trouvait que `sudo`, sans mot de passe. C'est la raison du geste 4.
 
-`aid-ci-statut` est dans `systemd-journal`, pour lire le journal des jobs qu'il juge. Ce groupe lit tout le journal du système, sans donner root. C'est un coût connu, accepté parce que ce compte détient déjà la clé de l'App.
+`aid-ci-statut` n'est dans aucun groupe de journal. Les jobs écrivent dans leur propre espace de journal, `aid-ci` (`LogNamespace=aid-ci`, DM137). `aid-ci-statut` en lit le seul dossier, par une ACL : il ne voit ni l'authentification, ni sudo, ni les autres services.
 
 ## Mise à jour de `ci/`
 
@@ -81,6 +83,6 @@ Le noyau est la dernière barrière entre le code d'une PR et l'hôte (DM130). I
 
 ## Vérifier un verdict
 
-- Le journal d'un job : `journalctl _SYSTEMD_INVOCATION_ID=<invocation>`, où l'invocation est celle du résultat.
+- Le journal d'un job : `journalctl --namespace=aid-ci _SYSTEMD_INVOCATION_ID=<invocation>`, où l'invocation est celle du résultat.
 - Le résultat : `/var/lib/aid-ci-statut/resultats/<SHA>/<job>.json`, au schéma `aid-ci-resultat/1`.
 - Le check run : sur la tête de la PR, publié par l'App, avec le même nom que le job.

@@ -154,3 +154,24 @@ it('démarre les deux boucles et attend leur arrêt après SIGTERM', async () =>
   }
   expect(process.exitCode ?? 0).toBe(0);
 });
+
+it.each([true, false])('transmet essai=%s au publieur', async (essai) => {
+  await writeFile(join(dossier, 'config.json'), JSON.stringify({ ...configuration, essai }));
+  await charger('statut');
+
+  expect(publieur).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ essai }),
+    expect.any(AbortSignal),
+  );
+});
+
+it.each([{ essai: 'true' }, { essai: null }, { essai: true, inconnu: true }])(
+  'refuse les champs facultatifs invalides : %j',
+  async (champs) => {
+    await writeFile(join(dossier, 'config.json'), JSON.stringify({ ...configuration, ...champs }));
+    await charger('statut');
+
+    expect(process.exitCode).toBe(1);
+    expect(publieur).not.toHaveBeenCalled();
+  },
+);

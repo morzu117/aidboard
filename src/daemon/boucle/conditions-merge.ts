@@ -43,7 +43,7 @@ type ValeursMerge = {
 
 export type FaitsMerge = { tete: string } & ValeursMerge;
 
-type Raison = 'illisible' | 'attendre';
+type Raison = 'illisible' | 'attendre' | 'non requis';
 type Evaluation = boolean | Raison;
 
 export interface ConditionMerge {
@@ -51,6 +51,7 @@ export interface ConditionMerge {
   vraie: boolean;
   valeur: GroupesMerge[keyof GroupesMerge] | null;
   raison?: Raison;
+  check?: string;
 }
 
 function fournisseur(modele: string | null) {
@@ -105,24 +106,33 @@ function idAppLisible(id: number) {
 
 const etatsCheckEnCours = ['expected', 'requested', 'queued', 'pending', 'waiting', 'in_progress'];
 
-export function evaluerSources(sources: SourcesMerge | null): {
+export function evaluerSources(
+  sources: SourcesMerge | null,
+  checksAttendus: readonly string[] = [],
+): {
   issue: Evaluation;
   check?: string;
+  raison?: 'non requis';
 } {
   if (
     !Array.isArray(sources?.exigences) ||
-    sources.exigences.length === 0 ||
     !Array.isArray(sources.checkRuns) ||
     !Array.isArray(sources.statuts)
   )
     return { issue: 'illisible' };
+
+  const manquant = checksAttendus.find(
+    (nom) => !sources.exigences.some((exigence) => exigence?.context === nom),
+  );
+  if (manquant !== undefined) return { issue: false, raison: 'non requis', check: manquant };
+  if (sources.exigences.length === 0) return { issue: 'illisible' };
 
   const apps = new Map<string, number>();
   let conflit: string | undefined;
   for (const exigence of sources.exigences) {
     if (!texteLisible(exigence?.context)) return { issue: 'illisible' };
     const { context, appId } = exigence;
-    if (appId == null || appId === -1) continue;
+    if (appId == null || appId === -1) return { issue: false, check: context };
     if (!idAppLisible(appId)) return { issue: 'illisible', check: context };
     if (apps.has(context) && apps.get(context) !== appId) conflit ??= context;
     apps.set(context, appId);
@@ -161,8 +171,12 @@ export function evaluerSources(sources: SourcesMerge | null): {
   return attendu ? { issue: 'attendre', check: attendu } : { issue: true };
 }
 
-export function conditionsMerge(faits: FaitsMerge): ConditionMerge[] {
+export function conditionsMerge(
+  faits: FaitsMerge,
+  checksAttendus: readonly string[] = [],
+): ConditionMerge[] {
   const valeurs: ValeursMerge = faits;
+  const sources = evaluerSources(faits.sources, checksAttendus);
 
   function condition<Nom extends keyof GroupesMerge>(
     nom: Nom,
@@ -224,7 +238,10 @@ export function conditionsMerge(faits: FaitsMerge): ConditionMerge[] {
       shaLisible(sha) && typeof incluse === 'boolean' ? incluse : 'illisible',
     ),
     condition('ci', (ci) => evaluerCi(ci, faits.tete)),
-    condition('sources', (sources) => evaluerSources(sources).issue),
+    {
+      ...condition('sources', () => sources.issue),
+      ...(sources.raison && { raison: sources.raison, check: sources.check }),
+    },
     condition('arret', ({ demande }) => (typeof demande === 'boolean' ? !demande : 'illisible')),
     condition('pr', ({ brouillon, base, baseAttendue, fork }) =>
       typeof brouillon === 'boolean' &&

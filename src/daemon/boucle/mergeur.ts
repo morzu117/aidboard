@@ -134,14 +134,15 @@ export async function lireSourcesMerge(
     !runs.every((page) => Array.isArray(page?.check_runs)) ||
     !statuts.every((page) => Array.isArray(page)) ||
     (classique?.checks !== undefined && !Array.isArray(classique.checks)) ||
-    (classique?.contexts !== undefined && !Array.isArray(classique.contexts))
+    (classique?.checks === undefined &&
+      classique?.contexts !== undefined &&
+      !Array.isArray(classique.contexts))
   )
     throw new Error('Sources des checks illisibles');
 
-  const exigences: SourcesMerge['exigences'][number][] = [
-    ...(classique?.checks ?? []).map(({ context, app_id }) => ({ context, appId: app_id })),
-    ...(classique?.contexts ?? []).map((context) => ({ context })),
-  ];
+  const exigences: SourcesMerge['exigences'][number][] =
+    classique?.checks?.map(({ context, app_id }) => ({ context, appId: app_id })) ??
+    (classique?.contexts ?? []).map((context) => ({ context }));
   for (const regle of regles.flat()) {
     if (typeof regle?.type !== 'string' || !regle.type.trim())
       throw new Error('Règle de branche illisible');
@@ -332,7 +333,10 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
   const sujet = db
     .prepare('SELECT worktree, base FROM topics WHERE id = ?')
     .get(params.topicId) as { worktree: string; base: string };
-  const preuve = lire(db, daemon.boucleId)!.etat.etapes.at(-1)!.preuve as PreuveMerge;
+  const etat = lire(db, daemon.boucleId)!.etat;
+  const preuve = etat.etapes.at(-1)!.preuve as PreuveMerge;
+  if (!('go' in etat) || !shaValide(etat.go)) throw new AidHttpError(409, 'GO invalide');
+  const { checksAttendus } = await lireReglagesBoucle(sujet.worktree, etat.go);
   const protection = await lireProtection(sujet.worktree, preuve.repo, sujet.base);
   if (!protection.strict) throw new AidHttpError(409, 'Protection stricte absente');
   if ((await lireRefDistante(sujet.worktree, `refs/heads/${sujet.base}`)) !== preuve.base)
@@ -344,7 +348,7 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
     params.tete,
     protection.checksRequis,
   ).catch(() => null);
-  const { issue, check } = evaluerSources(sources);
+  const { issue, check, raison: raisonSources } = evaluerSources(sources, checksAttendus);
   const actuelle = lire(db, daemon.boucleId)?.etat;
   if (actuelle?.phase !== 'merge_en_cours' || actuelle.tete !== params.tete)
     throw new AidHttpError(409, 'Boucle arrêtée ou tête modifiée');
@@ -353,7 +357,12 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
   try {
     if (issue !== true) {
       const raison =
-        issue === 'illisible' ? 'illisible' : issue === 'attendre' ? 'en attente' : 'non conforme';
+        raisonSources ??
+        (issue === 'illisible'
+          ? 'illisible'
+          : issue === 'attendre'
+            ? 'en attente'
+            : 'non conforme');
       throw new AidHttpError(
         409,
         check ? `Check ${check} : source ou résultat ${raison}` : 'Sources des checks illisibles',

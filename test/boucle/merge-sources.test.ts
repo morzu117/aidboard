@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
-import { conditionsMerge, type FaitsMerge } from '../../src/daemon/boucle/conditions-merge.js';
+import {
+  conditionsMerge,
+  evaluerSources,
+  type FaitsMerge,
+} from '../../src/daemon/boucle/conditions-merge.js';
 import { creer } from '../../src/daemon/boucle/depot.js';
 import type { EtatBoucle } from '../../src/daemon/boucle/etat.js';
 import {
@@ -105,7 +109,7 @@ const casEvaluation: Array<{
       checkRuns: [],
       statuts: [statutForge],
     },
-    vraie: true,
+    vraie: false,
   })),
   {
     cas: 'statut sans rapport avec le check requis',
@@ -212,6 +216,29 @@ console.log(JSON.stringify(reponses[route]));
   ).resolves.toEqual(sources);
 });
 
+test.each([
+  { cas: 'seuls', checks: {}, vraie: false },
+  {
+    cas: 'doublés de checks épinglés',
+    checks: { checks: [{ context: classique, app_id: 3 }] },
+    vraie: true,
+  },
+])('protection classique avec des contexts $cas', async ({ checks, vraie }) => {
+  const montage = await preparer('ci');
+  await montage.configurer({ [montage.routes.regles]: [] });
+
+  const faits = await lireSourcesMerge(montage.dossier, repo, 'main', montage.tete, {
+    strict: true,
+    contexts: [classique],
+    ...checks,
+  });
+
+  expect.soft(faits.exigences).toEqual(vraie ? [exigence] : [{ context: classique }]);
+  expect(evaluerSources(faits)).toEqual(
+    vraie ? { issue: true } : { issue: false, check: classique },
+  );
+});
+
 afterEach(async () => {
   try {
     for (const nettoyer of nettoyages.splice(0).reverse()) await nettoyer();
@@ -221,14 +248,17 @@ afterEach(async () => {
   }
 });
 
-async function preparer(sousEtat: 'ci' | 'merger') {
+async function preparer(sousEtat: 'ci' | 'merger', manifestes?: { go: string; tete: string }) {
   const dossier = await mkdtemp(join(tmpdir(), 'aid-merge-sources-'));
   nettoyages.push(() => rm(dossier, { recursive: true, force: true }));
   vi.stubEnv('AID_HOME', join(dossier, 'aid'));
   const { clone: depot } = makeOriginAndClone(dossier);
-  commitFile(depot, 'agent.yml', 'boucle: { livraison: preuves, strategie_merge: squash }');
+  const manifeste = 'boucle: { livraison: preuves, strategie_merge: squash }';
+  commitFile(depot, 'agent.yml', manifestes?.go ?? manifeste);
+  const go = sh(depot, 'rev-parse', 'HEAD');
+  if (manifestes) commitFile(depot, 'agent.yml', manifestes.tete);
   const tete = sh(depot, 'rev-parse', 'HEAD');
-  sh(depot, 'push', '-q', 'origin', 'HEAD:main', `HEAD:${branche}`);
+  sh(depot, 'push', '-q', 'origin', `${go}:main`, `HEAD:${branche}`);
   sh(depot, 'switch', '-qc', branche);
 
   const protection = `repos/${repo}/branches/main/protection`;
@@ -313,7 +343,7 @@ if (args[0] === 'api') {
     phase: 'merge_en_cours',
     livraison: 'preuves',
     tete,
-    go: tete,
+    go,
     empreintePlan: null,
     acceptation: true,
     gate: null,
@@ -329,7 +359,7 @@ if (args[0] === 'api') {
         echeance: null,
         agentId: null,
         issue: null,
-        preuve: construirePreuve(repo, tete, tete, tete, [], tete, 0, ['75.5'], 0, 0),
+        preuve: construirePreuve(repo, tete, go, tete, [], go, 0, ['75.5'], 0, 0),
       },
     ],
   };
@@ -388,10 +418,10 @@ test.each([
   },
   { cas: 'il manque le check du ruleset', garder: [classique], vraie: false, raison: 'attendre' },
   {
-    cas: 'un ruleset sans intégration fixée ne contrôle pas son check',
+    cas: 'un ruleset sans intégration fixée refuse son check',
     garder: [classique],
     regles: [regle(ruleset)],
-    vraie: true,
+    vraie: false,
   },
   {
     cas: 'la protection classique et le ruleset fixent deux Apps pour le même check',
@@ -462,4 +492,58 @@ test('executerMergeDaemon relit les sources et refuse le statut forgé avant gh 
     .soft(relecture.filter(([commande, action]) => commande === 'pr' && action === 'merge'))
     .toEqual([]);
   expect(routesApi(relecture)).toEqual(expect.arrayContaining(Object.values(routes)));
+});
+
+test.each([{ exigences: [] }, { exigences: sources.exigences }])(
+  'nom attendu absent des exigences : $exigences',
+  ({ exigences }) => {
+    expect(evaluerSources({ ...sources, exigences }, ['check-manquant'])).toEqual({
+      issue: false,
+      raison: 'non requis',
+      check: 'check-manquant',
+    });
+  },
+);
+
+test('refuse un nom attendu requis sans App épinglée', () => {
+  expect(evaluerSources({ ...sources, exigences: [{ context: classique }] }, [classique])).toEqual({
+    issue: false,
+    check: classique,
+  });
+});
+
+test('une liste vide conserve l’évaluation des checks requis', () => {
+  expect(evaluerSources(sources, [])).toEqual({ issue: true });
+});
+
+test('évalue aussi un check requis hors de la liste attendue', () => {
+  expect(
+    evaluerSources({ ...sources, exigences: [exigence, { context: ruleset, appId: 5 }] }, [
+      classique,
+    ]),
+  ).toEqual({ issue: 'attendre', check: ruleset });
+});
+
+const manifestesChecks = {
+  go: 'boucle: { livraison: preuves, strategie_merge: squash, checks_attendus: [check-manquant] }',
+  tete: 'boucle: { livraison: preuves, strategie_merge: squash, checks_attendus: [check-classique] }',
+};
+
+test('le service juge les sources avec les noms du GO', async () => {
+  const service = creerService(await preparer('ci', manifestesChecks));
+  await service.tic();
+  expect(service.lire(sujetId).conditions?.find(({ nom }) => nom === 'sources')).toMatchObject({
+    vraie: false,
+    raison: 'non requis',
+    check: 'check-manquant',
+  });
+});
+
+test('le mergeur relit les noms du GO juste avant la fusion', async () => {
+  const { db, tete, appels } = await preparer('merger', manifestesChecks);
+  const params = await preparerMergeDaemon(db, sujetId, { type: 'daemon', boucleId, tete });
+  await expect.soft(executerMergeDaemon(db, params)).rejects.toThrow(/check-manquant.*non requis/);
+  expect(
+    (await appels()).some(([commande, action]) => commande === 'pr' && action === 'merge'),
+  ).toBe(false);
 });

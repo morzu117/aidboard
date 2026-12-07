@@ -8,6 +8,7 @@ User=aid-ci
 ExecStart=/opt/aid-ci/node/bin/node /opt/aid-ci/dist-ci/lanceur.mjs %i
 RuntimeMaxSec=90min
 KillMode=control-group
+LogNamespace=aid-ci
 StandardOutput=journal
 StandardError=journal
 # Podman rootless utilise les auxiliaires setuid newuidmap et newgidmap.

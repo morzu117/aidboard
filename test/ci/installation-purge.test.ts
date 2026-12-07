@@ -205,3 +205,18 @@ it('le superviseur purge au plus une fois par jour', async () => {
     await boucle;
   }
 });
+
+it.each([true, false])('vérifie l’empreinte des traces d’essai (valide : %s)', async (valide) => {
+  const cible = join(resultats, sha);
+  await ecrireResultats(cible, ancien);
+  for (const { cle } of JOBS) {
+    const trace = join(cible, `.${cle}.publie`);
+    const empreinte = valide ? await readFile(trace, 'utf8') : '0'.repeat(64);
+    await writeFile(trace, `essai:${empreinte}`);
+    await utimes(trace, ancien / 1000, ancien / 1000);
+  }
+  await (
+    await chargerPurge()
+  )(resultats, new Set(), maintenant);
+  expect(await readdir(resultats)).toEqual(valide ? [] : [sha]);
+});

@@ -540,6 +540,7 @@ it.each([invocation, autreInvocation])(
     expect(argv.filter((arg) => arg.startsWith('_SYSTEMD_INVOCATION_ID='))).toEqual([
       `_SYSTEMD_INVOCATION_ID=${invocation}`,
     ]);
+    expect(argv).toContain('--namespace=aid-ci');
     expect(argv).toContain('--no-pager');
     expect(argv[argv.indexOf('-o') + 1]).toBe('cat');
     expect(argv).not.toContain('--user');

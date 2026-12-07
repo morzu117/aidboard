@@ -78,7 +78,7 @@ Le relevé du code (7 décembre) :
 ### DM127. Le mergeur ne change pas
 
 - La condition 10 de DM82 lit `statusCheckRollup`, qui contient les check runs de l'App comme ceux d'Actions. Le mergeur relit déjà les checks sur la tête courante juste avant de fusionner, et `--match-head-commit` refuse une tête déplacée (lab, e).
-- Une seule garde est ajoutée : chaque check requis doit venir de l'App que le ruleset désigne. Le mergeur lit déjà la protection de la base (condition 13). Il y lit aussi, pour chaque check requis, l'App source fixée, et la compare à l'App qui a publié le check run dans `statusCheckRollup`. Un écart rend la condition fausse, avec son nom. Le ruleset garantit déjà cette règle (DM125). La boucle la vérifie quand même, puisqu'une protection mal réglée ne doit pas passer en silence (71 : « chaque refus est nommé »). Aucun identifiant n'entre dans le dépôt ni dans `agent.yml`. Un check requis sans App fixée garde le comportement d'aujourd'hui. Une règle illisible rend la condition fausse, avec la raison `illisible`, comme les autres.
+- Une seule garde est ajoutée : chaque check requis doit venir de l'App que le ruleset désigne. Le mergeur lit déjà la protection de la base (condition 13). Il y lit aussi, pour chaque check requis, l'App source fixée, et la compare à l'App qui a publié le check run dans `statusCheckRollup`. Un écart rend la condition fausse, avec son nom. Le ruleset garantit déjà cette règle (DM125). La boucle la vérifie quand même, puisqu'une protection mal réglée ne doit pas passer en silence (71 : « chaque refus est nommé »). Aucun identifiant n'entre dans le dépôt ni dans `agent.yml`. Un check requis sans App fixée rend la condition fausse (DM135). Une règle illisible rend la condition fausse, avec la raison `illisible`, comme les autres.
 
 ### DM128. Ce qui ne change pas
 
@@ -152,6 +152,48 @@ La mesure s'est faite sous `aid-ci`, hors de tout bac d'agent, sur la tête `2e9
 - `statusCheckRollup` ne dit pas qui a publié un check. Un statut de commit au même nom, posé par n'importe quel jeton qui écrit sur le dépôt, y compte comme un succès.
 - Le ruleset bloque ces deux cas (DM125). La boucle les nomme quand même (DM127), par une condition `sources`. Les exigences sont l'union de la protection classique (`required_status_checks.checks[].app_id`) et des règles de branche (`integration_id`). Les sources sont les check runs de la tête (avec `app.id`) et ses statuts de commit.
 - Pour chaque check requis dont l'App est fixée : un homonyme venu d'une autre App, ou d'un statut de commit, donne faux ; l'absence ou un check en cours donne `attendre` ; une conclusion autre que `success` donne faux. `executerMergeDaemon` relit ces faits juste avant de fusionner.
+
+
+### DM135. Tout check requis a son App épinglée (lab, DM 117953)
+
+- Sans App épinglée, `sources` serait vraie à vide, et un statut forgé au nom d'un check requis repasserait par `ci`.
+- Le lab propose de porter le couple attendu (nom, identifiant d'App) dans la configuration du mergeur. Cela contredit DM127 : aucun identifiant dans le dépôt ni dans `agent.yml`.
+- Règle retenue : **chaque check requis doit avoir une App épinglée**, par `app_id` dans la protection classique ou par `integration_id` dans les règles de branche. Un check requis sans App épinglée rend `sources` fausse, avec son nom. Le ruleset de 75.6b doit donc épingler l'App de la CI locale sur les six checks.
+- La liste `contexts` de la protection classique ne fait que recopier `checks`. Elle n'est pas lue quand `checks` existe.
+- La protection actuelle épingle déjà GitHub Actions sur les six checks : la règle tient avant la bascule.
+- Le mergeur réunit les exigences de la protection classique et celles des règles. Un check requis sans App dans l'une ou l'autre rend `sources` fausse, même si l'autre l'épingle. En 75.6b, la protection classique est donc épinglée elle aussi, ou ne requiert plus les checks.
+- Le merge épingle la tête évaluée : `gh pr merge --match-head-commit` refuse une tête déplacée entre la lecture et la fusion (DM127).
+
+### DM136. Des noms d'essai pendant la comparaison
+
+- Pendant la comparaison de 75.6b, Actions et la CI locale jugent les mêmes têtes. Sous les mêmes noms, le check de l'App locale serait un homonyme d'une autre App, et `sources` resterait fausse (lab, DM 117953).
+- Le publieur a donc un réglage `essai`. Quand il est vrai, chaque nom de check reçoit le suffixe ` (local)`. Ces checks ne sont pas requis, et ne gênent ni `ci` ni `sources`.
+- À la bascule, `essai` est retiré, puis le ruleset épingle l'App locale, et la PR qui retire `ci.yml` est la première jugée par la seule CI locale.
+
+### DM137. Le journal des jobs dans son propre espace (lab, DM 117953)
+
+- Le groupe `systemd-journal` ouvre tout le journal de l'hôte (authentification, sudo, autres services) au service qui lit la sortie hostile des jobs. Il est retiré.
+- L'unité modèle porte `LogNamespace=aid-ci`. Le superviseur lit `journalctl --namespace=aid-ci _SYSTEMD_INVOCATION_ID=<id>`.
+- `aid-ci-statut` lit le seul dossier de cet espace, par une ACL de lecture et une ACL par défaut, posées à l'installation.
+- `journald@aid-ci.conf` a ses propres plafonds (`SystemMaxUse`, `RateLimitIntervalSec`, `RateLimitBurst`). Une PR qui inonde sa sortie ne fait plus tourner le journal du système et n'en efface plus les traces.
+
+### DM138. L'unité des jobs durcie, mesurée avant le premier job réel (lab, DM 117953)
+
+- `NoNewPrivileges` casserait `newuidmap` et `newgidmap`. Il reste absent, mais une évasion arrive à `aid-ci` avec les binaires setuid de l'hôte à portée.
+- On mesure en 75.6b, avec un vrai job sous l'unité installée, puis on garde ce qui tient :
+  - `CapabilityBoundingSet=CAP_SETUID CAP_SETGID` et `RestrictSUIDSGID=yes` ;
+  - `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, avec `ReadWritePaths` limité au stockage de Podman d'`aid-ci`, à `travail` et à son `XDG_RUNTIME_DIR` ;
+  - `InaccessiblePaths=` pour `pkexec`, `sudo`, `su`, `mount`, `umount`, `chsh`, `chfn` et `passwd` ;
+  - `MemoryMax=`, `TasksMax=` et `CPUQuota=`, fixés d'après la mesure.
+- On vérifie que le lanceur ne dépend d'aucun setuid autre que `newuidmap` et `newgidmap`. Aucun job réel ne tourne avant cette mesure.
+
+
+### DM139. Le projet nomme les checks qu'il attend (lab, DM 117955)
+
+- DM135 vérifie que chaque check requis a une App épinglée. Elle ne vérifie pas **quels** checks sont requis. Si la protection est affaiblie et qu'un check sort de la liste des requis, le mergeur fusionnerait sans lui.
+- Un nom de check n'est pas un identifiant (DM127). Le projet peut donc nommer ses checks dans `agent.yml`, par `boucle.checks_attendus` : une liste de noms, lue comme les autres réglages de la boucle, au commit `go` de la base. Une PR ne change donc pas ce qui la juge.
+- Pour chaque nom attendu, `sources` est fausse s'il manque aux exigences de la protection (raison `non requis`) ou s'il y figure sans App épinglée. Sans ce champ, rien ne change par rapport à DM135.
+- `agent.yml` d'A-I-D nomme les six checks de `ci/jobs.ts`. Les noms d'essai ` (local)` de DM136 n'y figurent pas : ils ne sont ni requis ni attendus, donc ils ne bloquent rien avant la bascule.
 
 ## 4. Points
 

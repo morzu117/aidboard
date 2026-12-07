@@ -95,6 +95,7 @@ async function journalInvocation(config: ConfigSuperviseur, invocation: string):
   let sortie: string;
   try {
     sortie = await outil(config, 'journalctl', [
+      '--namespace=aid-ci',
       '--no-pager',
       '-o',
       'cat',

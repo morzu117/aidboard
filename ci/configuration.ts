@@ -30,16 +30,17 @@ export async function lireConfiguration() {
     !entree ||
     typeof entree !== 'object' ||
     Array.isArray(entree) ||
-    Object.keys(entree).length !== champs.length ||
+    Object.keys(entree).some((champ) => champ !== 'essai' && !champs.includes(champ)) ||
     !champs.every((champ) => Object.hasOwn(entree, champ))
   ) {
     throw new Error();
   }
 
-  const { depot, api, appId, installationId, cle, travail, resultats } = entree as Record<
+  const { depot, api, appId, installationId, cle, travail, resultats, essai } = entree as Record<
     string,
     unknown
   >;
+  if (essai !== undefined && typeof essai !== 'boolean') throw new Error();
   const urlDepot = adresse(depot);
   const nomDepot = urlDepot.pathname.slice(1).replace(/\.git$/, '');
   const parties = nomDepot.split('/');
@@ -59,5 +60,6 @@ export async function lireConfiguration() {
     cle: cheminAbsolu(cle),
     travail: cheminAbsolu(travail),
     resultats: cheminAbsolu(resultats),
+    essai,
   };
 }

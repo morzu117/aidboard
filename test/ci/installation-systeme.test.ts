@@ -57,6 +57,7 @@ it('borne le job et lance node avec une instance systemd séparée', async () =>
     /^\/(?:[^\s/]+\/)*node\s+\/(?:[^\s/]+\/)*lanceur\.mjs\s+%i$/,
   );
   expect(valeurs('Environment').join(' ')).not.toMatch(/XDG_RUNTIME_DIR|%U/);
+  expect(valeurs('LogNamespace')).toEqual(['aid-ci']);
   expect(valeurs('KillMode')).toEqual(['control-group']);
 
   expect(valeurs('RuntimeMaxSec')).toHaveLength(1);
@@ -80,7 +81,7 @@ it('borne le job et lance node avec une instance systemd séparée', async () =>
   verifierNeutralite(texte);
 });
 
-it('confine le service de statut à son état et documente la lecture du journal système', async () => {
+it('confine le service de statut à son état et documente la lecture du journal aid-ci', async () => {
   const { valeurs, texte } = await lireService(compteStatut);
   expect(valeurs('User')).toEqual([compteStatut]);
   expect(valeurs('ExecStart')).toHaveLength(1);
@@ -90,7 +91,7 @@ it('confine le service de statut à son état et documente la lecture du journal
   expect(valeurs('ProtectSystem')).toEqual(['strict']);
   expect(valeurs('ProtectHome')).toEqual(['yes']);
   expect(valeurs('PrivateTmp')).toEqual(['yes']);
-  expect(valeurs('SupplementaryGroups')).toEqual(['systemd-journal']);
+  expect(valeurs('SupplementaryGroups')).toEqual([]);
   expect(valeurs('ReadWritePaths')).toHaveLength(1);
   const ecriture = valeurs('ReadWritePaths')[0]!;
   const etat = valeurs('StateDirectory');
@@ -105,10 +106,18 @@ it('confine le service de statut à son état et documente la lecture du journal
     .split('\n')
     .filter((ligne) => /^\s*[#;]/.test(ligne))
     .join(' ');
-  expect(commentaires).toMatch(
-    /(?:tout|intégral|ensemble).{0,70}journal|journal.{0,70}(?:tout|intégral|ensemble)/i,
-  );
-  expect(commentaires).toMatch(/syst[eè]me/i);
+  expect(commentaires).toMatch(/journal.*aid-ci/i);
+  expect(texte).not.toContain('systemd-journal');
+  verifierNeutralite(texte);
+});
+
+it('borne le stockage et le débit dans le journal des jobs', async () => {
+  const texte = await lire('ci/systemd/journald@aid-ci.conf');
+  expect(texte).toMatch(/^\[Journal\]$/m);
+  expect(Number(texte.match(/^SystemMaxUse=([1-9]\d*)M$/m)?.[1])).toBeLessThanOrEqual(512);
+  expect(Number(texte.match(/^RateLimitIntervalSec=([1-9]\d*)s$/m)?.[1])).toBeLessThanOrEqual(60);
+  expect(Number(texte.match(/^RateLimitBurst=([1-9]\d*)$/m)?.[1])).toBeLessThanOrEqual(10_000);
+  expect(texte).toMatch(/^# .+journal système/m);
   verifierNeutralite(texte);
 });
 

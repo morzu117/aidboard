@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { parse } from 'yaml';
 import { describe, expect, it } from 'vitest';
 import { CODE_PANNE_HOTE, JOBS } from '../../ci/jobs.js';
 
@@ -66,4 +68,9 @@ describe('table des jobs installée (DM130–DM132)', () => {
   it('réserve le code 86 aux pannes de l’hôte', () => {
     expect(CODE_PANNE_HOTE).toBe(86);
   }, 1000);
+});
+
+it('déclare exactement les noms des jobs dans agent.yml (DM139)', async () => {
+  const manifeste = parse(await readFile(new URL('../../agent.yml', import.meta.url), 'utf8'));
+  expect(manifeste.boucle?.checks_attendus).toEqual(JOBS.map(({ nomCheck }) => nomCheck));
 });

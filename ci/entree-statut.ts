@@ -16,10 +16,13 @@ async function principal(): Promise<void> {
   const arreter = () => controleur.abort();
   process.on('SIGTERM', arreter);
   try {
-    const { depot, nomDepot, travail, resultats, api, appId, installationId, cle } = config;
+    const { depot, nomDepot, travail, resultats, api, appId, installationId, cle, essai } = config;
     const boucles = [
       superviser({ depot, travail, resultats, chemin: CHEMIN_OUTILS }, controleur.signal),
-      publieur({ depot: nomDepot, api, appId, installationId, cle, resultats }, controleur.signal),
+      publieur(
+        { depot: nomDepot, api, appId, installationId, cle, resultats, essai },
+        controleur.signal,
+      ),
     ];
     try {
       await Promise.race(boucles);

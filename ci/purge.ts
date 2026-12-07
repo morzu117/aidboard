@@ -33,11 +33,13 @@ async function dossierPurgeable(dossier: string, sha: string, limite: number): P
       !resultat ||
       resultat.sha !== sha ||
       resultat.cle !== cle ||
-      Date.parse(resultat.fin) >= limite ||
-      (await readFile(trace, 'utf8')) !== empreintePublication(resultat)
+      Date.parse(resultat.fin) >= limite
     ) {
       return false;
     }
+    const empreinte = empreintePublication(resultat);
+    const publication = await readFile(trace, 'utf8');
+    if (publication !== empreinte && publication !== `essai:${empreinte}`) return false;
   }
   return true;
 }

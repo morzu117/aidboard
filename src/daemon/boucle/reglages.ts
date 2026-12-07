@@ -26,6 +26,7 @@ export interface ReglagesBoucle {
   genres: Record<RoleEtape, GenreAgent>;
   livraison: ModeLivraison;
   strategieMerge: StrategieMerge;
+  checksAttendus: string[];
   delais: Delais;
   preparation: { quotaMax: number; quotaAgeMax: number };
 }
@@ -39,6 +40,7 @@ interface Manifeste {
     echelle?: unknown;
     livraison?: unknown;
     strategie_merge?: unknown;
+    checks_attendus?: unknown;
     delais?: Partial<Delais>;
     preparation?: { quota_max?: unknown; quota_age_max?: unknown };
   };
@@ -79,6 +81,24 @@ function genre(capacite: string, valeur: unknown): GenreAgent {
   throw erreur;
 }
 
+function lireChecksAttendus(valeur: unknown): string[] {
+  if (valeur === undefined) return [];
+  if (
+    !Array.isArray(valeur) ||
+    valeur.length < 1 ||
+    valeur.length > 20 ||
+    new Set(valeur).size !== valeur.length ||
+    !valeur.every(
+      (nom) =>
+        typeof nom === 'string' && nom.length > 0 && [...nom].length <= 100 && !/\p{Cc}/u.test(nom),
+    )
+  )
+    throw new Error(
+      'boucle.checks_attendus : liste de 1 à 20 noms distincts de 1 à 100 caractères sans contrôle attendue',
+    );
+  return valeur;
+}
+
 export async function lireReglagesBoucle(
   depot: string,
   commit: string,
@@ -94,6 +114,7 @@ export async function lireReglagesBoucle(
       echelle: Record<GenreAgent, Echelon[]>;
       livraison: ModeLivraison;
       strategie_merge: StrategieMerge;
+      checks_attendus?: unknown;
       delais: Delais;
       preparation: { quota_max: number; quota_age_max: number };
     };
@@ -162,6 +183,11 @@ export async function lireReglagesBoucle(
     },
     livraison: projet.boucle?.livraison === 'preuves' ? 'preuves' : defauts.boucle.livraison,
     strategieMerge,
+    checksAttendus: lireChecksAttendus(
+      projet.boucle?.checks_attendus === undefined
+        ? defauts.boucle.checks_attendus
+        : projet.boucle.checks_attendus,
+    ),
     delais: { ...defauts.boucle.delais, ...projet.boucle?.delais },
   };
 }

@@ -15,6 +15,7 @@ export interface ConfigPublieur {
   installationId: number;
   cle: string;
   resultats: string;
+  essai?: boolean;
   intervalleMs?: number;
   maintenant?: () => number;
 }
@@ -222,6 +223,7 @@ async function publierResultats(
 ): Promise<number> {
   const api = adresseApi(config.api);
   nomDepot(config.depot);
+  const suffixeNom = config.essai ? ' (local)' : '';
   let publies = 0;
   for (const entree of await readdir(racine, { withFileTypes: true })) {
     const sha = entree.name;
@@ -235,10 +237,11 @@ async function publierResultats(
 
       const { resultat, empreinte } = await lireResultat(join(dossier, fichier.name), sha, job.cle);
       const trace = join(dossier, `.${job.cle}.publie`);
-      if ((await readFile(trace, 'utf8').catch(() => null)) === empreinte) continue;
+      const empreinteMode = config.essai ? `essai:${empreinte}` : empreinte;
+      if ((await readFile(trace, 'utf8').catch(() => null)) === empreinteMode) continue;
 
       const corps = {
-        name: job.nomCheck,
+        name: job.nomCheck + suffixeNom,
         head_sha: sha,
         status: 'completed',
         conclusion: resultat?.conclusion ?? 'failure',
@@ -256,7 +259,7 @@ async function publierResultats(
         continue;
       }
 
-      await ecrireTrace(trace, empreinte);
+      await ecrireTrace(trace, empreinteMode);
       publies++;
     }
   }

@@ -26,7 +26,13 @@ function faitsValides() {
       mergeable: 'MERGEABLE',
       checks: [{ status: 'COMPLETED', conclusion: 'SUCCESS' as string | null }],
     },
-    sources: { exigences: [{ context: 'check-fictif', appId: null }], checkRuns: [], statuts: [] },
+    sources: {
+      exigences: [{ context: 'check-fictif', appId: 3 }],
+      checkRuns: [
+        { name: 'check-fictif', app: { id: 3 }, status: 'completed', conclusion: 'success' },
+      ],
+      statuts: [],
+    },
     arret: { demande: false },
     pr: { brouillon: false, base: 'main', baseAttendue: 'main', fork: false },
     protection: { strict: true },

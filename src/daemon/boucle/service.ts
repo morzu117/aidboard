@@ -2169,13 +2169,10 @@ export class ServiceBoucle {
       const avancer = async (sousEtat: NonNullable<Tentative['sousEtat']>) =>
         this.appliquer(boucle, sujet, { type: 'merge_avance', sousEtat });
       let etape = boucle.etat.etapes.at(-1)!;
-      if (
-        !this.deps.porte ||
-        !shaValide(go) ||
-        !shaValide(tete) ||
-        (await lireReglagesBoucle(depot, go)).livraison !== 'preuves'
-      )
+      if (!this.deps.porte || !shaValide(go) || !shaValide(tete))
         throw new Error('Mode ou porte de merge indisponible');
+      const reglages = await lireReglagesBoucle(depot, go);
+      if (reglages.livraison !== 'preuves') throw new Error('Mode ou porte de merge indisponible');
       if (etape.sousEtat === 'pousser' || etape.sousEtat === 'pr') {
         nomErreur = 'controles';
         if (
@@ -2394,7 +2391,7 @@ export class ServiceBoucle {
         protection: protection && { strict: protection.strict },
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
       };
-      const conditions = conditionsMerge(faits);
+      const conditions = conditionsMerge(faits, reglages.checksAttendus);
       etape.conditionsMerge = conditions;
       this.sauver(boucle);
       const refus = conditions.flatMap((condition): ConditionRefusee[] =>
