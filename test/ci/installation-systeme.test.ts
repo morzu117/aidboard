@@ -56,9 +56,7 @@ it('borne le job et lance node avec une instance systemd séparée', async () =>
   expect(valeurs('ExecStart')[0]).toMatch(
     /^\/(?:[^\s/]+\/)*node\s+\/(?:[^\s/]+\/)*lanceur\.mjs\s+%i$/,
   );
-  expect(valeurs('Environment').join(' ')).toMatch(
-    /(?:^|\s)"?XDG_RUNTIME_DIR=\/run\/user\/%U"?(?=\s|$)/,
-  );
+  expect(valeurs('Environment').join(' ')).not.toMatch(/XDG_RUNTIME_DIR|%U/);
   expect(valeurs('KillMode')).toEqual(['control-group']);
 
   expect(valeurs('RuntimeMaxSec')).toHaveLength(1);

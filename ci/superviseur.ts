@@ -10,6 +10,7 @@ import { decider, etatInitial, terminer } from './file.js';
 import { nomInstance, nomUnite, SHA_RE } from './instance.js';
 import { JOBS, type CleJob } from './jobs.js';
 import { finJournal } from './journal.js';
+import { JOUR_MS, purger } from './purge.js';
 import { validerResultat, type Resultat } from './resultat.js';
 import { INVOCATION_RE, verdictUnite } from './verdict.js';
 
@@ -25,6 +26,8 @@ interface ConfigSuperviseur {
   margeDelaiMs?: number;
   maintenant?: () => number;
 }
+
+export { purger } from './purge.js';
 
 type Bilan = Pick<Resultat, 'conclusion' | 'raison'>;
 type Etat = ReturnType<typeof etatInitial>;
@@ -234,7 +237,12 @@ export async function jugerTete(
   return resultats;
 }
 
-export async function tour(etat: Etat, config: ConfigSuperviseur, signal?: AbortSignal) {
+export async function tour(
+  etat: Etat,
+  config: ConfigSuperviseur,
+  signal?: AbortSignal,
+  entretenir?: (tetes: ReadonlySet<string>) => Promise<void>,
+) {
   let sortie: string;
   try {
     sortie = await outil(
@@ -246,7 +254,9 @@ export async function tour(etat: Etat, config: ConfigSuperviseur, signal?: Abort
   } catch {
     return { etat, actions: [] };
   }
-  return decider(etat, tetesAJuger(sortie));
+  const tetes = tetesAJuger(sortie);
+  if (entretenir && !signal?.aborted) await entretenir(new Set(tetes.map(({ sha }) => sha)));
+  return decider(etat, tetes);
 }
 
 async function reprendre(config: ConfigSuperviseur): Promise<Etat> {
@@ -275,6 +285,8 @@ async function reprendre(config: ConfigSuperviseur): Promise<Etat> {
 
 export async function superviser(config: ConfigSuperviseur, signal: AbortSignal): Promise<void> {
   let etat = await reprendre(config);
+  let prochainePurge = -Infinity;
+  const maintenant = config.maintenant ?? Date.now;
   let jugement: { controleur: AbortController; fin: Promise<void> } | undefined;
   const arret = new AbortController();
   const signalBoucle = AbortSignal.any([signal, arret.signal]);
@@ -282,7 +294,18 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
   try {
     while (!signalBoucle.aborted) {
       const avant = etat;
-      const decision = await tour(avant, config, signalBoucle);
+      const decision = await tour(avant, config, signalBoucle, async (tetes) => {
+        const date = maintenant();
+        if (date < prochainePurge) return;
+        prochainePurge = date + JOUR_MS;
+        const aConserver = new Set(tetes);
+        if (avant.active) aConserver.add(avant.active.sha);
+        try {
+          await purger(config.resultats, aConserver, date);
+        } catch {
+          console.warn('Purge des résultats de CI en échec');
+        }
+      });
       if (signalBoucle.aborted) break;
       if (etat === avant) {
         for (const action of decision.actions) {

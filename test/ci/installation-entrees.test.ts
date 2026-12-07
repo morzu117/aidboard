@@ -1,6 +1,6 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { tmpdir, userInfo } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const { lancer, superviser, publieur } = vi.hoisted(() => ({
@@ -74,6 +74,27 @@ it('transmet la seule instance au lanceur et reprend son code de sortie', async 
       instance,
       expect.objectContaining({ depot: configuration.depot, travail: configuration.travail }),
     );
+  } finally {
+    process.argv = argv;
+  }
+});
+
+it('déduit les chemins du compte et ignore le répertoire fourni par l’environnement', async () => {
+  const argv = process.argv;
+  process.argv = [process.execPath, 'lanceur.mjs', instance];
+  const temoin = join(dossier, 'repertoire-fictif');
+  vi.stubEnv('XDG_RUNTIME_DIR', temoin);
+  vi.stubEnv('HOME', temoin);
+  lancer.mockResolvedValue(0);
+  try {
+    await ecrireConfig();
+    await charger('lanceur');
+    await vi.waitFor(() => expect(lancer).toHaveBeenCalledOnce());
+    const options = lancer.mock.calls[0]![1];
+    expect(options.repertoireExecution).toBe(`/run/user/${process.getuid!()}`);
+    expect(options.repertoireExecution).not.toBe(temoin);
+    expect(isAbsolute(options.domicile)).toBe(true);
+    expect(options.domicile).toBe(userInfo().homedir);
   } finally {
     process.argv = argv;
   }

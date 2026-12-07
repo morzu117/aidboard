@@ -25,7 +25,7 @@ interface Jeton {
 }
 
 const jetons = new WeakMap<ConfigPublieur, { identite: string; jeton: Jeton }>();
-const passages = new Map<string, Promise<number>>();
+const passages = new Map<string, Promise<unknown>>();
 const MARGE_EXPIRATION_MS = 300_000;
 
 function adresseApi(api: string): URL {
@@ -185,6 +185,11 @@ async function creerCheck(
   }
 }
 
+export function empreintePublication(resultat: Resultat | null, texte: string | null = null) {
+  const version = resultat ? [resultat.invocation, resultat.fin] : [texte];
+  return createHash('sha256').update(JSON.stringify(version)).digest('hex');
+}
+
 async function lireResultat(chemin: string, sha: string, cle: string) {
   const texte = await readFile(chemin, 'utf8').catch(() => null);
   let resultat: Resultat | null = null;
@@ -196,8 +201,7 @@ async function lireResultat(chemin: string, sha: string, cle: string) {
       // Le résultat illisible sera publié en échec avec l’identité du chemin.
     }
   }
-  const version = resultat ? [resultat.invocation, resultat.fin] : [texte];
-  const empreinte = createHash('sha256').update(JSON.stringify(version)).digest('hex');
+  const empreinte = empreintePublication(resultat, texte);
   return { resultat, empreinte };
 }
 
@@ -259,13 +263,15 @@ async function publierResultats(
   return publies;
 }
 
-export async function publierTout(config: ConfigPublieur, signal?: AbortSignal): Promise<number> {
-  const racine = resolve(config.resultats);
+export async function avecResultats<T>(
+  resultats: string,
+  traiter: (racine: string) => Promise<T>,
+): Promise<T> {
+  const racine = resolve(resultats);
   const precedent = passages.get(racine);
   const passage = (async () => {
     await precedent?.catch(() => {});
-    if (signal?.aborted) return 0;
-    return publierResultats(config, racine, signal);
+    return traiter(racine);
   })();
   passages.set(racine, passage);
   try {
@@ -273,6 +279,12 @@ export async function publierTout(config: ConfigPublieur, signal?: AbortSignal):
   } finally {
     if (passages.get(racine) === passage) passages.delete(racine);
   }
+}
+
+export async function publierTout(config: ConfigPublieur, signal?: AbortSignal): Promise<number> {
+  return avecResultats(config.resultats, async (racine) =>
+    signal?.aborted ? 0 : publierResultats(config, racine, signal),
+  );
 }
 
 export async function publieur(config: ConfigPublieur, signal: AbortSignal): Promise<void> {

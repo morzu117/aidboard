@@ -1,0 +1,14 @@
+[Unit]
+Description=Job de CI locale (%i)
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+User=aid-ci
+ExecStart=/opt/aid-ci/node/bin/node /opt/aid-ci/dist-ci/lanceur.mjs %i
+RuntimeMaxSec=90min
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+# Podman rootless utilise les auxiliaires setuid newuidmap et newgidmap.
+Delegate=yes
