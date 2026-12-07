@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import { afterEach, expect, test, vi } from 'vitest';
+import { actualiserHandoff, blocHandoff } from '../helpers/handoff-boucle.js';
 import * as acceptation from '../../src/acceptation/verifier.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import * as conditionsMerge from '../../src/daemon/boucle/conditions-merge.js';
@@ -416,6 +417,12 @@ ${reglagesEchelle}  livraison: ${livraison}
       'require("node:fs").accessSync("note.md");',
       'Recette\n\nAcceptation: 71.4',
     );
+    await memoire.put(
+      'aid/acceptation-handoff/s',
+      blocHandoff('Recette fictive.', '71.4'),
+      { kind: 'create' },
+      { author: 'test' },
+    );
     await service.traiterEvenementAgent('session-acceptation', { type: 'turn_end' });
     expect(service.lire(sujet)).toMatchObject({ phase: 'dev' });
     if (options.changementDev === 'quota') {
@@ -430,7 +437,7 @@ ${reglagesEchelle}  livraison: ${livraison}
     const essaisRouges = gatesRouges;
     for (let essai = 0; essai < essaisRouges; essai++) {
       commitFile(depot, 'note.md', `Note intermédiaire ${essai}.`);
-      await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'append' }, { author: 'test' });
+      await actualiserHandoff(memoire, 'aid/dev-handoff/s', textePrive);
       await service.traiterEvenementAgent(sessionDev, { type: 'turn_end' });
       expect(service.lire(sujet)).toMatchObject({ phase: 'dev' });
     }
@@ -440,7 +447,7 @@ ${reglagesEchelle}  livraison: ${livraison}
       modele: options.changementDev ? 'codex-dev-servi-fictif' : 'claude-modele-fictif',
     });
     commitFile(depot, 'note.md', 'Une note.');
-    await memoire.put('aid/dev-handoff/s', textePrive, { kind: 'append' }, { author: 'test' });
+    await actualiserHandoff(memoire, 'aid/dev-handoff/s', textePrive);
     await service.traiterEvenementAgent(sessionDev, { type: 'turn_end' });
     expect(service.lire(sujet)).toMatchObject({ phase: 'revue' });
     if (options.revue === 'bloquee') {

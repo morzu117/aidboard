@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import type { lancerGate as gateReel, ResultatGate } from '../../src/daemon/boucle/gate.js';
 import type { RoleEtape } from '../../src/daemon/boucle/reglages.js';
@@ -151,7 +152,7 @@ test('enchaîne plan, GO, dev, gate et revue jusqu’à livraison prête sur la 
   heure += 80;
   await terminer('session-fictive-2', () => {
     commit('note.md', 'Une note.');
-    return page('dev-handoff', 'Note ajoutée.');
+    return page('dev-handoff', blocHandoff('Note ajoutée.'));
   });
   const tete = git('rev-parse', 'HEAD');
   expect(lancerGate).toHaveBeenCalledExactlyOnceWith(
@@ -242,7 +243,7 @@ test('cumule les durées closes, une relance de dev et les trois interventions h
   heure += 80;
   await terminer('session-fictive-2', () => {
     commit('note.md', 'Une note.');
-    return page('dev-handoff', 'Note ajoutée.');
+    return page('dev-handoff', blocHandoff('Note ajoutée.'));
   });
   expect(lireBoucle()).toMatchObject({ phase: 'dev', etapeCourante: { tentative: 2 } });
 

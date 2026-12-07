@@ -32,6 +32,23 @@ plan. La raison est obligatoire.
 - _Acceptation._ Non testable à l'avance : <raison>.
 ```
 
+Pour une étape acceptation lancée par la boucle du daemon, écris dans la page
+`<namespace>/acceptation-handoff/<task>` un seul bloc balisé `json` au format
+`aid-handoff/1`. À chaque reprise, remplace le bloc précédent avec le
+contrôle de révision de la page. Utilise `pass` pour une livraison, ou
+`fail` si tu t'arrêtes, avec `arret` contenant `categorie`
+(`test_faux`, `conception`, `perimetre` ou `environnement`) et `question`.
+Renseigne la liste `points`. Le daemon renseigne les faits Git, les mesures et l'agent. Pour un point
+`non_testable`, ajoute le champ `raison` dans son entrée.
+
+```json
+{
+  "schema": "aid-handoff/1",
+  "outcome": "pass",
+  "points": [{ "point": "74.3", "etat": "couvert" }]
+}
+```
+
 ## Ne fais pas
 
 N'écris jamais de code de production.

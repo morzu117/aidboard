@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { expect, test } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { commitFile, sh } from '../helpers/git.js';
 import { autre, brouillon, courant, minute, preparer, suivant } from './temoin-preparation.js';
 
@@ -70,7 +71,7 @@ test('un gate réel sur un autre sujet bloque la préparation tant que sa comman
   commitFile(dev.cwd, 'note.md', 'Note fictive.');
   await t.memory.put(
     'aid/dev-handoff/autre',
-    'Note ajoutée.',
+    blocHandoff('Note ajoutée.'),
     { kind: 'create' },
     { author: 'test' },
   );

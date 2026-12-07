@@ -42,6 +42,23 @@ Sortie valide : commit présent, gate de la couche touchée vert **en entier**,
 diff dans le périmètre, handoff écrit. Détail dans
 `policy/orchestration.md`, y compris la règle d'échec pré-existant.
 
+Pour une étape dev lancée par la boucle du daemon, écris dans la page
+`<namespace>/dev-handoff/<task>` un seul bloc balisé `json` au format
+`aid-handoff/1`. À chaque reprise, remplace le bloc précédent avec le
+contrôle de révision de la page. Utilise `pass` pour une livraison, ou
+`fail` si tu t'arrêtes, avec `arret` contenant `categorie`
+(`test_faux`, `conception`, `perimetre` ou `environnement`) et `question`.
+Le daemon renseigne les faits Git, les mesures et l'agent. Pour un test jugé faux, utilise
+`test_faux` et pose la question à trancher.
+
+```json
+{
+  "schema": "aid-handoff/1",
+  "outcome": "pass",
+  "raisonnement": "Le changement et sa vérification sont prêts."
+}
+```
+
 ## Ne fais pas
 
 Ne délègue pas l'exploration du code à un sous-agent — ça contourne l'index

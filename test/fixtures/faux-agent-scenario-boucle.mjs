@@ -33,6 +33,33 @@ const journal = (role, evenement) =>
 let role;
 let sujet;
 
+async function ecrireHandoff(phase, raisonnement, points) {
+  const url = new URL(process.env.AID_URL);
+  if (url.hostname !== '127.0.0.1') throw new Error('Daemon de scénario local attendu');
+  const page = new URL('/api/memory/pages/' + sujet.replace('aid/', 'aid/' + phase + '/'), url);
+  const headers = {
+    authorization: 'Bearer ' + process.env.AID_TOKEN,
+    'content-type': 'application/json',
+  };
+  const precedente = await globalThis.fetch(page, {
+    headers,
+    signal: globalThis.AbortSignal.timeout(5_000),
+  });
+  if (!precedente.ok && precedente.status !== 404)
+    throw new Error('Lecture du handoff refusée (' + precedente.status + ')');
+  const options = precedente.ok
+    ? { mode: 'replace', expectedRevision: (await precedente.json()).revision }
+    : { mode: 'create' };
+  const bloc = JSON.stringify({ schema: 'aid-handoff/1', outcome: 'pass', raisonnement, points });
+  const reponse = await globalThis.fetch(page, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ ...options, text: '```json\n' + bloc + '\n```' }),
+    signal: globalThis.AbortSignal.timeout(5_000),
+  });
+  if (!reponse.ok) throw new Error('Écriture du handoff refusée (' + reponse.status + ')');
+}
+
 async function jouer(texte) {
   if (!role) {
     role = /^# Rôle — (\w+)/m.exec(texte)?.[1];
@@ -41,6 +68,12 @@ async function jouer(texte) {
     journal(role, 'lancement');
   }
   journal(role, 'tour');
+  if (mode.startsWith('passages-') && (role === 'dev' || role === 'review')) {
+    appendFileSync(
+      join(process.env.HOME, '.cache', 'messages-passages.jsonl'),
+      JSON.stringify({ role, texte }) + '\n',
+    );
+  }
 
   switch (role) {
     case 'plan':
@@ -57,6 +90,9 @@ async function jouer(texte) {
       );
       git('add', 'test/note.test.cjs');
       git('commit', '-qm', 'Test de la note', '-m', 'Acceptation: 69.7');
+      await ecrireHandoff('acceptation-handoff', 'Test ajouté.', [
+        { point: '69.7', etat: 'couvert' },
+      ]);
       return 'Test ajouté.';
     case 'dev': {
       if (mode === 'sans-artefact') return 'Tour terminé.';
@@ -71,22 +107,17 @@ async function jouer(texte) {
         return 'Enfant terminé.';
       }
       const redev = existsSync('note.txt');
+      if (mode === 'passages-handoff-invalide' && redev) return 'Dev terminé.';
       writeFileSync(redev ? 'precision.txt' : 'note.txt', 'Note vérifiée.\n');
       git('add', redev ? 'precision.txt' : 'note.txt');
       git('commit', '-qm', redev ? 'Préciser la note' : 'Écrire la note');
-      const url = new URL(process.env.AID_URL);
-      if (url.hostname !== '127.0.0.1') throw new Error('Daemon de scénario local attendu');
-      const page = sujet.replace('aid/', 'aid/dev-handoff/');
-      const reponse = await globalThis.fetch(new URL('/api/memory/pages/' + page, url), {
-        method: 'PUT',
-        headers: {
-          authorization: 'Bearer ' + process.env.AID_TOKEN,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({ text: 'La note a été écrite et commitée.\n', mode: 'append' }),
-        signal: globalThis.AbortSignal.timeout(5_000),
-      });
-      if (!reponse.ok) throw new Error('Écriture du handoff refusée (' + reponse.status + ')');
+      if (mode === 'passages-handoff-invalide') {
+        // Un compte rendu existe, mais son raisonnement doit être une chaîne.
+        await ecrireHandoff('dev-handoff', 42);
+        journal(role, 'handoff-invalide-ecrit');
+        return 'Dev terminé.';
+      }
+      await ecrireHandoff('dev-handoff', 'La note a été écrite et commitée.');
       if (mode === 'nominal') {
         while (!existsSync(join(dossier, 'fin-dev'))) await attendre(25);
       }

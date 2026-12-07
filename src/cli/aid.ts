@@ -24,6 +24,7 @@ const HELP = `aidboard ${readVersion()} : cockpit local des agents de code
   aid acceptation <verifier|preuve|couverture> --base <ref> [--plan <fichier>] [--json]   contrôle les tests d’acceptation
   aid boucle preuves <sujet> [--json]   affiche les conditions et les preuves du merge
   aid boucle mesures <sujet> [--json]   affiche les mesures du sujet et de ses étapes
+  aid boucle passages <sujet> [--json]  affiche les passages des étapes et des escalades
   aid mem …       la mémoire des agents : get, put, search, list, rm, export, import, reindex
   aid mcp         serveur MCP « aid » (stdio) : mémoire et index structurel pour un agent
   aid server      status | install [version] | use <version> : l'installation AID Server (~/.aid/server)

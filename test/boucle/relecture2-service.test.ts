@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import * as conducteur from '../../src/daemon/boucle/conducteur.js';
 import * as depotBoucle from '../../src/daemon/boucle/depot.js';
@@ -144,7 +145,7 @@ async function preparerFinDev() {
   commitFile(depot, 'note.md', 'Note fictive.');
   await memoire.put(
     'aid/dev-handoff/s',
-    'Note ajoutée.',
+    blocHandoff('Note ajoutée.'),
     { kind: 'create' },
     { author: 'run:fictif' },
   );

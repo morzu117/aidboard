@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import { lireDerniere } from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -211,7 +212,12 @@ test.each(['note.md', 'autre.md'])(
 
     commitFile(depot, fichier, 'Note fictive.\n');
     const tete = sh(depot, 'rev-parse', 'HEAD');
-    await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'dev' });
+    await memoire.put(
+      'aid/dev-handoff/s',
+      blocHandoff('Note ajoutée.'),
+      { kind: 'create' },
+      { author: 'dev' },
+    );
     await boucle.traiterEvenementAgent('dev', { type: 'turn_end' });
     expect(boucle.lire(sujet).phase).toBe('revue');
     const verdict = {

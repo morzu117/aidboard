@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import * as depotBoucle from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -263,7 +264,12 @@ test.each([
     await service.go(sujet);
     expect(service.lire(sujet).phase).toBe('dev');
     commitFile(depot, 'note.md', 'Note fictive.');
-    await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'test' });
+    await memoire.put(
+      'aid/dev-handoff/s',
+      blocHandoff('Note ajoutée.'),
+      { kind: 'create' },
+      { author: 'test' },
+    );
     if (modifier) {
       // Modifier la config sans introduire d’autre motif d’escalade.
       writeFileSync(config, contenu + '# Configuration modifiée.\n');
@@ -337,7 +343,12 @@ test.each([
       vi.stubEnv(variable, preparerConfig('remplacement-apres-go', exclusionsRemplacees));
     }
     commitFile(depot, 'note.md', 'Note fictive.');
-    await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'test' });
+    await memoire.put(
+      'aid/dev-handoff/s',
+      blocHandoff('Note ajoutée.'),
+      { kind: 'create' },
+      { author: 'test' },
+    );
     writeFileSync(join(depot, '.DS_Store'), 'Fichier ignoré au démarrage.');
     await service.traiterEvenementAgent('dev', { type: 'turn_end' });
 

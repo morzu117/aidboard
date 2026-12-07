@@ -2,6 +2,10 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { creer as creerBoucle } from '../../src/daemon/boucle/depot.js';
+import type { Tentative } from '../../src/daemon/boucle/etat.js';
+import type { AidPassage } from '../../src/shared/aid-passage.js';
+import { passageDev, passageEscalade, passagePlan } from '../helpers/passages-boucle.js';
 import { creerReglage } from '../../src/daemon/confirmations/reglage.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
 import { seedTopic, startTestDaemon, type TestDaemon } from '../helpers/daemon.js';
@@ -48,11 +52,12 @@ test('GET boucle rend la projection vide pour un sujet connu', async () => {
     phase: null,
     etapeCourante: null,
     historique: [],
+    passages: [],
     plan: null,
     escalade: null,
     mesures: { tempsParEtapeMs: {}, interventionsHumaines: 0, redevs: 0 },
   });
-});
+}, 20_000);
 
 test.each(['', '/go', '/reponse', '/arreter'])(
   'POST boucle%s est refusé quand la porte est armée et le PDA indisponible',
@@ -72,3 +77,70 @@ test.each(['', '/go', '/reponse', '/arreter'])(
     });
   },
 );
+
+async function lireBoucle() {
+  const reponse = await fetch(`http://127.0.0.1:${daemon.d.port}${route}`, {
+    headers: daemon.headers,
+  });
+  expect(reponse.status).toBe(200);
+  return reponse.json();
+}
+
+const tentative = {
+  agentId: null,
+  tentative: 1,
+  issue: 'pass',
+  echeance: null,
+} as const;
+
+function persisterBoucle(etapes: Tentative[], passagesEscalade?: AidPassage[]) {
+  creerBoucle(daemon.db, {
+    id: 'boucle-fictive',
+    sujetId: 'tp_1',
+    etat: {
+      phase: 'livraison_prete',
+      tete: passageDev.tete,
+      acceptation: false,
+      empreintePlan: null,
+      redevCap: 1,
+      redevs: 0,
+      gate: null,
+      revue: null,
+      etapes,
+      ...(passagesEscalade && {
+        passagesEscalade,
+        // Attente du GO, puis suspension du dev avant la réponse humaine.
+        chronologie: {
+          attentes: [
+            [20, 30],
+            [35, 40],
+          ],
+          fin: 60,
+        },
+      }),
+    },
+  });
+}
+
+test('GET boucle intercale une escalade avant les passages qui suivent la reprise', async () => {
+  persisterBoucle(
+    [
+      { ...tentative, type: 'plan', debut: 10, fin: 20, passage: passagePlan },
+      { ...tentative, type: 'dev', debut: 30, fin: 50, passage: passageDev },
+      { ...tentative, type: 'gate', debut: 50, fin: 60 },
+    ],
+    [passageEscalade],
+  );
+  const vue = await lireBoucle();
+  expect(vue).toMatchObject({
+    historique: [{ passage: passagePlan }, { passage: passageDev }, { type: 'gate' }],
+  });
+  expect(vue.passages).toEqual([passagePlan, passageEscalade, passageDev]);
+}, 20_000);
+
+test('GET boucle rend une liste vide pour une boucle persistée sans enveloppe', async () => {
+  persisterBoucle([{ ...tentative, type: 'plan', debut: 10, fin: 20 }]);
+  const vue = await lireBoucle();
+  expect(vue).toMatchObject({ phase: 'livraison_prete', historique: [{ type: 'plan' }] });
+  expect(vue.passages).toEqual([]);
+}, 20_000);

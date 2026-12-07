@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import * as depotBoucle from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -105,7 +106,12 @@ async function allerAuDev() {
 
 async function preparerFinDev() {
   commitFile(depot, 'note.md', 'Note fictive.');
-  await memoire.put('aid/dev-handoff/s', 'Note ajoutée.', { kind: 'create' }, { author: 'dev' });
+  await memoire.put(
+    'aid/dev-handoff/s',
+    blocHandoff('Note ajoutée.'),
+    { kind: 'create' },
+    { author: 'dev' },
+  );
 }
 
 const finirDev = () => service.traiterEvenementAgent('dev', { type: 'turn_end' });

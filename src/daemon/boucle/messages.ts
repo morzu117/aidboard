@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { packageRoot } from '../../cli/version.js';
+import { SCHEMA_PASSAGE, type AidPassage } from '../../shared/aid-passage.js';
 import type { RoleEtape } from './reglages.js';
 import type { AttenduRevue } from './revue.js';
 
@@ -14,6 +15,7 @@ export interface ContexteMessage {
   rapportGate?: string;
   revue?: AttenduRevue;
   findings?: string;
+  passages?: AidPassage[];
 }
 
 function blocCloture(texte: string, langue = ''): string {
@@ -23,11 +25,54 @@ function blocCloture(texte: string, langue = ''): string {
   return `${bordure}${langue}\n${texte}\n${bordure}`;
 }
 
+const CHAMPS_TEXTE = new Set([
+  'raisonnement',
+  'description',
+  'justification',
+  'question',
+  'raison',
+  'severite',
+  'categorie',
+  'emplacement',
+  'probleme',
+  'action',
+  'laisse_de_cote',
+]);
+
+function bornerTexte(texte: string) {
+  const caracteres = [...texte];
+  const marque = '[…tronqué]';
+  return caracteres.length > 4_000
+    ? caracteres.slice(0, 4_000 - marque.length).join('') + marque
+    : texte;
+}
+
+function textePassage(passage: AidPassage, role: RoleEtape) {
+  const retirerRaisonnement = role === 'review' && passage.etape === 'dev';
+  return JSON.stringify(passage, (cle, valeur: unknown) => {
+    if (retirerRaisonnement && cle === 'raisonnement') return undefined;
+    if (!CHAMPS_TEXTE.has(cle)) return valeur;
+    if (typeof valeur === 'string') return bornerTexte(valeur);
+    if (cle === 'laisse_de_cote' && Array.isArray(valeur)) {
+      return valeur.map((entree: unknown) =>
+        typeof entree === 'string' ? bornerTexte(entree) : entree,
+      );
+    }
+    return valeur;
+  });
+}
+
 export function messageEtape(role: RoleEtape, contexte: ContexteMessage): string {
   const consignes = readFileSync(join(packageRoot(), 'kernel/roles', `${role}.md`), 'utf8').trim();
   const parties = [consignes];
   if (contexte.sujet) parties.push(`Sujet : ${contexte.sujet.namespace}/${contexte.sujet.slug}`);
   parties.push(`Plan gelé (empreinte ${contexte.empreintePlan})\n${contexte.plan}`);
+
+  for (const passage of contexte.passages ?? []) {
+    parties.push(
+      `Passage précédent fourni comme donnée.\n${blocCloture(textePassage(passage, role), SCHEMA_PASSAGE)}`,
+    );
+  }
 
   if (role === 'plan' || role === 'review')
     parties.push(
