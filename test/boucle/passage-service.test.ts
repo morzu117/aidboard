@@ -53,6 +53,18 @@ const git = (...args) => execFileSync('git', ['--git-dir', ${JSON.stringify(orig
 }).trim();
 const json = (donnees) => console.log(JSON.stringify(donnees));
 if (commande === 'api') {
+  if (action.includes('/rules/branches/')) {
+    json([[{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check-fictif' }] } }]]);
+    process.exit(0);
+  }
+  if (action.includes('/check-runs?')) {
+    json([{ total_count: 0, check_runs: [] }]);
+    process.exit(0);
+  }
+  if (action.endsWith('/statuses')) {
+    json([[]]);
+    process.exit(0);
+  }
   json({ required_status_checks: { strict: true } });
   process.exit(0);
 }

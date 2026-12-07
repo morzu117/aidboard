@@ -19,10 +19,22 @@ interface GroupesMerge {
     mergeable: string;
     checks: readonly { status: string; conclusion: string | null }[];
   };
+  sources: SourcesMerge;
   arret: { demande: boolean };
   pr: { brouillon: boolean; base: string; baseAttendue: string; fork: boolean };
   protection: { strict: boolean };
   isolation: { active: boolean };
+}
+
+export interface SourcesMerge {
+  exigences: readonly { context: string; appId?: number | null }[];
+  checkRuns: readonly {
+    name: string;
+    app: { id: number } | null;
+    status: string;
+    conclusion: string | null;
+  }[];
+  statuts: readonly { context: string; state: string }[];
 }
 
 type ValeursMerge = {
@@ -85,6 +97,68 @@ function evaluerCi(ci: GroupesMerge['ci'], tete: string): Evaluation {
     }
   }
   return attendre ? 'attendre' : true;
+}
+
+function idAppLisible(id: number) {
+  return Number.isSafeInteger(id) && id > 0;
+}
+
+const etatsCheckEnCours = ['expected', 'requested', 'queued', 'pending', 'waiting', 'in_progress'];
+
+export function evaluerSources(sources: SourcesMerge | null): {
+  issue: Evaluation;
+  check?: string;
+} {
+  if (
+    !Array.isArray(sources?.exigences) ||
+    sources.exigences.length === 0 ||
+    !Array.isArray(sources.checkRuns) ||
+    !Array.isArray(sources.statuts)
+  )
+    return { issue: 'illisible' };
+
+  const apps = new Map<string, number>();
+  let conflit: string | undefined;
+  for (const exigence of sources.exigences) {
+    if (!texteLisible(exigence?.context)) return { issue: 'illisible' };
+    const { context, appId } = exigence;
+    if (appId == null || appId === -1) continue;
+    if (!idAppLisible(appId)) return { issue: 'illisible', check: context };
+    if (apps.has(context) && apps.get(context) !== appId) conflit ??= context;
+    apps.set(context, appId);
+  }
+
+  for (const run of sources.checkRuns) {
+    if (!texteLisible(run?.name)) return { issue: 'illisible' };
+    if (
+      (run.app !== null && !idAppLisible(run.app?.id)) ||
+      (run.status === 'completed'
+        ? !texteLisible(run.conclusion)
+        : !etatsCheckEnCours.includes(run.status) || run.conclusion !== null)
+    )
+      return { issue: 'illisible', check: run.name };
+  }
+  for (const statut of sources.statuts) {
+    if (!texteLisible(statut?.context)) return { issue: 'illisible' };
+    if (!['success', 'pending', 'failure', 'error', 'expected'].includes(statut.state))
+      return { issue: 'illisible', check: statut.context };
+  }
+
+  if (conflit) return { issue: false, check: conflit };
+  let attendu: string | undefined;
+  for (const [check, appId] of apps) {
+    const runs = sources.checkRuns.filter(({ name }) => name === check);
+    if (
+      sources.statuts.some(({ context }) => context === check) ||
+      runs.some(
+        (run) =>
+          run.app?.id !== appId || (run.status === 'completed' && run.conclusion !== 'success'),
+      )
+    )
+      return { issue: false, check };
+    if (!runs.length || runs.some(({ status }) => status !== 'completed')) attendu ??= check;
+  }
+  return attendu ? { issue: 'attendre', check: attendu } : { issue: true };
 }
 
 export function conditionsMerge(faits: FaitsMerge): ConditionMerge[] {
@@ -150,6 +224,7 @@ export function conditionsMerge(faits: FaitsMerge): ConditionMerge[] {
       shaLisible(sha) && typeof incluse === 'boolean' ? incluse : 'illisible',
     ),
     condition('ci', (ci) => evaluerCi(ci, faits.tete)),
+    condition('sources', (sources) => evaluerSources(sources).issue),
     condition('arret', ({ demande }) => (typeof demande === 'boolean' ? !demande : 'illisible')),
     condition('pr', ({ brouillon, base, baseAttendue, fork }) =>
       typeof brouillon === 'boolean' &&

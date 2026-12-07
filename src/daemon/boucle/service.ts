@@ -7,6 +7,7 @@ import {
   construirePreuve,
   depotPr,
   lireProtection,
+  lireSourcesMerge,
   gh,
   lirePrMerge,
   lireRefDistante,
@@ -2315,6 +2316,10 @@ export class ServiceBoucle {
       ]);
       const repo = depotPr(vue);
       const protection = repo ? await lire(() => lireProtection(depot, repo, base)) : null;
+      const sources =
+        repo && protection && vue?.headRefOid === tete
+          ? await lire(() => lireSourcesMerge(depot, repo, base, tete, protection.checksRequis))
+          : null;
       const triage = etat.etapes.findLast(({ type }) => type === 'triage');
       const verdicts = etat.etapes.findLast(({ type }) => type === 'revue')?.verdictsMerge;
       const horsPerimetre =
@@ -2375,6 +2380,7 @@ export class ServiceBoucle {
                 })),
               }
             : null,
+        sources,
         arret: { demande: this.chercher(sujet.id)?.etat.phase !== 'merge_en_cours' },
         pr:
           vue && vue.number === pr && vue.state === 'OPEN' && vue.headRefName === branch
@@ -2385,7 +2391,7 @@ export class ServiceBoucle {
                 fork: vue.isCrossRepository,
               }
             : null,
-        protection,
+        protection: protection && { strict: protection.strict },
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
       };
       const conditions = conditionsMerge(faits);
@@ -2453,6 +2459,8 @@ export class ServiceBoucle {
       }
     } catch (erreur) {
       if (erreur instanceof ErreurPassage) throw erreur;
+      if (erreur instanceof AidHttpError && erreur.extra.condition === 'sources')
+        nomErreur = 'sources';
       const message = erreur instanceof Error ? erreur.message : 'Merge impossible';
       const preuve = boucle.etat.etapes.at(-1)?.preuve;
       if (preuve && 'base' in preuve) {

@@ -75,6 +75,18 @@ switch (commande) {
     break;
   default:
     if (args[0] !== 'api') process.exit(1);
+    if (args.some(arg => arg.includes('/rules/branches/'))) {
+      console.log(JSON.stringify([[{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check-fictif' }] } }]]));
+      break;
+    }
+    if (args.some(arg => arg.includes('/check-runs?'))) {
+      console.log(JSON.stringify([{ total_count: 0, check_runs: [] }]));
+      break;
+    }
+    if (args.some(arg => arg.endsWith('/statuses'))) {
+      console.log(JSON.stringify([[]]));
+      break;
+    }
     console.log(JSON.stringify({ required_status_checks: { strict: true } }));
 }
 `,

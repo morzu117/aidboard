@@ -9,6 +9,7 @@ import type { EtatBoucle } from '../../src/daemon/boucle/etat.js';
 import {
   construirePreuve,
   executerMergeDaemon,
+  lireSourcesMerge,
   preparerMergeDaemon,
 } from '../../src/daemon/boucle/mergeur.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -177,6 +178,39 @@ test.each(casEvaluation)('condition sources : $cas', ({ faits, vraie, raison }) 
 });
 
 const nettoyages: Array<() => void | Promise<void>> = [];
+
+test('lireSourcesMerge demande seulement le dernier essai du check requis', async () => {
+  const dossier = await mkdtemp(join(tmpdir(), 'aid-merge-sources-'));
+  nettoyages.push(() => rm(dossier, { recursive: true, force: true }));
+  const tete = 'a'.repeat(40);
+  const gh = join(dossier, 'gh.cjs');
+  const reponses = {
+    [`repos/${repo}/rules/branches/main`]: [[]],
+    [`repos/${repo}/commits/${tete}/check-runs?filter=latest`]: [{ check_runs: [check] }],
+    [`repos/${repo}/commits/${tete}/statuses`]: [[]],
+  };
+  await writeFile(
+    gh,
+    `#!${process.execPath}
+const [, , commande, route] = process.argv;
+const reponses = ${JSON.stringify(reponses)};
+if (commande !== 'api' || !Object.hasOwn(reponses, route)) {
+  console.error('Route inattendue : ' + route);
+  process.exit(1);
+}
+console.log(JSON.stringify(reponses[route]));
+`,
+    { mode: 0o700 },
+  );
+  vi.stubEnv('AID_GH_BIN', gh);
+
+  await expect(
+    lireSourcesMerge(dossier, repo, 'main', tete, {
+      strict: true,
+      checks: [{ context: classique, app_id: 3 }],
+    }),
+  ).resolves.toEqual(sources);
+});
 
 afterEach(async () => {
   try {
