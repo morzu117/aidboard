@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 4, 7 décembre 2026 : la relecture de DM130 par le lab (DM 117714). Un profil seccomp sur mesure remplace `seccomp=unconfined`, les jobs passent du plus court au plus long, et le test lent est à corriger. Mesure refaite : six jobs verts, cinq casses rouges.** Révision 3, 7 décembre 2026 : la mesure 75.2 est faite. Les six jobs passent sous `aid-ci`, code sous test hors root, avec un seul palier d'options (DM130). Un job à la fois, au lieu de deux (DM130 révise DM126). Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
+| État | **Révision 5, 7 décembre 2026 : DM131, une PR ne change pas la façon dont elle est jugée (runner, profil et table installés depuis `main`, journal par journald), et 75.3 découpé en trois sous-points.** Révision 4, 7 décembre 2026 : la relecture de DM130 par le lab (DM 117714). Un profil seccomp sur mesure remplace `seccomp=unconfined`, les jobs passent du plus court au plus long, et le test lent est à corriger. Mesure refaite : six jobs verts, cinq casses rouges.** Révision 3, 7 décembre 2026 : la mesure 75.2 est faite. Les six jobs passent sous `aid-ci`, code sous test hors root, avec un seul palier d'options (DM130). Un job à la fois, au lieu de deux (DM130 révise DM126). Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
 | Emplacement final | `docs/chantiers/75-ci-locale.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 74. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. L'installation sur l'hôte et les réglages GitHub sont des gestes d'administration, décrits en §4. |
@@ -124,6 +124,13 @@ La mesure s'est faite sous `aid-ci`, hors de tout bac d'agent, sur la tête `2e9
 - **La place disque.** Une mesure complète a rempli le disque de l'hôte (près de 10 Go de copies et de stockage par tête). Le runner supprime donc la copie et le conteneur de chaque job dès son journal écrit. Avant chaque job, il vérifie qu'il reste au moins 15 Go libres. Sinon, le check est clos `failure`, avec la raison « place disque ».
 - **Pas de faux vert.** Avec le profil final, cinq casses volontaires, parties du SHA mesuré, sont jugées rouges : une assertion Vitest et une instruction refusée par ESLint, sur chaque gate, et une assertion Playwright sur e2e. La tête cassée de 75.6 reste exigée, et elle couvre le labo.
 
+### DM131. Une PR ne change pas la façon dont elle est jugée
+
+- Le runner, le lanceur, la table des jobs, `ci/Containerfile`, `ci/seccomp.json` et les options Podman sont ceux **installés** dans le dossier de root, depuis `main`. Ce ne sont jamais ceux du checkout de la PR. Sinon, une PR pourrait élargir son propre filtre seccomp, ajouter une capacité, monter la socket de l'hôte ou se donner un job vide, et sortir VERTE.
+- Une PR qui modifie `ci/` est donc jugée par le runner en place. Sa version de `ci/` n'est installée qu'après le merge, par un geste d'administration noté dans `docs/ci-locale.md`. Le gate du dépôt couvre quand même les tests de `ci/`.
+- Les noms des checks et les commandes de chaque job viennent de la même table installée, jamais du dépôt jugé.
+- **Le journal d'un job passe par journald.** L'unité écrit sur sa sortie standard, et `aid-ci-statut` lit `journalctl _SYSTEMD_INVOCATION_ID=<id>` pour l'`InvocationID` qu'il a noté. `aid-ci` n'a aucun dossier de journaux à remplir à la place d'un autre job. Le texte reste une donnée, tronquée et masquée (DM126).
+
 ## 4. Points
 
 ### 75.1 Le plan
@@ -136,9 +143,13 @@ Après l'installation de Podman et des comptes (gestes d'administration, §4 bis
 
 **Fait le 7 décembre (DM130).** Les six jobs passent. Le `Containerfile`, les options et le mappage d'UID retenus sont en DM130. 75.3 les reprend tels quels.
 
-### 75.3 Le runner (DM126)
+### 75.3 Le runner (DM126, DM130, DM131)
 
-Un module `ci/` dans le dépôt, hors du paquet npm, avec ses tests dans le gate : la découverte, la file, le checkout, le lancement des jobs derrière une interface (le lanceur Podman réel et un faux pour les tests), l'annulation et l'écriture des résultats. Le testeur écrit d'abord les tests, avec un faux dépôt git et un faux lanceur.
+Un module `ci/` dans le dépôt, hors du paquet npm, avec ses tests dans le gate, sous `test/ci/`. Trois sous-points, chacun avec d'abord le testeur, puis le dev.
+
+- **75.3a, le cœur sans effet de bord.** La table des six jobs (nom exact du check, image, palier, délai, commandes et variables, comme dans `ci.yml`, dans l'ordre de DM130). Le nom d'instance `<SHA>-<job>`, construit et validé par l'expression de DM123. La découverte, à partir de la sortie de `git ls-remote`. La file : une tête à la fois, pas de second jugement d'une tête déjà jugée, annulation sur une tête plus récente. Le verdict fermé, tiré des propriétés systemd et de l'`InvocationID` attendu. Le schéma du résultat, avec sa validation stricte. La fin du journal, tronquée et masquée. La garde de place disque.
+- **75.3b, le lanceur** (côté `aid-ci`, `ExecStart` de l'unité modèle). Il valide l'instance, fait le clone neuf, le checkout détaché et la vérification du SHA. Il construit l'image depuis le `ci/Containerfile` installé, puis lance le conteneur avec les options de la table et le profil installé. Il nettoie à la fin, et rend le code de sortie du job. Les tests passent par un faux `git` et un faux `podman` dans le `PATH`.
+- **75.3c, le superviseur** (côté `aid-ci-statut`). C'est la boucle : découverte, garde disque, démarrage de l'unité, `InvocationID` noté, attente, lecture des propriétés et du journal, verdict, écriture du résultat, annulation. Les tests passent par un faux `systemctl`, un faux `journalctl` et un faux `git`.
 
 ### 75.4 Le publieur (DM124)
 
@@ -181,6 +192,7 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 - **Ne jamais écrire un nom d'hôte, une IP, un identifiant d'App ni une clé dans le dépôt.** Le mergeur lit l'App attendue dans le ruleset, et les exemples gardent des valeurs fictives.
 - **Ne pas couper Actions avant que le ruleset exige les checks de l'App.** Sinon `main` resterait un temps sans filet.
 - **Ne pas affamer les agents.** Un job à la fois (DM130).
+- **Ne jamais prendre la façon de juger dans le checkout de la PR.** La table, le profil, le `Containerfile` et les options viennent du runner installé (DM131).
 - **Ne jamais lancer un job sans filtre seccomp.** Le profil est `ci/seccomp.json`, et chaque ajout se prouve par un journal (DM130).
 - **Ne pas remplir le disque.** Chaque copie est supprimée après son job, et un job ne démarre pas sous 15 Go libres (DM130).
 - **Ne jamais faire tourner le code sous test en UID 0 dans le conteneur**, sauf le moteur du labo. Root ignore les droits des fichiers, et un test de droits passe alors à tort (DM130).
