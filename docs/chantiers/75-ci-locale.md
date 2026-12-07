@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
+| État | **Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
 | Emplacement final | `docs/chantiers/75-ci-locale.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 74. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. L'installation sur l'hôte et les réglages GitHub sont des gestes d'administration, décrits en §4. |
@@ -44,8 +44,11 @@ Le relevé du code (7 décembre) :
   - **root lance, par une unité modèle.** `aid-ci-job@.service` appartient à root et se lance avec `User=aid-ci`. Une évasion ne donne que `aid-ci`, qui ne peut modifier ni l'unité, ni le lanceur, ni le runner.
   - **`aid-ci-statut` observe et publie.** Il découvre les têtes, démarre les jobs par l'unité modèle, lit leur code de sortie par systemd (`ExecMainStatus`, et non un fichier écrit par le job), écrit le résultat dans un dossier où `aid-ci` ne peut pas écrire, puis publie. Il détient seul la clé de l'App (DM124), et n'exécute jamais le code d'une PR.
 - Le runner et le lanceur sont installés dans un dossier qui appartient à root. `aid-ci` peut le lire, jamais l'écrire.
-- `aid-ci-statut` a seulement le droit de démarrer et d'arrêter `aid-ci-job@*.service`, par une règle polkit ou sudoers limitée à ces unités.
-- Les agents Codex, le daemon et le compte `debian` n'ont accès à aucun de ces rôles. Après l'installation, le compte `debian` perd son sudo sans mot de passe (DM129) : sans cela, un agent pourrait passer root, et la séparation ne protégerait rien (lab, DM 117519).
+- `aid-ci-statut` a seulement le droit de démarrer et d'arrêter les unités `aid-ci-job@`, par une **règle polkit** qui vérifie le nom exact de l'unité et le verbe. L'action doit être la gestion d'une unité systemd, le nom doit commencer par `aid-ci-job@` et l'instance doit suivre `^[0-9a-f]{40}-[a-z0-9-]+$`, le SHA puis le job. Le verbe doit être `start` ou `stop`. Une règle sudoers avec `*` est exclue : dans sudoers, `*` avale aussi les espaces, et une seconde unité passerait derrière la première (lab, DM 117529).
+- Le `ExecStart` de l'unité traite `%i` comme une donnée, jamais comme une commande shell. Le lanceur relit l'instance, la valide par la même expression, et ne la passe jamais à un shell.
+- **Le verdict est lié à une exécution** (lab, DM 117529). `aid-ci-statut` note l'`InvocationID` de l'unité qu'il démarre. À la fin, il lit `Result`, `ExecMainCode`, `ExecMainStatus` et `InvocationID`, et exige que l'`InvocationID` soit celui qu'il a noté. Sinon, il pourrait lire l'exécution précédente de la même instance. L'échec est fermé : une unité ramassée par systemd, un statut illisible, un signal, un délai dépassé ou un `InvocationID` différent donnent ROUGE, jamais 0 par défaut. Seuls `Result=success`, `ExecMainCode=exited` et `ExecMainStatus=0` donnent VERT.
+- La fin du journal est écrite par le code de la PR. C'est une donnée à tronquer et à masquer, jamais un verdict.
+- Les agents Codex, le daemon et le compte des agents n'ont accès à aucun de ces rôles. Après l'installation, le compte des agents sort du groupe `sudo` (DM129) : sans cela, un agent pourrait passer root, et la séparation ne protégerait rien (lab, DM 117519).
 
 ### DM124. L'identité qui publie
 
@@ -83,12 +86,18 @@ Le relevé du code (7 décembre) :
 - Le hook `pre-push` du 64 et le gate de cell-gestion avant chaque poussée.
 - `release.yml` et `app.yml`.
 
-### DM129. Plus de sudo sans mot de passe pour le compte des agents
+### DM129. Le compte des agents sort du groupe sudo
 
-- Le compte `debian` de l'hôte, celui des agents Codex et de cell-gestion, a aujourd'hui `sudo` sans mot de passe (relevé le 7 décembre). Un agent peut donc devenir root et lire la clé de l'App.
-- Julien a choisi (§5) : cell-gestion installe d'abord Podman, les comptes et les unités avec le sudo actuel. **Ensuite**, Julien retire le `NOPASSWD` et pose un mot de passe qu'il est seul à connaître. Les agents et cell-gestion ne peuvent plus passer root. Un geste d'administration futur demandera à Julien de taper ce mot de passe.
-- La clé de l'App n'est copiée sur l'hôte qu'**après** ce retrait.
-- On vérifie aussi qu'aucun compte d'agent n'est dans `docker`, `lxd` ou un autre groupe qui donne root (lab, DM 117519). Ce relevé est consigné dans `docs/ci-locale.md`.
+- Le compte de l'hôte où tournent les agents Codex et cell-gestion a aujourd'hui `sudo` sans mot de passe (relevé le 7 décembre). Un agent peut donc devenir root et lire la clé de l'App.
+- Un mot de passe connu de Julien seul ne suffit pas (lab, DM 117529). Si Julien tape `sudo` dans une session de ce compte, le cache de sudo et le terminal restent à la portée des agents.
+- Julien a choisi (§5) :
+  1. cell-gestion installe d'abord Podman, les comptes et les unités, avec le sudo actuel ;
+  2. cell-gestion crée un **compte d'administration séparé**, membre de `sudo` et joignable en SSH par la seule clé de Julien ;
+  3. Julien vérifie qu'il s'y connecte et qu'il y passe root ;
+  4. le compte des agents sort du groupe `sudo`, et son entrée `NOPASSWD` est retirée.
+- Les gestes d'administration suivants se font depuis ce compte, jamais depuis une session des agents. Le nom du compte n'entre pas dans le dépôt.
+- La clé de l'App n'est copiée sur l'hôte qu'**après** l'étape 4.
+- On vérifie aussi qu'aucun compte d'agent n'est dans `docker`, `lxd` ou un autre groupe qui donne root (lab, DM 117519). Le relevé du 7 décembre ne trouve que `sudo`. Il est consigné dans `docs/ci-locale.md`.
 
 ## 4. Points
 
@@ -122,7 +131,7 @@ La condition sur l'App source, testée sur les faits du mergeur.
 
 ### 4 bis. Gestes d'administration sur l'hôte
 
-Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podman, créer `aid-ci` et `aid-ci-statut`, installer le runner et l'unité modèle dans un dossier de root, activer `loginctl enable-linger` pour `aid-ci`, poser la règle qui permet à `aid-ci-statut` de démarrer les seules unités `aid-ci-job@`. Puis Julien retire le sudo sans mot de passe du compte des agents (DM129), et seulement ensuite copie la clé de l'App. Ils sont notés dans `docs/ci-locale.md`, sans nom d'hôte.
+Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podman, créer `aid-ci` et `aid-ci-statut`, installer le runner et l'unité modèle dans un dossier de root, activer `loginctl enable-linger` pour `aid-ci`, poser la règle polkit qui permet à `aid-ci-statut` de démarrer les seules unités `aid-ci-job@`, et créer le compte d'administration. Puis le compte des agents sort du groupe sudo (DM129), et seulement ensuite Julien copie la clé de l'App. Ils sont notés dans `docs/ci-locale.md`, sans nom d'hôte.
 
 ## 5. Réponses de Julien (7 décembre)
 
@@ -131,12 +140,13 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 3. L'hôte de CI est la machine des agents, sous un compte dédié. Il faut y installer Podman (ou Docker).
 4. La bascule est directe : dès que la CI locale marche, le ruleset l'exige et Actions est coupé.
 5. Merge avec la CI verte, sans demander à chaque fois.
-6. Le sudo sans mot de passe du compte des agents est retiré après l'installation, et remplacé par un mot de passe connu de Julien seul (DM129).
+6. Après l'installation, le compte des agents sort du groupe sudo. L'administration passe par un compte séparé, joignable par la seule clé SSH de Julien (DM129). Ce choix remplace son premier choix, un mot de passe, après la relecture du lab.
 
 ## 6. Pièges
 
 - **Ne jamais laisser celui qui exécute écrire le verdict.** Le code de sortie se lit par systemd, et le résultat s'écrit là où `aid-ci` ne peut pas écrire.
-- **Ne jamais copier la clé avant le retrait du sudo sans mot de passe.**
+- **Ne jamais copier la clé tant que le compte des agents est dans `sudo`.**
+- **Ne jamais lire un verdict sans vérifier son `InvocationID`.** Tout ce qui n'est pas une sortie 0 prouvée vaut ROUGE.
 - **Ne jamais exécuter le code d'une PR là où vit une clé.** Le compte qui exécute n'a aucun secret, et le compte qui publie n'exécute rien.
 - **Ne jamais juger une tête qui n'est pas celle d'une branche du dépôt.** Les PR de fork ne passent pas.
 - **Ne jamais publier un succès qu'on n'a pas mesuré.** Une panne vaut `failure`, avec sa raison.
@@ -151,5 +161,5 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 - Le ruleset exige ces six checks et fixe leur source à l'App.
 - `ci.yml` est retiré, et la boucle fusionne une PR jugée par la seule CI locale.
 - Une tête cassée a été jugée ROUGE avant la bascule.
-- Le compte des agents n'a plus de sudo sans mot de passe.
+- Le compte des agents n'est plus dans le groupe sudo.
 - Le lab a relu les conditions de confiance.
