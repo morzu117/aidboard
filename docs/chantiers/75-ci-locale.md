@@ -146,6 +146,13 @@ La mesure s'est faite sous `aid-ci`, hors de tout bac d'agent, sur la tête `2e9
 - Correction : le schéma d'URL est borné à 32 caractères (`[a-z][a-z0-9+.-]{0,31}`). Les schémas réels sont courts, et le masquage des URL ne change pas pour eux. La correction touche une ligne de `src/daemon/secrets.ts`.
 - Le profil `ci/seccomp.json` est mis en forme par Prettier, comme le reste du dépôt. La forme change, pas le sens : les règles restent égales, après lecture, à celles du profil mesuré.
 
+### DM134. Un check requis absent n'est pas un check vert
+
+- Le publieur ne poste un check run qu'à la fin du job (75.4). Tant qu'un check requis n'a rien publié, il est **absent** de `statusCheckRollup`, et la condition `ci` peut être vraie sur les seuls autres checks.
+- `statusCheckRollup` ne dit pas qui a publié un check. Un statut de commit au même nom, posé par n'importe quel jeton qui écrit sur le dépôt, y compte comme un succès.
+- Le ruleset bloque ces deux cas (DM125). La boucle les nomme quand même (DM127), par une condition `sources`. Les exigences sont l'union de la protection classique (`required_status_checks.checks[].app_id`) et des règles de branche (`integration_id`). Les sources sont les check runs de la tête (avec `app.id`) et ses statuts de commit.
+- Pour chaque check requis dont l'App est fixée : un homonyme venu d'une autre App, ou d'un statut de commit, donne faux ; l'absence ou un check en cours donne `attendre` ; une conclusion autre que `success` donne faux. `executerMergeDaemon` relit ces faits juste avant de fusionner.
+
 ## 4. Points
 
 ### 75.1 Le plan
@@ -170,13 +177,13 @@ Un module `ci/` dans le dépôt, hors du paquet npm, avec ses tests dans le gate
 
 Le côté `aid-ci-statut` : la lecture d'un résultat validé par schéma, le jeton d'installation obtenu depuis la clé de l'App, la création et la clôture des check runs. Testé contre un faux serveur HTTP. La clé n'est jamais journalisée, et un résultat invalide n'est jamais publié comme succès.
 
-### 75.5 La garde du mergeur (DM127)
+### 75.5 La garde du mergeur (DM127, DM134)
 
-La condition sur l'App source, testée sur les faits du mergeur.
+La condition `sources`, testée sur les faits du mergeur, et relue avant la fusion.
 
 ### 75.6 L'installation et la bascule (DM125)
 
-- Les unités systemd (le service de `aid-ci-statut` et l'unité modèle `aid-ci-job@`), et `docs/ci-locale.md` : l'installation pas à pas, sans nom d'hôte.
+- Les unités systemd (le service de `aid-ci-statut`, qui porte le superviseur et le publieur, et l'unité modèle `aid-ci-job@`, `Type=exec` et `RemainAfterExit=yes`). Les images sont construites une première fois à l'installation. Les dossiers de résultats publiés sont purgés après 30 jours, et `docs/ci-locale.md` : l'installation pas à pas, sans nom d'hôte.
 - Julien crée l'App, l'installe sur `aidboard` et copie la clé sur l'hôte.
 - Une première PR est jugée en parallèle par Actions et par la CI locale, pour comparer les résultats.
 - **Une tête volontairement cassée** (un test rouge, un lint rouge, un e2e rouge) est poussée sur une branche d'essai. La CI locale doit répondre ROUGE sur chaque job concerné avant d'être exigée. Un faux VERT est l'échec qui compte (lab, DM 117519).
