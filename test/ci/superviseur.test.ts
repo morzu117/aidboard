@@ -736,6 +736,55 @@ it(
 );
 
 it(
+  'rejuge au démarrage une tête dont les six résultats incluent une annulation',
+  async () => {
+    const dossier = join(config.resultats, sha);
+    await mkdir(dossier);
+    const stockes = JOBS.map(({ cle, nomCheck }): Resultat => ({
+      schema: 'aid-ci-resultat/1',
+      sha,
+      cle,
+      nomCheck,
+      conclusion: cle === premier.cle ? 'cancelled' : 'success',
+      raison: cle === premier.cle ? 'Jugement annulé' : 'Sortie 0',
+      debut: new Date(date).toISOString(),
+      fin: new Date(date).toISOString(),
+      invocation: invocationAvant,
+      journal: 'résultat déjà écrit',
+    }));
+    await Promise.all(
+      stockes.map((resultat) =>
+        writeFile(join(dossier, `${resultat.cle}.json`), JSON.stringify(resultat), { mode: 0o600 }),
+      ),
+    );
+    expect(await verifierTete(sha)).toEqual(stockes);
+
+    await scenario({ refs: refs(sha) });
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await vi.waitFor(
+        async () => {
+          expect((await appels()).find(({ verbe }) => verbe === 'start')?.unite).toBe(unite());
+          expect(await verifierTete(sha)).toMatchObject(
+            JOBS.map(() => ({ conclusion: 'success', invocation })),
+          );
+        },
+        { timeout: delaiObservation },
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+    verifierOrdre(
+      await appels(),
+      JOBS.map(({ cle }) => unite(sha, cle)),
+    );
+  },
+  delaiTest,
+);
+
+it(
   'reprend les résultats complets au démarrage et arrête proprement un jugement au signal',
   async () => {
     const dossier = join(config.resultats, sha);
