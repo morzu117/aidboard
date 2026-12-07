@@ -1,0 +1,655 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CODE_PANNE_HOTE, JOBS } from '../../ci/jobs.js';
+
+const sha = 'a'.repeat(40);
+const autreSha = 'b'.repeat(40);
+const depot = 'https://example.com/depot.git';
+const installation = resolve('ci');
+const seuilDisque = 16e9;
+const temoins = {
+  GH_TOKEN: 'jeton-fictif',
+  SSH_AUTH_SOCK: 'socket-fictive',
+  AID_HOME: 'aid-fictif',
+  HTTPS_PROXY: 'https://example.com/proxy-fictif',
+};
+const messageConteneur = 'sortie du conteneur fictif';
+
+interface Config {
+  depot: string;
+  travail: string;
+  installation: string;
+  chemin: string;
+  seuilDisque: number;
+  placeLibre: (dossier: string) => number;
+  delaiMinutes?: number;
+}
+
+interface Appel {
+  outil: 'git' | 'podman';
+  argv: string[];
+  env: Record<string, string>;
+  dossier: string;
+}
+
+interface Scenario {
+  cloneEnEchec?: boolean;
+  headDifferent?: boolean;
+  imageEnEchec?: boolean;
+  sortie?: number;
+  attendreArret?: boolean;
+  copieProtegee?: boolean;
+}
+
+const delaiTest = 15_000;
+
+function scriptFauxOutils(racine: string, gitSysteme: string): string {
+  const parametres = JSON.stringify({ racine, gitSysteme, sha, autreSha, messageConteneur });
+  return `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { basename, join, resolve } = require('node:path');
+const { racine, gitSysteme, sha, autreSha, messageConteneur } = ${parametres};
+const outil = basename(process.argv[1]);
+const argv = process.argv.slice(2);
+const dossier = process.cwd();
+fs.appendFileSync(join(racine, 'appels.jsonl'), JSON.stringify({
+  outil, argv, env: process.env, dossier,
+}) + '\\n');
+const scenario = JSON.parse(fs.readFileSync(join(racine, 'scenario.json'), 'utf8'));
+
+function gitReel(copie, ...args) {
+  const resultat = spawnSync(gitSysteme, ['-C', copie, ...args], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, HOME: racine, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
+  });
+  if (resultat.status !== 0) throw new Error(resultat.stderr || 'git local en échec');
+  return resultat.stdout.trim();
+}
+
+function valeurs(args, option) {
+  return args.flatMap((arg, i) => {
+    if (arg === option) return [args[i + 1]];
+    return arg.startsWith(option + '=') ? [arg.slice(option.length + 1)] : [];
+  });
+}
+
+if (outil === 'git') {
+  const copie = resolve(dossier, valeurs(argv, '-C').at(-1) || '.');
+  if (argv.includes('clone')) {
+    const destination = resolve(copie, argv.at(-1));
+    if (fs.existsSync(destination) && fs.readdirSync(destination).length) process.exit(2);
+    fs.mkdirSync(join(destination, 'ci'), { recursive: true });
+    fs.writeFileSync(join(destination, 'ci', 'seccomp.json'), '{"defaultAction":"SCMP_ACT_ALLOW"}');
+    fs.writeFileSync(join(destination, 'ci', 'Containerfile'), 'FROM example.com/image-fictive');
+    fs.writeFileSync(join(destination, 'ci', 'Containerfile.labo'), 'FROM example.com/labo-fictif');
+    fs.writeFileSync(join(destination, 'ci', 'jobs.ts'), 'export const JOBS = []');
+    if (scenario.cloneEnEchec) process.exit(1);
+    gitReel(destination, 'init', '-q');
+    gitReel(destination, 'add', '.');
+    gitReel(destination, '-c', 'user.name=CI fictive', '-c', 'user.email=ci@example.com',
+      'commit', '-qm', 'checkout fictif');
+    fs.writeFileSync(join(destination, '.git', 'sha-fictif'), gitReel(destination, 'rev-parse', 'HEAD'));
+    process.exit(0);
+  }
+  if (argv.includes('checkout') && argv.includes('--detach') && argv.at(-1) === sha) {
+    gitReel(copie, 'checkout', '--detach', fs.readFileSync(join(copie, '.git', 'sha-fictif'), 'utf8'));
+    process.exit(0);
+  }
+  if (argv.includes('rev-parse') && argv.includes('HEAD')) {
+    const tete = gitReel(copie, 'rev-parse', 'HEAD');
+    if (tete !== fs.readFileSync(join(copie, '.git', 'sha-fictif'), 'utf8')) process.exit(2);
+    console.log(scenario.headDifferent ? autreSha : sha);
+    process.exit(0);
+  }
+  process.exit(2);
+}
+
+const images = join(racine, 'images.json');
+const noms = fs.existsSync(images) ? JSON.parse(fs.readFileSync(images, 'utf8')) : [];
+const idImage = (nom) => createHash('sha256').update(nom).digest('hex');
+const [action, sousAction] = argv;
+const identifiant = 'f'.repeat(64);
+const conteneur = join(racine, 'conteneur.json');
+const arret = join(racine, 'arret');
+if (action === 'build' || (action === 'image' && sousAction === 'build')) {
+  if (scenario.imageEnEchec) process.exit(1);
+  const etiquettes = [...valeurs(argv, '--tag'), ...valeurs(argv, '-t')];
+  if (!etiquettes.length) process.exit(2);
+  fs.writeFileSync(images, JSON.stringify([...new Set([...noms, ...etiquettes])]));
+  console.log(idImage(etiquettes[0]));
+  process.exit(0);
+}
+if ((action === 'image' && sousAction === 'exists') || argv.includes('inspect')) {
+  const nom = noms.find((nom) => argv.some((arg) => [nom, idImage(nom), 'sha256:' + idImage(nom)].includes(arg)));
+  if (!nom) process.exit(1);
+  if (argv.includes('inspect')) {
+    const digest = 'sha256:' + idImage(nom);
+    const format = [...valeurs(argv, '--format'), ...valeurs(argv, '-f')][0];
+    console.log(format ? digest : JSON.stringify([{ Id: digest, Digest: digest, RepoTags: [nom] }]));
+  }
+  process.exit(0);
+}
+if (action === 'run') {
+  const volume = [...valeurs(argv, '--volume'), ...valeurs(argv, '-v')][0] || '';
+  const copie = volume.split(':')[0];
+  const nom = valeurs(argv, '--name')[0] || identifiant;
+  const cidfile = valeurs(argv, '--cidfile')[0];
+  if (cidfile) fs.writeFileSync(cidfile, identifiant);
+  fs.writeFileSync(conteneur, JSON.stringify({ copie, nom, identifiant }));
+  if (scenario.copieProtegee && copie && fs.existsSync(join(copie, '.git'))) {
+    const repertoire = join(copie, 'fichiers-du-conteneur');
+    fs.mkdirSync(repertoire);
+    fs.writeFileSync(join(repertoire, 'temoin'), 'fichier fictif');
+    fs.chmodSync(repertoire, 0o500);
+  }
+  console.log(messageConteneur);
+  function terminer(code) {
+    if (argv.includes('--rm') && fs.existsSync(conteneur)) fs.unlinkSync(conteneur);
+    process.exit(code);
+  }
+  if (scenario.attendreArret) {
+    const debut = Date.now();
+    setInterval(() => {
+      if (fs.existsSync(arret)) terminer(143);
+      if (Date.now() - debut > 8000) {
+        fs.writeFileSync(join(racine, 'expiration-factice'), '');
+        terminer(99);
+      }
+    }, 20);
+  } else {
+    terminer(scenario.sortie ?? 0);
+  }
+} else if (['stop', 'kill', 'rm'].includes(action)) {
+  if (!fs.existsSync(conteneur)) process.exit(1);
+  const { nom, identifiant } = JSON.parse(fs.readFileSync(conteneur, 'utf8'));
+  if (!argv.includes(nom) && !argv.includes(identifiant)) process.exit(2);
+  if (action === 'rm') fs.unlinkSync(conteneur);
+  else fs.writeFileSync(arret, '');
+} else if (action === 'unshare' && sousAction === 'rm') {
+  const copie = resolve(argv.at(-1));
+  if (copie === racine || !copie.startsWith(join(racine, 'travail') + '/')) process.exit(2);
+  const protege = join(copie, 'fichiers-du-conteneur');
+  if (fs.existsSync(protege)) fs.chmodSync(protege, 0o700);
+  fs.rmSync(copie, { recursive: true, force: true });
+} else {
+  process.exit(2);
+}
+`;
+}
+
+function valeurs(argv: string[], option: string): string[] {
+  return argv.flatMap((arg, index) => {
+    if (arg === option) return [argv[index + 1]!];
+    return arg.startsWith(option + '=') ? [arg.slice(option.length + 1)] : [];
+  });
+}
+
+function etiquetteImage(argv: string[]): string {
+  const [etiquette] = [...valeurs(argv, '--tag'), ...valeurs(argv, '-t')];
+  expect(etiquette).toBeTruthy();
+  return etiquette!;
+}
+
+function referencesImage(argv: string[]): string[] {
+  const etiquette = etiquetteImage(argv);
+  const id = createHash('sha256').update(etiquette).digest('hex');
+  return [etiquette, id, `sha256:${id}`];
+}
+
+function argumentsConstruction(appels: Appel[]): string[][] {
+  return appels
+    .filter(({ outil, argv }) => outil === 'podman' && argv.slice(0, 2).includes('build'))
+    .map(({ argv }) => argv);
+}
+
+describe('lanceur de CI locale (75.3b)', () => {
+  let lancer: (instance: string, config: Config) => Promise<number>;
+  let racine = '';
+  let config: Config;
+  const cheminInitial = process.env.PATH ?? '';
+
+  beforeAll(async () => {
+    // Le module est livré par le développement qui suit cette acceptation.
+    const moduleLanceur = '../../ci/lanceur.ts';
+    ({ lancer } = await import(moduleLanceur));
+  }, delaiTest);
+
+  beforeEach(async () => {
+    racine = await mkdtemp(join(tmpdir(), 'aid-ci-lanceur-'));
+    const outils = join(racine, 'outils');
+    const travail = join(racine, 'travail');
+    await Promise.all([mkdir(travail), mkdir(outils)]);
+    const gitSysteme = execFileSync('sh', ['-c', 'command -v git'], {
+      encoding: 'utf8',
+      env: { PATH: cheminInitial },
+      timeout: 2000,
+    }).trim();
+    const script = scriptFauxOutils(racine, gitSysteme);
+    await Promise.all(
+      ['git', 'podman'].map((outil) => writeFile(join(outils, outil), script, { mode: 0o700 })),
+    );
+    config = {
+      depot,
+      travail,
+      installation,
+      // Le PATH isolé ne permet aucun repli sur le vrai Podman.
+      chemin: outils,
+      seuilDisque,
+      placeLibre: () => seuilDisque,
+    };
+    await scenariser({});
+    vi.stubEnv('PATH', config.chemin);
+    for (const [nom, valeur] of Object.entries(temoins)) vi.stubEnv(nom, valeur);
+  }, delaiTest);
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    if (!racine) return;
+    // Répare le témoin de permissions même si le lanceur oublie son repli.
+    const travail = join(racine, 'travail');
+    for (const copie of await readdir(travail).catch(() => [])) {
+      await chmod(join(travail, copie, 'fichiers-du-conteneur'), 0o700).catch(() => {});
+    }
+    await rm(racine, { recursive: true, force: true });
+    racine = '';
+  }, delaiTest);
+
+  function scenariser(scenario: Scenario): Promise<void> {
+    return writeFile(join(racine, 'scenario.json'), JSON.stringify(scenario));
+  }
+
+  async function historique(): Promise<Appel[]> {
+    const contenu = await readFile(join(racine, 'appels.jsonl'), 'utf8').catch(
+      (erreur: unknown) => {
+        if ((erreur as NodeJS.ErrnoException).code === 'ENOENT') return '';
+        throw erreur;
+      },
+    );
+    return contenu
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((ligne) => JSON.parse(ligne) as Appel);
+  }
+
+  async function executer(cle = 'gate-22'): Promise<number> {
+    const code = await lancer(`${sha}-${cle}`, config);
+    for (const { env } of await historique()) {
+      for (const nom of Object.keys(temoins)) expect(Object.hasOwn(env, nom), nom).toBe(false);
+    }
+    return code;
+  }
+
+  function executerAvecSortie(cle: string, octetsLibres = seuilDisque) {
+    // Un processus distinct capture autant console.log que le descripteur hérité par Podman.
+    const script = `
+      import { createServer } from 'vite';
+      const [instance, contenu, octetsLibres] = process.argv.slice(1);
+      const serveur = await createServer({ configFile: false, logLevel: 'silent',
+        server: { middlewareMode: true, watch: null, ws: false } });
+      try {
+        const { lancer } = await serveur.ssrLoadModule('/ci/lanceur.ts');
+        const config = JSON.parse(contenu);
+        const placeLibre = (dossier) => {
+          if (dossier !== config.travail) throw new Error('Mauvais dossier pour la garde disque');
+          return Number(octetsLibres);
+        };
+        process.exitCode = await lancer(instance, { ...config, placeLibre });
+      } finally {
+        await serveur.close();
+      }
+    `;
+    const execution = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        script,
+        `${sha}-${cle}`,
+        JSON.stringify(config),
+        String(octetsLibres),
+      ],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    expect(execution.error).toBeUndefined();
+    return execution;
+  }
+
+  async function verifierNettoyage(): Promise<void> {
+    expect(await readdir(config.travail)).toEqual([]);
+    expect(await readdir(racine)).not.toContain('conteneur.json');
+  }
+
+  it.each(['invalide', `${sha}-inconnu`, `${sha}-gate-22 gate-24`])(
+    'refuse l’instance %s avant tout appel externe',
+    async (instance) => {
+      expect(await lancer(instance, config)).toBe(CODE_PANNE_HOTE);
+      expect(await historique()).toHaveLength(0);
+    },
+    delaiTest,
+  );
+
+  it(
+    'signale le manque de place disque avant le clone',
+    async () => {
+      const execution = executerAvecSortie('gate-22', seuilDisque - 1);
+      expect(execution.status).toBe(CODE_PANNE_HOTE);
+      expect(execution.stdout).toMatch(/place disque/i);
+      expect(await historique()).toHaveLength(0);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it(
+    'clone dans une copie neuve et vérifie HEAD après le checkout détaché',
+    async () => {
+      expect(await executer()).toBe(0);
+      expect(await executer()).toBe(0);
+      const appels = await historique();
+      const git = appels.filter(({ outil }) => outil === 'git');
+      const copies = git
+        .filter(({ argv }) => argv.includes('clone'))
+        .map(({ argv, dossier }) => {
+          expect(argv).toContain(depot);
+          const copie = resolve(dossier, argv.at(-1)!);
+          expect(copie.startsWith(config.travail + '/')).toBe(true);
+          return copie;
+        });
+      expect(copies).toHaveLength(2);
+      expect(new Set(copies).size).toBe(2);
+      for (const copie of copies) {
+        const dansCopie = git.filter(
+          ({ argv, dossier }) => resolve(dossier, valeurs(argv, '-C').at(-1) ?? '.') === copie,
+        );
+        const checkout = dansCopie.findIndex(({ argv }) => argv.includes('checkout'));
+        const controle = dansCopie.findIndex(
+          ({ argv }) => argv.includes('rev-parse') && argv.includes('HEAD'),
+        );
+        expect(checkout).toBeGreaterThanOrEqual(0);
+        expect(dansCopie[checkout]?.argv).toEqual(expect.arrayContaining(['--detach', sha]));
+        expect(controle).toBeGreaterThan(checkout);
+        const clone = appels.findIndex(
+          ({ argv, dossier }) => argv.includes('clone') && resolve(dossier, argv.at(-1)!) === copie,
+        );
+        const run = appels.findIndex(
+          ({ argv }) =>
+            argv[0] === 'run' &&
+            valeurs(argv, '--volume').some((volume) => volume.startsWith(copie + ':')),
+        );
+        expect(appels.indexOf(dansCopie[checkout]!)).toBeGreaterThan(clone);
+        expect(run).toBeGreaterThan(appels.indexOf(dansCopie[controle]!));
+      }
+      for (const { env } of git) {
+        expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+        expect(env.GIT_CONFIG_NOSYSTEM === '1' || env.GIT_CONFIG_SYSTEM === '/dev/null').toBe(true);
+        expect(
+          env.GIT_CONFIG_GLOBAL === '/dev/null' ||
+            (env.HOME !== process.env.HOME &&
+              env.XDG_CONFIG_HOME !==
+                (process.env.XDG_CONFIG_HOME ?? join(process.env.HOME ?? '', '.config'))),
+        ).toBe(true);
+      }
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it.each([
+    ['clone en échec', { cloneEnEchec: true }],
+    ['HEAD différent', { headDifferent: true }],
+    ['construction en échec', { imageEnEchec: true }],
+  ] as const)(
+    'rend 86 et nettoie si %s',
+    async (_cas, scenario) => {
+      await scenariser(scenario);
+      expect(await executer()).toBe(CODE_PANNE_HOTE);
+      const appels = await historique();
+      expect(appels.some(({ outil, argv }) => outil === 'podman' && argv[0] === 'run')).toBe(false);
+      if ('cloneEnEchec' in scenario)
+        expect(appels.some(({ argv }) => argv.includes('clone'))).toBe(true);
+      if ('headDifferent' in scenario)
+        expect(appels.some(({ argv }) => argv.includes('rev-parse') && argv.includes('HEAD'))).toBe(
+          true,
+        );
+      if ('imageEnEchec' in scenario) expect(argumentsConstruction(appels)).toHaveLength(1);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it(
+    'réutilise l’image du même Containerfile installé lors du job suivant',
+    async () => {
+      expect(await executer()).toBe(0);
+      expect(await executer()).toBe(0);
+      const appels = await historique();
+      expect(argumentsConstruction(appels)).toHaveLength(1);
+      expect(
+        appels.filter(({ outil, argv }) => outil === 'podman' && argv[0] === 'run'),
+      ).toHaveLength(2);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it(
+    'reconstruit l’image si le Containerfile installé change',
+    async () => {
+      config.installation = join(racine, 'installation');
+      await cp(installation, config.installation, { recursive: true });
+      expect(await executer()).toBe(0);
+      const fichier = join(config.installation, 'Containerfile');
+      await writeFile(fichier, '\n# variation fictive du fichier installé\n', { flag: 'a' });
+      expect(await executer()).toBe(0);
+      const constructions = argumentsConstruction(await historique());
+      expect(constructions).toHaveLength(2);
+      const etiquettes = constructions.map(etiquetteImage);
+      expect(new Set(etiquettes).size).toBe(2);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it.each(JOBS)(
+    'construit et exécute $cle avec la configuration installée',
+    async (job) => {
+      expect(await executer(job.cle)).toBe(0);
+      const appels = await historique();
+      const constructions = argumentsConstruction(appels);
+      const fichierConstruit = (argv: string[]) => [
+        ...valeurs(argv, '--file'),
+        ...valeurs(argv, '-f'),
+      ];
+      const argumentsImage = (argv: string[]) => valeurs(argv, '--build-arg');
+
+      expect(constructions).toHaveLength(job.image === 'labo' ? 2 : 1);
+      const base = constructions[0]!;
+      expect(fichierConstruit(base)).toEqual([join(installation, 'Containerfile')]);
+      const version = job.image === 'node24' ? '24' : '22';
+      const versionExplicite = argumentsImage(base).filter((arg) =>
+        arg.startsWith('NODE_VERSION='),
+      );
+      if (version === '24' || versionExplicite.length) {
+        expect(versionExplicite).toEqual([`NODE_VERSION=${version}`]);
+      }
+
+      const construction = constructions.at(-1)!;
+      if (job.image === 'labo') {
+        expect(fichierConstruit(construction)).toEqual([join(installation, 'Containerfile.labo')]);
+        const imageBase = argumentsImage(construction)
+          .find((argument) => argument.startsWith('IMAGE_NODE22='))
+          ?.slice('IMAGE_NODE22='.length);
+        expect(referencesImage(base)).toContain(imageBase);
+        expect(
+          resolve(appels.find(({ argv }) => argv === construction)!.dossier, construction.at(-1)!),
+        ).toBe(installation);
+      }
+
+      const executions = appels.filter(
+        ({ outil, argv }) => outil === 'podman' && argv[0] === 'run',
+      );
+      expect(executions).toHaveLength(1);
+      const { argv } = executions[0]!;
+      expect(argv).toContain('--pull=never');
+      expect(valeurs(argv, '--user')).toEqual([`${job.uidInterne}:${job.uidInterne}`]);
+      expect(valeurs(argv, '--userns')).toEqual([
+        job.uidInterne === 0 ? 'host' : 'keep-id:uid=1000,gid=1000',
+      ]);
+      expect(valeurs(argv, '--device').map((device) => device.split(':')[0])).toEqual(
+        job.tun ? ['/dev/net/tun'] : [],
+      );
+      expect(valeurs(argv, '--security-opt').sort()).toEqual(
+        job.palier === 'proc'
+          ? [`seccomp=${join(installation, 'seccomp.json')}`, 'unmask=/proc/*'].sort()
+          : [],
+      );
+      const clone = appels.find(({ outil, argv }) => outil === 'git' && argv.includes('clone'))!;
+      const copie = resolve(clone.dossier, clone.argv.at(-1)!);
+      expect(valeurs(argv, '-v')).toEqual([]);
+      expect(valeurs(argv, '--volume')).toHaveLength(1);
+      expect(valeurs(argv, '--volume')[0]?.split(':').slice(0, 2)).toEqual([copie, '/src']);
+      expect(valeurs(argv, '--workdir')).toEqual(['/src']);
+
+      const references = referencesImage(construction);
+      const positionImage = argv.findIndex((argument) => references.includes(argument));
+      expect(positionImage).toBeGreaterThan(0);
+      const options = argv.slice(1, positionImage);
+      expect(
+        options.filter(
+          (arg) =>
+            /^(?:--privileged|--cap-add|--mount|--env-host|--env-file|--volumes-from)(?:=|$)/.test(
+              arg,
+            ) || /seccomp=unconfined|(?:podman|docker)\.sock/.test(arg),
+        ),
+      ).toEqual([]);
+      expect(valeurs(options, '-e')).toEqual([]);
+      const env = valeurs(options, '--env');
+      for (const variable of env) expect(variable).toMatch(/^[A-Z][A-Z_0-9]*=.+$/);
+      const variables = Object.fromEntries(
+        env.map((variable) => {
+          const separateur = variable.indexOf('=');
+          return [variable.slice(0, separateur), variable.slice(separateur + 1)];
+        }),
+      );
+      expect(Object.keys(variables)).toHaveLength(env.length);
+      expect(variables).toMatchObject({
+        ...job.env,
+        CI: 'true',
+        HOME: job.uidInterne === 0 ? '/root' : '/home/node',
+        RUNNER_TEMP: expect.stringMatching(/^\/.+/),
+      });
+      for (const nom of Object.keys(variables)) {
+        expect([
+          'CI',
+          'HOME',
+          'RUNNER_TEMP',
+          'NO_COLOR',
+          'DEBIAN_FRONTEND',
+          'GITHUB_PATH',
+          ...Object.keys(job.env),
+        ]).toContain(nom);
+      }
+
+      const commande = argv.slice(positionImage + 1);
+      const entree = valeurs(options, '--entrypoint')[0];
+      const [shell, ...argumentsShell] = entree ? [entree, ...commande] : commande;
+      expect(shell?.split('/').at(-1)).toBe('bash');
+      expect(argumentsShell.slice(0, 4)).toEqual(['-euo', 'pipefail', '-c', expect.any(String)]);
+      expect(argumentsShell).toHaveLength(4);
+      expect(
+        argumentsShell[3]
+          ?.trim()
+          .split(/\s*&&\s*|\r?\n/)
+          .map((etape) => etape.trim()),
+      ).toEqual(job.etapes);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it.each([
+    [0, 0],
+    [3, 3],
+    [86, 86],
+    [125, CODE_PANNE_HOTE],
+  ])(
+    'traduit la sortie %i en %i et nettoie le conteneur et la copie',
+    async (codePodman, codeAttendu) => {
+      await scenariser({ sortie: codePodman });
+      expect(await executer()).toBe(codeAttendu);
+      expect(
+        (await historique()).some(({ outil, argv }) => outil === 'podman' && argv[0] === 'run'),
+      ).toBe(true);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it(
+    'arrête le conteneur au délai, rend 124 et nettoie',
+    async () => {
+      config.delaiMinutes = 0.02;
+      await scenariser({ attendreArret: true });
+      expect(await executer()).toBe(124);
+      expect(await readdir(racine)).not.toContain('expiration-factice');
+      const appels = await historique();
+      const run = appels.findIndex(({ outil, argv }) => outil === 'podman' && argv[0] === 'run');
+      expect(run).toBeGreaterThanOrEqual(0);
+      expect(
+        appels.findIndex(
+          ({ outil, argv }) => outil === 'podman' && ['stop', 'kill'].includes(argv[0]!),
+        ),
+      ).toBeGreaterThan(run);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it.skipIf(process.getuid?.() === 0)(
+    'retire une copie protégée avec podman unshare rm',
+    async () => {
+      await scenariser({ copieProtegee: true });
+      expect(await executer()).toBe(0);
+      const appels = await historique();
+      const run = appels.findIndex(({ outil, argv }) => outil === 'podman' && argv[0] === 'run');
+      expect(run).toBeGreaterThanOrEqual(0);
+      const copie = valeurs(appels[run]!.argv, '--volume')[0]?.split(':')[0];
+      const repli = appels.findIndex(
+        ({ outil, argv }) =>
+          outil === 'podman' && argv[0] === 'unshare' && argv[1] === 'rm' && argv.at(-1) === copie,
+      );
+      expect(repli).toBeGreaterThan(run);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it(
+    'écrit le SHA, le job, l’image et la commande avant la sortie du conteneur',
+    async () => {
+      const execution = executerAvecSortie('gate-22');
+      expect(execution.status).toBe(0);
+      const position = execution.stdout.indexOf(messageConteneur);
+      expect(position).toBeGreaterThan(0);
+      const entete = execution.stdout.slice(0, position);
+      const [construction] = argumentsConstruction(await historique());
+      expect(construction).toBeDefined();
+      expect(entete).toContain(sha);
+      expect(entete).toContain('gate-22');
+      expect(referencesImage(construction!).some((reference) => entete.includes(reference))).toBe(
+        true,
+      );
+      for (const etape of JOBS.find(({ cle }) => cle === 'gate-22')!.etapes)
+        expect(entete).toContain(etape);
+    },
+    delaiTest,
+  );
+});
