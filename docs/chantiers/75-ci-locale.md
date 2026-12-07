@@ -2,12 +2,12 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 7 décembre 2026.** Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
+| État | **Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
 | Emplacement final | `docs/chantiers/75-ci-locale.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 74. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. L'installation sur l'hôte et les réglages GitHub sont des gestes d'administration, décrits en §4. |
 | Dépend de | 64 (la CI une fois par PR), 65 (l'isolation), 71 (le merge sur preuves), tous mergés. |
-| Validation | Le gate à chaque point. Pour finir, une vraie PR jugée par la CI locale, puis la bascule. Merge avec la CI verte (Julien, 7 décembre). Le lab relit le plan et les conditions de confiance (DM124 à DM126). |
+| Validation | Le gate à chaque point. Pour finir, une vraie PR jugée par la CI locale, puis la bascule. Merge avec la CI verte (Julien, 7 décembre). Le lab relit le plan et les conditions de confiance (DM123 à DM126, DM129). |
 
 ## 1. Pourquoi
 
@@ -35,19 +35,22 @@ Le relevé du code (7 décembre) :
 
 ## 3. Décisions
 
-### DM123. L'hôte de CI et ses deux comptes
+### DM123. L'hôte de CI et ses trois rôles
 
 - L'hôte de CI est la machine où tournent déjà les agents Codex de cell-gestion (Julien, §5). Son nom n'entre jamais dans le dépôt.
-- Deux comptes Unix dédiés, aucun des deux n'étant celui des agents :
-  - `aid-ci` exécute les jobs. Il ne détient **aucun** secret. Il lance les conteneurs avec Podman sans privilèges (rootless).
-  - `aid-ci-statut` détient seul la clé privée de l'identité GitHub (DM124) et publie les résultats. Il n'exécute jamais le code d'une PR.
-- Les deux communiquent par un dossier de résultats : `aid-ci` y écrit, `aid-ci-statut` lit, et aucun n'a accès au dossier personnel de l'autre. Un résultat se lit comme une donnée validée par schéma, jamais comme une commande.
-- Les agents Codex et le daemon n'ont accès à aucun des deux comptes (lab, DM 117517, b).
+- **Ce qu'on protège, c'est l'intégrité du verdict, pas seulement le secret** (lab, DM 117519). Le code d'une PR peut s'évader de son conteneur. Il ne doit alors rien pouvoir écrire qui devienne un succès.
+- Trois rôles, aucun n'étant le compte des agents :
+  - **`aid-ci` exécute.** Ses conteneurs Podman rootless font tourner le code de la PR. Il ne détient aucun secret, et il n'écrit **jamais** de résultat.
+  - **root lance, par une unité modèle.** `aid-ci-job@.service` appartient à root et se lance avec `User=aid-ci`. Une évasion ne donne que `aid-ci`, qui ne peut modifier ni l'unité, ni le lanceur, ni le runner.
+  - **`aid-ci-statut` observe et publie.** Il découvre les têtes, démarre les jobs par l'unité modèle, lit leur code de sortie par systemd (`ExecMainStatus`, et non un fichier écrit par le job), écrit le résultat dans un dossier où `aid-ci` ne peut pas écrire, puis publie. Il détient seul la clé de l'App (DM124), et n'exécute jamais le code d'une PR.
+- Le runner et le lanceur sont installés dans un dossier qui appartient à root. `aid-ci` peut le lire, jamais l'écrire.
+- `aid-ci-statut` a seulement le droit de démarrer et d'arrêter `aid-ci-job@*.service`, par une règle polkit ou sudoers limitée à ces unités.
+- Les agents Codex, le daemon et le compte `debian` n'ont accès à aucun de ces rôles. Après l'installation, le compte `debian` perd son sudo sans mot de passe (DM129) : sans cela, un agent pourrait passer root, et la séparation ne protégerait rien (lab, DM 117519).
 
 ### DM124. L'identité qui publie
 
 - Une GitHub App dédiée, installée sur le seul dépôt `aidboard`, avec la seule permission **Checks : écriture**, en plus de la lecture des métadonnées, imposée par GitHub. Elle n'a ni `contents`, ni `pull_requests`, ni droit de merge.
-- On publie des **check runs**, pas des statuts de commit. Le lab proposait un statut (DM 117517). Le check run donne la même garantie, avec deux avantages : le ruleset sait fixer l'App source d'un check requis, et la sortie du check run porte le journal lui-même (DM126). Il n'y a donc aucune page à héberger. Ce choix est soumis au lab.
+- On publie des **check runs**, pas des statuts de commit. Le lab proposait un statut (DM 117517). Le check run donne la même garantie, avec deux avantages : le ruleset sait fixer l'App source d'un check requis, et la sortie du check run porte le journal lui-même (DM126). Seule une GitHub App peut créer un check run : un jeton personnel ne peut pas en forger un (lab, DM 117519). Il n'y a donc aucune page à héberger. Le lab est d'accord (DM 117519).
 - Un check run est toujours posé sur le SHA exact de 40 caractères, jamais sur une branche (lab, a).
 - Les noms restent ceux d'aujourd'hui : `gate (node 22)`, `gate (node 24)`, `isolation`, `labo serveur`, `e2e`, `contrat-cli`. Le mergeur, les scripts de cell-gestion et l'habitude de lecture ne changent pas.
 - La clé privée est créée par Julien sur GitHub et copiée par lui sur l'hôte, dans le dossier de `aid-ci-statut` (mode 600). Elle ne transite jamais par le mesh, un fil de discussion, le dépôt ni un agent.
@@ -64,8 +67,8 @@ Le relevé du code (7 décembre) :
 - **Une tête à la fois.** La dernière tête de chaque PR passe dans une file. Une tête déjà jugée ne repasse pas. Si une PR reçoit une tête neuve pendant son jugement, celui en cours est annulé et ses checks sont clos comme `cancelled`, comme le fait `concurrency` aujourd'hui.
 - **Checkout propre.** Un clone neuf dans un dossier jetable, `git checkout --detach <SHA>`, puis vérification que `HEAD` vaut exactement ce SHA. Le merge local avec la base n'est pas fait : GitHub juge la tête de PR, et le mode strict garantit qu'elle contient `main`.
 - **Conteneur jetable.** Chaque job tourne dans un conteneur Podman neuf, à partir d'une image construite depuis `ci/Containerfile` dans le dépôt (Node 22 ou 24, outils de compilation, bubblewrap, dépendances de Chromium). Le conteneur ne monte que le checkout, sans aucun secret et sans le dossier de résultats. Il est détruit à la fin.
-- **Les jobs** reprennent exactement les commandes de `ci.yml`. Le labo serveur a besoin d'un Docker : il reçoit la socket Podman de `aid-ci`, qui ne détient aucun secret. Le contrat CLI garde l'accès réseau pour installer les CLI aux versions figées. Ce que chaque job exige du conteneur (bwrap imbriqué, socket) est mesuré en 75.2 avant d'être écrit.
-- **Le journal** est la sortie du check run (lab, d) : la tête, le digest de l'image, la commande, le code de sortie, la durée, puis la fin du journal du job, bornée à la taille admise par GitHub. Les secrets n'y entrent pas, puisque le conteneur n'en a pas. Le texte passe quand même par le masquage de `src/shared/nettoyage.ts`.
+- **Les jobs** reprennent exactement les commandes de `ci.yml`. Le contrat CLI garde l'accès réseau, pour installer les CLI à leurs versions figées. **Le labo serveur ne reçoit jamais la socket de l'hôte** (lab, DM 117519). Il a besoin d'un Docker : il reçoit un moteur Podman imbriqué et jetable, dans son propre conteneur, détruit avec lui. Ce que chaque job exige du conteneur (bwrap imbriqué, moteur imbriqué) est mesuré en 75.2 avant d'être écrit. Si le moteur imbriqué ne tient pas, `labo serveur` sort de la CI locale et des checks requis jusqu'à ce qu'il soit réglé, et le plan le dit.
+- **Le journal** est la sortie du check run (lab, d) : la tête, le digest de l'image, la commande, le code de sortie, la durée, puis la fin du journal du job, bornée à la taille admise par GitHub (65 535 caractères), donc seulement sa fin. Les secrets n'y entrent pas, puisque le conteneur n'en a pas. Le texte passe quand même par le masquage de `src/shared/nettoyage.ts`.
 - **Concurrence.** Les jobs d'une tête tournent au plus deux à la fois, pour laisser le processeur aux agents. Ce nombre est un réglage.
 - **Panne.** Un job qui ne peut pas conclure (image absente, Podman en panne, délai dépassé) clôt son check avec `failure` et la raison dans le journal, jamais `success`. Le runner ne pose jamais `neutral` ni `skipped`, que le mergeur traite déjà comme faux (71, condition 10).
 
@@ -80,6 +83,13 @@ Le relevé du code (7 décembre) :
 - Le hook `pre-push` du 64 et le gate de cell-gestion avant chaque poussée.
 - `release.yml` et `app.yml`.
 
+### DM129. Plus de sudo sans mot de passe pour le compte des agents
+
+- Le compte `debian` de l'hôte, celui des agents Codex et de cell-gestion, a aujourd'hui `sudo` sans mot de passe (relevé le 7 décembre). Un agent peut donc devenir root et lire la clé de l'App.
+- Julien a choisi (§5) : cell-gestion installe d'abord Podman, les comptes et les unités avec le sudo actuel. **Ensuite**, Julien retire le `NOPASSWD` et pose un mot de passe qu'il est seul à connaître. Les agents et cell-gestion ne peuvent plus passer root. Un geste d'administration futur demandera à Julien de taper ce mot de passe.
+- La clé de l'App n'est copiée sur l'hôte qu'**après** ce retrait.
+- On vérifie aussi qu'aucun compte d'agent n'est dans `docker`, `lxd` ou un autre groupe qui donne root (lab, DM 117519). Ce relevé est consigné dans `docs/ci-locale.md`.
+
 ## 4. Points
 
 ### 75.1 Le plan
@@ -88,7 +98,7 @@ Ce document, relu par le lab.
 
 ### 75.2 La faisabilité, mesurée (DM126)
 
-Après l'installation de Podman et des deux comptes (gestes d'administration, §4 bis), un agent Codex fait tourner chacun des six jobs dans un conteneur rootless de `aid-ci`, sur la tête de `main`, et mesure : réussite, durée, ce que le job exige (bwrap imbriqué, socket Podman, réseau). Aucun code n'entre dans le dépôt. Le rapport fixe le `Containerfile` et les options de lancement de chaque job. Si un job ne tourne pas en rootless, le plan est révisé avant 75.3.
+Après l'installation de Podman et des comptes (gestes d'administration, §4 bis), un agent Codex fait tourner chacun des six jobs dans un conteneur rootless de `aid-ci`, sur la tête de `main`, et mesure : réussite, durée, ce que le job exige (bwrap imbriqué, socket Podman, réseau). Aucun code n'entre dans le dépôt. Le rapport fixe le `Containerfile` et les options de lancement de chaque job. Si un job ne tourne pas en rootless, le plan est révisé avant 75.3.
 
 ### 75.3 Le runner (DM126)
 
@@ -104,14 +114,15 @@ La condition sur l'App source, testée sur les faits du mergeur.
 
 ### 75.6 L'installation et la bascule (DM125)
 
-- Les unités systemd des deux comptes, et `docs/ci-locale.md` : l'installation pas à pas, sans nom d'hôte.
+- Les unités systemd (le service de `aid-ci-statut` et l'unité modèle `aid-ci-job@`), et `docs/ci-locale.md` : l'installation pas à pas, sans nom d'hôte.
 - Julien crée l'App, l'installe sur `aidboard` et copie la clé sur l'hôte.
 - Une première PR est jugée en parallèle par Actions et par la CI locale, pour comparer les résultats.
+- **Une tête volontairement cassée** (un test rouge, un lint rouge, un e2e rouge) est poussée sur une branche d'essai. La CI locale doit répondre ROUGE sur chaque job concerné avant d'être exigée. Un faux VERT est l'échec qui compte (lab, DM 117519).
 - Julien règle le ruleset (DM125). La PR qui retire `ci.yml` est la première jugée par la seule CI locale.
 
 ### 4 bis. Gestes d'administration sur l'hôte
 
-Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podman, créer `aid-ci` et `aid-ci-statut`, activer `loginctl enable-linger` pour leurs services. Ils sont notés dans `docs/ci-locale.md`, sans nom d'hôte.
+Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podman, créer `aid-ci` et `aid-ci-statut`, installer le runner et l'unité modèle dans un dossier de root, activer `loginctl enable-linger` pour `aid-ci`, poser la règle qui permet à `aid-ci-statut` de démarrer les seules unités `aid-ci-job@`. Puis Julien retire le sudo sans mot de passe du compte des agents (DM129), et seulement ensuite copie la clé de l'App. Ils sont notés dans `docs/ci-locale.md`, sans nom d'hôte.
 
 ## 5. Réponses de Julien (7 décembre)
 
@@ -120,9 +131,12 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 3. L'hôte de CI est la machine des agents, sous un compte dédié. Il faut y installer Podman (ou Docker).
 4. La bascule est directe : dès que la CI locale marche, le ruleset l'exige et Actions est coupé.
 5. Merge avec la CI verte, sans demander à chaque fois.
+6. Le sudo sans mot de passe du compte des agents est retiré après l'installation, et remplacé par un mot de passe connu de Julien seul (DM129).
 
 ## 6. Pièges
 
+- **Ne jamais laisser celui qui exécute écrire le verdict.** Le code de sortie se lit par systemd, et le résultat s'écrit là où `aid-ci` ne peut pas écrire.
+- **Ne jamais copier la clé avant le retrait du sudo sans mot de passe.**
 - **Ne jamais exécuter le code d'une PR là où vit une clé.** Le compte qui exécute n'a aucun secret, et le compte qui publie n'exécute rien.
 - **Ne jamais juger une tête qui n'est pas celle d'une branche du dépôt.** Les PR de fork ne passent pas.
 - **Ne jamais publier un succès qu'on n'a pas mesuré.** Une panne vaut `failure`, avec sa raison.
@@ -136,4 +150,6 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 - Une PR est jugée par la CI locale, sur sa tête exacte, avec les six checks publiés par l'App et leur journal.
 - Le ruleset exige ces six checks et fixe leur source à l'App.
 - `ci.yml` est retiré, et la boucle fusionne une PR jugée par la seule CI locale.
+- Une tête cassée a été jugée ROUGE avant la bascule.
+- Le compte des agents n'a plus de sudo sans mot de passe.
 - Le lab a relu les conditions de confiance.
