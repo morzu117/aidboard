@@ -68,7 +68,7 @@ test.each([
   expect(screen.getByTestId('boucle-merge-sous-etat').textContent).toMatch(libelle);
 });
 
-test('présente chacune des quatorze conditions avec son état', async () => {
+test('présente chacune des quinze conditions avec son état', async () => {
   await ouvrir({
     ...enCours('ci'),
     conditions: conditions.map((condition) => {
@@ -78,7 +78,7 @@ test('présente chacune des quatorze conditions avec son état', async () => {
     }),
   });
   const liste = within(screen.getByRole('list', { name: /conditions du merge/i }));
-  expect(liste.getAllByRole('listitem')).toHaveLength(14);
+  expect(liste.getAllByRole('listitem')).toHaveLength(15);
   const libelles = conditions.map(({ nom }) => {
     const ligne = liste.getByTestId(`boucle-condition-${nom}`);
     expect(ligne.getAttribute('role') ?? ligne.tagName.toLowerCase()).toMatch(/^(listitem|li)$/);
@@ -88,7 +88,7 @@ test('présente chacune des quatorze conditions avec son état', async () => {
     expect(libelle).toMatch(/\p{L}/u);
     return libelle;
   });
-  expect(new Set(libelles).size).toBe(14);
+  expect(new Set(libelles).size).toBe(15);
 });
 
 test('décompte le temps restant avant le merge et garde Arrêter actif', async () => {
