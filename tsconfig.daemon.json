@@ -11,6 +11,7 @@
     "src/daemon",
     "src/cli",
     "src/shared",
+    "ci",
     "test/**/*.ts",
     "tsup.config.ts",
     "vitest.config.ts",

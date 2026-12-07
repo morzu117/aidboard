@@ -10,7 +10,7 @@ const PRIVATE_KEY =
   /-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----[\s\S]*?(-----END ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----|$)/g;
 
 /** `schéma://userinfo@` : jusqu'au dernier `@` avant l'hôte, un mot de passe peut en contenir un. */
-const USERINFO = /([a-z][a-z0-9+.-]*:\/\/)([^\s/]+)@/gi;
+const USERINFO = /([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/]+)@/gi;
 
 /**
  * Jetons à préfixe connu : le préfixe reste (il dit de quoi il s'agit), le reste disparaît. Une longueur minimale
