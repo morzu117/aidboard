@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
+| État | **Révision 3, 7 décembre 2026 : la mesure 75.2 est faite. Les six jobs passent sous `aid-ci`, code sous test hors root, avec un seul palier d'options (DM130). Un job à la fois, au lieu de deux (DM130 révise DM126).** Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
 | Emplacement final | `docs/chantiers/75-ci-locale.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 74. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. L'installation sur l'hôte et les réglages GitHub sont des gestes d'administration, décrits en §4. |
@@ -72,7 +72,7 @@ Le relevé du code (7 décembre) :
 - **Conteneur jetable.** Chaque job tourne dans un conteneur Podman neuf, à partir d'une image construite depuis `ci/Containerfile` dans le dépôt (Node 22 ou 24, outils de compilation, bubblewrap, dépendances de Chromium). Le conteneur ne monte que le checkout, sans aucun secret et sans le dossier de résultats. Il est détruit à la fin.
 - **Les jobs** reprennent exactement les commandes de `ci.yml`. Le contrat CLI garde l'accès réseau, pour installer les CLI à leurs versions figées. **Le labo serveur ne reçoit jamais la socket de l'hôte** (lab, DM 117519). Il a besoin d'un Docker : il reçoit un moteur Podman imbriqué et jetable, dans son propre conteneur, détruit avec lui. Ce que chaque job exige du conteneur (bwrap imbriqué, moteur imbriqué) est mesuré en 75.2 avant d'être écrit. Si le moteur imbriqué ne tient pas, `labo serveur` sort de la CI locale et des checks requis jusqu'à ce qu'il soit réglé, et le plan le dit.
 - **Le journal** est la sortie du check run (lab, d) : la tête, le digest de l'image, la commande, le code de sortie, la durée, puis la fin du journal du job, bornée à la taille admise par GitHub (65 535 caractères), donc seulement sa fin. Les secrets n'y entrent pas, puisque le conteneur n'en a pas. Le texte passe quand même par le masquage de `src/shared/nettoyage.ts`.
-- **Concurrence.** Les jobs d'une tête tournent au plus deux à la fois, pour laisser le processeur aux agents. Ce nombre est un réglage.
+- **Concurrence.** Les jobs tournent **un à la fois** (DM130, mesuré en 75.2). Ce nombre est un réglage.
 - **Panne.** Un job qui ne peut pas conclure (image absente, Podman en panne, délai dépassé) clôt son check avec `failure` et la raison dans le journal, jamais `success`. Le runner ne pose jamais `neutral` ni `skipped`, que le mergeur traite déjà comme faux (71, condition 10).
 
 ### DM127. Le mergeur ne change pas
@@ -99,6 +99,23 @@ Le relevé du code (7 décembre) :
 - La clé de l'App n'est copiée sur l'hôte qu'**après** l'étape 4.
 - On vérifie aussi qu'aucun compte d'agent n'est dans `docker`, `lxd` ou un autre groupe qui donne root (lab, DM 117519). Le relevé du 7 décembre ne trouve que `sudo`. Il est consigné dans `docs/ci-locale.md`.
 
+### DM130. Ce que la mesure 75.2 a fixé
+
+La mesure s'est faite sous `aid-ci`, hors de tout bac d'agent, sur la tête `2e9a30b`, avec un banc écrit par Codex et lancé par cell-gestion. Le banc n'entre pas dans le dépôt. Huit passes ont été nécessaires. Ce qu'elles ont établi :
+
+- **Le code sous test tourne sous l'UID 1000 du conteneur**, avec `--userns=keep-id:uid=1000,gid=1000`. `aid-ci` sur l'hôte y devient l'UID 1000, et le checkout monté lui appartient. En UID 0, root ignore les droits des fichiers : le test F.1 de `server-files` reçoit 200 au lieu de 403. Seul le labo garde l'UID 0 interne (`--userns=host`), pour son moteur imbriqué. Cet UID 0 reste `aid-ci` sur l'hôte.
+- **Rien ne s'installe à l'exécution.** `ci/Containerfile` porte les outils de compilation, python3, bubblewrap, les dépendances de Chromium, et un `/run/user/1000` en mode 700 (deux tests d'isolation posent un témoin dans `/run/user/<uid>`, comme sur le runner GitHub). Seul Chromium se télécharge à l'exécution, sous l'UID 1000.
+- **Un seul palier d'options, `proc`**, pour gate 22, gate 24, isolation, e2e et labo : `--security-opt seccomp=unconfined --security-opt unmask=/proc/*`, **sans aucune capacité ajoutée**. bwrap et le moteur imbriqué montent un nouveau `proc`, ce que le noyau refuse tant que le `/proc` du conteneur porte les masques de Podman. Ajouter `SYS_ADMIN` fait au contraire refuser bwrap sous un UID non nul. Le contrat CLI tourne au palier de base.
+- **Le labo** reçoit en plus `--device /dev/net/tun`, pour le réseau de son moteur imbriqué (slirp4netns). Son image porte Podman, crun, slirp4netns, uidmap, le stockage vfs, un runroot et un graphroot. Elle donne aussi à son root les UID `1` à `65535` (`/etc/subuid`, `/etc/subgid`), pris dans la plage d'`aid-ci`, pour les comptes de `test/labo/Dockerfile`. **Il ne reçoit jamais la socket de l'hôte.**
+- **Ce que ces options ouvrent au code d'une PR**, toujours dans l'espace utilisateur rootless d'`aid-ci` :
+  - les appels système que le filtre seccomp de Podman bloquait ;
+  - les entrées de `/proc` que Podman masquait, et l'écriture des sysctls propres aux espaces de noms du conteneur ;
+  - pour le labo, la création d'interfaces TUN dans son propre réseau.
+  
+  Aucune ne donne de droit de root sur l'hôte, ni d'accès à un secret, puisque `aid-ci` n'en a aucun (DM123).
+- **Un job à la fois.** À deux gates en parallèle, sur 6 processeurs, `relecture-service.test.ts:342` dépasse son délai de 5 s. En série, tout passe. Une tête complète prend environ une heure : gates 8 min chacun, isolation 2 min, contrat CLI 1 min 30, labo 2 min 30, e2e 37 min.
+- **Pas de faux vert.** Cinq casses volontaires, parties du SHA mesuré, sont jugées rouges : une assertion Vitest et une instruction refusée par ESLint, sur chaque gate, et une assertion Playwright sur e2e. La tête cassée de 75.6 reste exigée, et elle couvre le labo.
+
 ## 4. Points
 
 ### 75.1 Le plan
@@ -108,6 +125,8 @@ Ce document, relu par le lab.
 ### 75.2 La faisabilité, mesurée (DM126)
 
 Après l'installation de Podman et des comptes (gestes d'administration, §4 bis), un agent Codex fait tourner chacun des six jobs dans un conteneur rootless de `aid-ci`, sur la tête de `main`, et mesure : réussite, durée, ce que le job exige (bwrap imbriqué, socket Podman, réseau). Aucun code n'entre dans le dépôt. Le rapport fixe le `Containerfile` et les options de lancement de chaque job. Si un job ne tourne pas en rootless, le plan est révisé avant 75.3.
+
+**Fait le 7 décembre (DM130).** Les six jobs passent. Le `Containerfile`, les options et le mappage d'UID retenus sont en DM130. 75.3 les reprend tels quels.
 
 ### 75.3 Le runner (DM126)
 
@@ -153,7 +172,8 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 - **Ne jamais poser un check sur un nom de branche.** Toujours le SHA de 40 caractères.
 - **Ne jamais écrire un nom d'hôte, une IP, un identifiant d'App ni une clé dans le dépôt.** Le mergeur lit l'App attendue dans le ruleset, et les exemples gardent des valeurs fictives.
 - **Ne pas couper Actions avant que le ruleset exige les checks de l'App.** Sinon `main` resterait un temps sans filet.
-- **Ne pas affamer les agents.** Au plus deux jobs à la fois.
+- **Ne pas affamer les agents.** Un job à la fois (DM130).
+- **Ne jamais faire tourner le code sous test en UID 0 dans le conteneur**, sauf le moteur du labo. Root ignore les droits des fichiers, et un test de droits passe alors à tort (DM130).
 
 ## 7. Fini quand
 
