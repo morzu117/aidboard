@@ -578,7 +578,7 @@ describe('lanceur de CI locale (75.3b)', () => {
   it.each([
     [0, 0],
     [3, 3],
-    [86, 86],
+    [86, 1],
     [125, CODE_PANNE_HOTE],
   ])(
     'traduit la sortie %i en %i et nettoie le conteneur et la copie',

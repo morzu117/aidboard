@@ -1,0 +1,12 @@
+ARG NODE_VERSION=22
+ARG NODE_IMAGE=docker.io/library/node
+FROM ${NODE_IMAGE}:${NODE_VERSION}-bookworm
+ARG PLAYWRIGHT_VERSION=1.64.1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential python3 python3-venv bubblewrap git openssh-client ca-certificates \
+    && npx --yes "playwright@${PLAYWRIGHT_VERSION}" install-deps chromium \
+    && npm cache clean --force \
+    && rm -rf /var/lib/apt/lists/*
+RUN install -d -m 0755 /run/user \
+    && install -d -o 1000 -g 1000 -m 0700 /run/user/1000

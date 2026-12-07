@@ -1,0 +1,14 @@
+ARG IMAGE_NODE22
+FROM ${IMAGE_NODE22}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        podman crun netavark aardvark-dns iptables busybox-static \
+        slirp4netns uidmap \
+    && test -u /usr/bin/newuidmap && test -u /usr/bin/newgidmap \
+    && printf 'root:1:65535\n' > /etc/subuid \
+    && printf 'root:1:65535\n' > /etc/subgid \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/aid-podman"\ngraphroot = "/var/lib/aid-podman"\n' > /etc/containers/storage.conf \
+    && printf '[containers]\ncgroups = "disabled"\n[engine]\nevents_logger = "file"\nruntime = "crun"\n[network]\nnetwork_backend = "netavark"\n' > /etc/containers/containers.conf \
+    && printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "disabled"\n' > /etc/containers/registries.conf
+COPY docker-imbrique /usr/local/bin/docker
