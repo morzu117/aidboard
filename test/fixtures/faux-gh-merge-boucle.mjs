@@ -9,6 +9,9 @@ const etat = join(dossier, 'pr.json');
 const journal = join(dossier, 'gh.jsonl');
 const url = 'https://example.com/exemple/depot/pull/7';
 const refBase = 'refs/heads/main';
+const appGate = 17;
+const apiPaginee =
+  commande === 'api' && args.length === 4 && numero === '--paginate' && args[3] === '--slurp';
 
 const git = (...argumentsGit) =>
   execFileSync('git', ['--git-dir', origine, ...argumentsGit], {
@@ -36,8 +39,27 @@ appendFileSync(journal, JSON.stringify(args) + '\n');
 
 if (commande === 'auth' && action === 'status') {
   livraison();
-} else if (commande === 'api' && args.some((arg) => arg.includes('/branches/main/protection'))) {
-  repondre({ required_status_checks: { strict: true, contexts: ['gate'] } });
+} else if (commande === 'api' && action === 'repos/exemple/depot/branches/main/protection') {
+  repondre({
+    required_status_checks: { strict: true, checks: [{ context: 'gate', app_id: appGate }] },
+  });
+} else if (
+  apiPaginee &&
+  /^repos\/exemple\/depot\/commits\/[a-f0-9]{40}\/check-runs\?filter=latest$/.test(action)
+) {
+  repondre([
+    {
+      check_runs: [
+        { name: 'gate', status: 'completed', conclusion: 'success', app: { id: appGate } },
+      ],
+    },
+  ]);
+} else if (
+  apiPaginee &&
+  (action === 'repos/exemple/depot/rules/branches/main' ||
+    /^repos\/exemple\/depot\/commits\/[a-f0-9]{40}\/statuses$/.test(action))
+) {
+  repondre([[]]);
 } else if (commande === 'pr' && action === 'create') {
   if (existsSync(etat)) throw new Error('La PR existe déjà.');
   const branche =

@@ -26,6 +26,13 @@ function faitsValides() {
       mergeable: 'MERGEABLE',
       checks: [{ status: 'COMPLETED', conclusion: 'SUCCESS' as string | null }],
     },
+    sources: {
+      exigences: [{ context: 'check-fictif', appId: 3 }],
+      checkRuns: [
+        { name: 'check-fictif', app: { id: 3 }, status: 'completed', conclusion: 'success' },
+      ],
+      statuts: [],
+    },
     arret: { demande: false },
     pr: { brouillon: false, base: 'main', baseAttendue: 'main', fork: false },
     protection: { strict: true },
@@ -49,6 +56,7 @@ const noms: Nom[] = [
   'tetes',
   'base',
   'ci',
+  'sources',
   'arret',
   'pr',
   'protection',
@@ -69,7 +77,7 @@ async function evaluer(faits: Faits) {
 }
 
 describe('conditions du merge sur preuves (DM82)', () => {
-  it('rend les quatorze conditions vraies dans l’ordre de DM82, avec leur valeur', async () => {
+  it('rend les conditions de DM82 et sources vraies, avec leur valeur', async () => {
     const resultat = await evaluer(faitsValides());
     expect(resultat.map(({ nom, vraie }) => [nom, vraie])).toEqual(noms.map((nom) => [nom, true]));
     for (const condition of resultat) expect(condition.valeur).toBeDefined();

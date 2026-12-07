@@ -53,6 +53,7 @@ const conditions = [
   'tetes',
   'base',
   'ci',
+  'sources',
   'arret',
   'pr',
   'protection',
@@ -163,7 +164,19 @@ function valeur(option) { return args[args.indexOf(option) + 1]; }
 const [commande, action] = args;
 if (commande === 'auth' && action === 'status') process.exit(0);
 if (commande === 'api' && args.some(arg => arg.includes('/branches/main/protection'))) {
-  json({ required_status_checks: { strict: etat.protectionStricte, contexts: ['gate'] } });
+  json({ required_status_checks: { strict: etat.protectionStricte, contexts: ['gate'], checks: [{ context: 'gate', app_id: 3 }] } });
+  process.exit(0);
+}
+if (commande === 'api') {
+  const route = args.find(arg => arg.startsWith('repos/'))?.split('?')[0];
+  const tete = etat.tetePr ?? lire('rev-parse', '--verify', ref);
+  const reponses = {
+    ['repos/' + depot + '/rules/branches/main']: [],
+    ['repos/' + depot + '/commits/' + tete + '/check-runs']: { total_count: 1, check_runs: [{ name: 'gate', app: { id: 3 }, status: 'completed', conclusion: 'success' }] },
+    ['repos/' + depot + '/commits/' + tete + '/statuses']: [],
+  };
+  if (!Object.hasOwn(reponses, route)) erreur('route API inattendue');
+  json(args.includes('--slurp') ? [reponses[route]] : reponses[route]);
   process.exit(0);
 }
 if (commande !== 'pr') erreur('commande gh inattendue');

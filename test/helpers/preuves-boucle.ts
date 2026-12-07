@@ -9,6 +9,7 @@ export const nomsConditions = [
   'tetes',
   'base',
   'ci',
+  'sources',
   'arret',
   'pr',
   'protection',

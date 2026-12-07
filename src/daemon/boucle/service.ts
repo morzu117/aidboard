@@ -7,6 +7,7 @@ import {
   construirePreuve,
   depotPr,
   lireProtection,
+  lireSourcesMerge,
   gh,
   lirePrMerge,
   lireRefDistante,
@@ -2168,13 +2169,10 @@ export class ServiceBoucle {
       const avancer = async (sousEtat: NonNullable<Tentative['sousEtat']>) =>
         this.appliquer(boucle, sujet, { type: 'merge_avance', sousEtat });
       let etape = boucle.etat.etapes.at(-1)!;
-      if (
-        !this.deps.porte ||
-        !shaValide(go) ||
-        !shaValide(tete) ||
-        (await lireReglagesBoucle(depot, go)).livraison !== 'preuves'
-      )
+      if (!this.deps.porte || !shaValide(go) || !shaValide(tete))
         throw new Error('Mode ou porte de merge indisponible');
+      const reglages = await lireReglagesBoucle(depot, go);
+      if (reglages.livraison !== 'preuves') throw new Error('Mode ou porte de merge indisponible');
       if (etape.sousEtat === 'pousser' || etape.sousEtat === 'pr') {
         nomErreur = 'controles';
         if (
@@ -2315,6 +2313,10 @@ export class ServiceBoucle {
       ]);
       const repo = depotPr(vue);
       const protection = repo ? await lire(() => lireProtection(depot, repo, base)) : null;
+      const sources =
+        repo && protection && vue?.headRefOid === tete
+          ? await lire(() => lireSourcesMerge(depot, repo, base, tete, protection.checksRequis))
+          : null;
       const triage = etat.etapes.findLast(({ type }) => type === 'triage');
       const verdicts = etat.etapes.findLast(({ type }) => type === 'revue')?.verdictsMerge;
       const horsPerimetre =
@@ -2375,6 +2377,7 @@ export class ServiceBoucle {
                 })),
               }
             : null,
+        sources,
         arret: { demande: this.chercher(sujet.id)?.etat.phase !== 'merge_en_cours' },
         pr:
           vue && vue.number === pr && vue.state === 'OPEN' && vue.headRefName === branch
@@ -2385,10 +2388,10 @@ export class ServiceBoucle {
                 fork: vue.isCrossRepository,
               }
             : null,
-        protection,
+        protection: protection && { strict: protection.strict },
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
       };
-      const conditions = conditionsMerge(faits);
+      const conditions = conditionsMerge(faits, reglages.checksAttendus);
       etape.conditionsMerge = conditions;
       this.sauver(boucle);
       const refus = conditions.flatMap((condition): ConditionRefusee[] =>
@@ -2453,6 +2456,8 @@ export class ServiceBoucle {
       }
     } catch (erreur) {
       if (erreur instanceof ErreurPassage) throw erreur;
+      if (erreur instanceof AidHttpError && erreur.extra.condition === 'sources')
+        nomErreur = 'sources';
       const message = erreur instanceof Error ? erreur.message : 'Merge impossible';
       const preuve = boucle.etat.etapes.at(-1)?.preuve;
       if (preuve && 'base' in preuve) {

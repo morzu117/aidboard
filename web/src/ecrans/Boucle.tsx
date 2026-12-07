@@ -51,6 +51,7 @@ const CONDITIONS: Record<string, string> = {
   tetes: 'Têtes identiques',
   base: 'Base à jour',
   ci: 'CI verte',
+  sources: 'Sources des checks requis',
   arret: 'Boucle toujours active',
   pr: 'PR conforme',
   protection: 'Protection stricte de la branche',

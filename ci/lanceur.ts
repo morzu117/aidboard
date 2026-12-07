@@ -1,0 +1,235 @@
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { placeSuffisante } from './disque.js';
+import { lireInstance } from './instance.js';
+import { CODE_PANNE_HOTE, JOBS } from './jobs.js';
+
+interface ConfigLanceur {
+  depot: string;
+  travail: string;
+  installation: string;
+  chemin: string;
+  domicile?: string;
+  repertoireExecution?: string;
+  seuilDisque?: number;
+  placeLibre?: (dossier: string) => number | Promise<number>;
+  delaiMinutes?: number;
+}
+
+type Podman = (args: string[]) => Promise<string>;
+
+const executer = promisify(execFile);
+const DELAI_NETTOYAGE_MS = 15_000;
+
+async function octetsLibres(dossier: string): Promise<number> {
+  const { bavail, bsize } = await statfs(dossier);
+  return bavail * bsize;
+}
+
+async function imageInstallee(
+  podman: Podman,
+  installation: string,
+  recette: string,
+  argument: string,
+  fichiers: string[] = [],
+): Promise<string> {
+  const fichier = join(installation, recette);
+  const empreinte = createHash('sha256').update(argument);
+  for (const source of [fichier, ...fichiers]) {
+    // Chaque entrée a une taille fixe dans l'empreinte finale.
+    empreinte.update(
+      createHash('sha256')
+        .update(await readFile(source))
+        .digest(),
+    );
+  }
+  const image = `localhost/aid-ci:${empreinte.digest('hex')}`;
+  try {
+    await podman(['image', 'exists', image]);
+  } catch (erreur) {
+    if ((erreur as { code?: unknown }).code !== 1) throw erreur;
+    await podman([
+      'build',
+      '--tag',
+      image,
+      '--file',
+      fichier,
+      '--build-arg',
+      argument,
+      installation,
+    ]);
+  }
+  return image;
+}
+
+async function executerConteneur(
+  args: string[],
+  nom: string,
+  env: NodeJS.ProcessEnv,
+  installation: string,
+  delaiMs: number,
+  arreter: Podman,
+): Promise<number> {
+  const enfant = spawn('podman', args, {
+    cwd: installation,
+    env,
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  let expiration: Promise<unknown> | undefined;
+  const minuteur = setTimeout(() => {
+    expiration = arreter(['stop', '--time', '2', nom])
+      .catch(() => console.log('Arrêt du conteneur en échec'))
+      .finally(() => enfant.kill('SIGKILL'));
+  }, delaiMs);
+  try {
+    const code = await new Promise<number | null>((resultat, echec) => {
+      enfant.once('error', echec);
+      enfant.once('close', resultat);
+    });
+    if (expiration) {
+      await expiration;
+      return 124;
+    }
+    if (code === 125) return CODE_PANNE_HOTE;
+    return code === CODE_PANNE_HOTE ? 1 : (code ?? 1);
+  } finally {
+    clearTimeout(minuteur);
+  }
+}
+
+export async function lancer(instance: string, config: ConfigLanceur): Promise<number> {
+  const identite = lireInstance(instance);
+  const job = JOBS.find(({ cle }) => cle === identite?.cle);
+  if (!identite || !job) {
+    console.log('Instance de CI invalide');
+    return CODE_PANNE_HOTE;
+  }
+
+  const { sha } = identite;
+  const installation = resolve(config.installation);
+  const env: NodeJS.ProcessEnv = { PATH: config.chemin };
+  if (config.domicile !== undefined) env.HOME = config.domicile;
+  if (config.repertoireExecution !== undefined) env.XDG_RUNTIME_DIR = config.repertoireExecution;
+  const envGit = {
+    PATH: config.chemin,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  };
+  const git = (args: string[]) => executer('git', args, { cwd: installation, env: envGit });
+  const podman = async (args: string[], timeout?: number) =>
+    (await executer('podman', args, { cwd: installation, env, timeout })).stdout;
+  const entretien = (args: string[]) => podman(args, DELAI_NETTOYAGE_MS);
+
+  let copie: string | undefined;
+  let nom: string | undefined;
+  let phase = 'place disque';
+  try {
+    const place = await (config.placeLibre ?? octetsLibres)(config.travail);
+    if (!placeSuffisante(place, config.seuilDisque)) throw new Error();
+
+    phase = 'création de la copie';
+    copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
+    phase = 'clone';
+    await git(['clone', '--no-checkout', '--', config.depot, copie]);
+    phase = 'checkout';
+    await git(['-C', copie, 'checkout', '--detach', sha]);
+    phase = 'vérification de HEAD';
+    const { stdout } = await git(['-C', copie, 'rev-parse', 'HEAD']);
+    if (stdout.trim() !== sha) throw new Error();
+
+    phase = 'préparation de l’image';
+    const version = job.image === 'node24' ? '24' : '22';
+    const base = await imageInstallee(
+      podman,
+      installation,
+      'Containerfile',
+      `NODE_VERSION=${version}`,
+    );
+    const image =
+      job.image === 'labo'
+        ? await imageInstallee(podman, installation, 'Containerfile.labo', `IMAGE_NODE22=${base}`, [
+            join(installation, 'docker-imbrique'),
+          ])
+        : base;
+    const digest = (await podman(['image', 'inspect', '--format', '{{.Id}}', image])).trim();
+
+    phase = 'lancement du conteneur';
+    const delaiMs = (config.delaiMinutes ?? job.delaiMinutes) * 60_000;
+    if (!Number.isFinite(delaiMs) || delaiMs <= 0 || delaiMs > 2_147_483_647) throw new Error();
+    const variables = {
+      CI: 'true',
+      HOME: job.uidInterne === 0 ? '/root' : '/home/node',
+      NO_COLOR: '1',
+      DEBIAN_FRONTEND: 'noninteractive',
+      RUNNER_TEMP: '/tmp/aid-runner',
+      GITHUB_PATH: '/tmp/aid-runner/github-path',
+      ...job.env,
+    };
+    const options = [
+      '--pull=never',
+      '--http-proxy=false',
+      '--image-volume=ignore',
+      '--hostname',
+      'aid-ci',
+      '--user',
+      `${job.uidInterne}:${job.uidInterne}`,
+      '--userns',
+      job.uidInterne === 0 ? 'host' : 'keep-id:uid=1000,gid=1000',
+      '--volume',
+      `${copie}:/src`,
+      '--workdir',
+      '/src',
+      '--entrypoint',
+      'bash',
+      ...Object.entries(variables).flatMap(([cle, valeur]) => ['--env', `${cle}=${valeur}`]),
+    ];
+    if (job.palier === 'proc') {
+      options.push(
+        '--security-opt',
+        `seccomp=${join(installation, 'seccomp.json')}`,
+        '--security-opt',
+        'unmask=/proc/*',
+      );
+    }
+    if (job.tun) options.push('--device', '/dev/net/tun');
+
+    const commande = job.etapes.join('\n');
+    console.log(
+      `CI ${sha} ${job.cle} image ${image} (${digest})\nbash -euo pipefail -c\n${commande}`,
+    );
+    const debut = Date.now();
+    nom = `aid-ci-${sha}-${job.cle}-${createHash('sha256').update(copie).digest('hex').slice(0, 16)}`;
+    const code = await executerConteneur(
+      ['run', '--name', nom, ...options, image, '-euo', 'pipefail', '-c', commande],
+      nom,
+      env,
+      installation,
+      delaiMs,
+      entretien,
+    );
+    console.log(`Sortie du job ${code}, durée ${Date.now() - debut} ms`);
+    return code;
+  } catch {
+    console.log(`Panne de l’hôte pendant ${phase}`);
+    return CODE_PANNE_HOTE;
+  } finally {
+    if (nom) {
+      await entretien(['rm', '--force', '--ignore', nom]).catch(() =>
+        console.log('Suppression du conteneur en échec'),
+      );
+    }
+    if (copie) {
+      try {
+        await rm(copie, { recursive: true, force: true });
+      } catch {
+        await entretien(['unshare', 'rm', '-rf', '--', copie]).catch(() =>
+          console.log('Suppression de la copie en échec'),
+        );
+      }
+    }
+  }
+}

@@ -17,6 +17,7 @@
     "test": "vitest run",
     "test:vrai-proxy": "vitest run test/vrai-proxy.test.ts test/vrai-proxy-lectures.test.ts",
     "build": "tsup && vite build web",
+    "build:ci": "tsup --config ci/tsup.config.ts && cp ci/Containerfile ci/Containerfile.labo ci/seccomp.json ci/docker-imbrique dist-ci/",
     "e2e": "playwright test",
     "couverture:ui": "node --experimental-strip-types e2e/couverture-ui.ts",
     "audit:ui": "playwright test --config playwright.audit.config.ts",

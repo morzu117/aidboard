@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AidHttpError } from '../errors.js';
 import { gitLivraison } from './git.js';
-import type { ConditionMerge } from './conditions-merge.js';
+import { evaluerSources, type ConditionMerge, type SourcesMerge } from './conditions-merge.js';
 
 const executer = promisify(execFile);
 
@@ -25,6 +25,7 @@ export async function gh(depot: string, ...args: string[]) {
       await executer(process.env.AID_GH_BIN || 'gh', args, {
         cwd: depot,
         timeout: 120_000,
+        maxBuffer: args.includes('--slurp') ? 32 * 1024 * 1024 : undefined,
       })
     ).stdout.trim();
   } catch (erreur) {
@@ -78,11 +79,91 @@ export function depotPr(vue: PrMerge | null): string | undefined {
     : undefined;
 }
 
+interface ChecksProtection {
+  strict: boolean;
+  contexts?: string[];
+  checks?: Array<{ context: string; app_id?: number | null }>;
+}
+
 export async function lireProtection(depot: string, repo: string, base: string) {
   const regle = JSON.parse(
     await gh(depot, 'api', `repos/${repo}/branches/${encodeURIComponent(base)}/protection`),
-  ) as { required_status_checks?: { strict: boolean } };
-  return { strict: regle.required_status_checks?.strict === true };
+  ) as { required_status_checks?: ChecksProtection | null };
+  return {
+    strict: regle.required_status_checks?.strict === true,
+    checksRequis: regle.required_status_checks,
+  };
+}
+
+async function lirePages<T>(depot: string, route: string): Promise<T[]> {
+  const pages = JSON.parse(await gh(depot, 'api', route, '--paginate', '--slurp')) as T[];
+  if (!Array.isArray(pages) || pages.length === 0) throw new Error('Pages GitHub illisibles');
+  return pages;
+}
+
+export async function lireSourcesMerge(
+  depot: string,
+  repo: string,
+  base: string,
+  tete: string,
+  classique: ChecksProtection | null | undefined,
+): Promise<SourcesMerge> {
+  if (!depotValide(repo) || !shaValide(tete)) throw new Error('Tête ou dépôt illisible');
+  type Regle = {
+    type: string;
+    parameters?: { required_status_checks: Array<{ context: string; integration_id?: number }> };
+  };
+  const commit = `repos/${repo}/commits/${tete}`;
+  const [lectureRegles, lectureRuns, lectureStatuts] = await Promise.allSettled([
+    lirePages<Regle[]>(depot, `repos/${repo}/rules/branches/${encodeURIComponent(base)}`),
+    lirePages<{ check_runs: SourcesMerge['checkRuns'] }>(
+      depot,
+      `${commit}/check-runs?filter=latest`,
+    ),
+    lirePages<SourcesMerge['statuts']>(depot, `${commit}/statuses`),
+  ]);
+  if (lectureRegles.status === 'rejected') throw lectureRegles.reason;
+  if (lectureRuns.status === 'rejected') throw lectureRuns.reason;
+  if (lectureStatuts.status === 'rejected') throw lectureStatuts.reason;
+
+  const regles = lectureRegles.value;
+  const runs = lectureRuns.value;
+  const statuts = lectureStatuts.value;
+  if (
+    !regles.every((page) => Array.isArray(page)) ||
+    !runs.every((page) => Array.isArray(page?.check_runs)) ||
+    !statuts.every((page) => Array.isArray(page)) ||
+    (classique?.checks !== undefined && !Array.isArray(classique.checks)) ||
+    (classique?.checks === undefined &&
+      classique?.contexts !== undefined &&
+      !Array.isArray(classique.contexts))
+  )
+    throw new Error('Sources des checks illisibles');
+
+  const exigences: SourcesMerge['exigences'][number][] =
+    classique?.checks?.map(({ context, app_id }) => ({ context, appId: app_id })) ??
+    (classique?.contexts ?? []).map((context) => ({ context }));
+  for (const regle of regles.flat()) {
+    if (typeof regle?.type !== 'string' || !regle.type.trim())
+      throw new Error('Règle de branche illisible');
+    if (regle.type !== 'required_status_checks') continue;
+    const requis = regle.parameters?.required_status_checks;
+    if (!Array.isArray(requis) || !requis.length) throw new Error('Checks de branche illisibles');
+    for (const { context, integration_id } of requis)
+      exigences.push({ context, appId: integration_id });
+  }
+  return {
+    exigences,
+    checkRuns: runs.flatMap(({ check_runs }) =>
+      check_runs.map(({ name, app, status, conclusion }) => ({
+        name,
+        app: app === null ? null : { id: app?.id },
+        status,
+        conclusion,
+      })),
+    ),
+    statuts: statuts.flatMap((page) => page.map(({ context, state }) => ({ context, state }))),
+  };
 }
 
 export async function lireRefDistante(depot: string, ref: string) {
@@ -252,17 +333,42 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
   const sujet = db
     .prepare('SELECT worktree, base FROM topics WHERE id = ?')
     .get(params.topicId) as { worktree: string; base: string };
-  const preuve = lire(db, daemon.boucleId)!.etat.etapes.at(-1)!.preuve as PreuveMerge;
-  if (!(await lireProtection(sujet.worktree, preuve.repo, sujet.base)).strict)
-    throw new AidHttpError(409, 'Protection stricte absente');
+  const etat = lire(db, daemon.boucleId)!.etat;
+  const preuve = etat.etapes.at(-1)!.preuve as PreuveMerge;
+  if (!('go' in etat) || !shaValide(etat.go)) throw new AidHttpError(409, 'GO invalide');
+  const { checksAttendus } = await lireReglagesBoucle(sujet.worktree, etat.go);
+  const protection = await lireProtection(sujet.worktree, preuve.repo, sujet.base);
+  if (!protection.strict) throw new AidHttpError(409, 'Protection stricte absente');
   if ((await lireRefDistante(sujet.worktree, `refs/heads/${sujet.base}`)) !== preuve.base)
     throw new AidHttpError(409, 'La base a changé');
+  const sources = await lireSourcesMerge(
+    sujet.worktree,
+    preuve.repo,
+    sujet.base,
+    params.tete,
+    protection.checksRequis,
+  ).catch(() => null);
+  const { issue, check, raison: raisonSources } = evaluerSources(sources, checksAttendus);
   const actuelle = lire(db, daemon.boucleId)?.etat;
   if (actuelle?.phase !== 'merge_en_cours' || actuelle.tete !== params.tete)
     throw new AidHttpError(409, 'Boucle arrêtée ou tête modifiée');
   if (params.strategie !== 'merge' && params.strategie !== 'squash')
     throw new AidHttpError(409, 'Stratégie de merge invalide');
   try {
+    if (issue !== true) {
+      const raison =
+        raisonSources ??
+        (issue === 'illisible'
+          ? 'illisible'
+          : issue === 'attendre'
+            ? 'en attente'
+            : 'non conforme');
+      throw new AidHttpError(
+        409,
+        check ? `Check ${check} : source ou résultat ${raison}` : 'Sources des checks illisibles',
+        { condition: 'sources' },
+      );
+    }
     await gh(
       sujet.worktree,
       'pr',

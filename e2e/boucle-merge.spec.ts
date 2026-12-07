@@ -219,7 +219,7 @@ test('porte non armée : Lancer et GO conduisent à la fusion prouvée', async (
   await expect(phase).toHaveText(/mergée|fusionnée/i);
   await expect(page.getByText(sha, { exact: true })).toBeVisible();
   const liste = page.getByRole('list', { name: /conditions du merge/i });
-  await expect(liste.getByRole('listitem')).toHaveCount(14);
+  await expect(liste.getByRole('listitem')).toHaveCount(15);
   for (const nom of nomsConditions)
     await expect(liste.getByTestId(`boucle-condition-${nom}`)).toHaveText(/vraie/i);
   await capturerBoutons(page, 'boucle-mergee', phase);

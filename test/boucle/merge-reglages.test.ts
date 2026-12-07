@@ -52,3 +52,36 @@ it('refuse la stratégie rebase', async () => {
   const go = enregistrer('boucle: { livraison: preuves, strategie_merge: rebase }');
   await expect(lireReglagesBoucle(depot, go)).rejects.toThrow(/rebase/);
 });
+
+it('retourne une liste vide si le manifeste ne nomme aucun check', async () => {
+  expect((await lireReglagesBoucle(depot, enregistrer('{}'))).checksAttendus).toEqual([]);
+});
+
+it('lit les noms et leur ordre au GO malgré un manifeste différent à la tête', async () => {
+  const noms = ['contrat-cli', 'x'.repeat(100)];
+  const go = enregistrer(`boucle: { checks_attendus: ${JSON.stringify(noms)} }`);
+  enregistrer('boucle: { checks_attendus: [e2e] }');
+  expect((await lireReglagesBoucle(depot, go)).checksAttendus).toEqual(noms);
+});
+
+it.each(
+  [
+    null,
+    false,
+    'nom-fictif',
+    {},
+    [],
+    Array.from({ length: 21 }, (_, i) => `check-${i}`),
+    ['doublon', 'doublon'],
+    [42],
+    [''],
+    ['x'.repeat(101)],
+    ['nom\ninterdit'],
+    ['nom\u0085interdit'],
+  ].map((valeur) => ({ valeur })),
+)('refuse checks_attendus invalide (%j)', async ({ valeur }) => {
+  const go = enregistrer(`boucle: { checks_attendus: ${JSON.stringify(valeur)} }`);
+  await expect(lireReglagesBoucle(depot, go)).rejects.toThrow(
+    /^boucle\.checks_attendus : liste de 1 à 20 noms distincts de 1 à 100 caractères sans contrôle attendue$/,
+  );
+});
