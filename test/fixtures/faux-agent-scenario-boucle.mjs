@@ -77,7 +77,26 @@ async function jouer(texte) {
 
   switch (role) {
     case 'plan':
-      return '## 69.7 — Note de scénario\nÉcrire la note et vérifier son contenu.';
+      return (
+        '## 69.7 — Note de scénario\nÉcrire la note et vérifier son contenu.' +
+        '\n\n```aid-plan\n' +
+        JSON.stringify({
+          schema: 'aid-plan/1',
+          intention: 'Écrire la note.',
+          pas: [
+            {
+              id: '69.7',
+              titre: 'Note de scénario',
+              type: 'code',
+              critere: 'La note affiche le texte attendu.',
+              effort: 'standard',
+              apres: [],
+              perimetre: ['note.txt'],
+            },
+          ],
+        }) +
+        '\n```'
+      );
     case 'acceptation':
       if (mode === 'nominal' || mode === 'double-go') {
         while (!existsSync(join(dossier, 'fin-acceptation'))) await attendre(25);

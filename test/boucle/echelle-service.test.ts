@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -131,7 +132,11 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
     appels: () => lancer.mock.calls.map(([appel]) => appel),
     async go(avantGo?: () => void) {
       await expect(service.lancer(sujet), 'La boucle doit lancer le plan').resolves.toBeUndefined();
-      await page('plan', '## 73.4 — Note fictive\nModifier la note.');
+      await page(
+        'plan',
+        '## 73.4 — Note fictive\nModifier la note.' +
+          blocPlanAid(['note.md', 'lien.md', 'test/note.test.*']),
+      );
       await envoyer({ type: 'turn_end' });
       expect(lire()).toMatchObject({ phase: 'attente_go' });
       avantGo?.();

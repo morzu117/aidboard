@@ -598,7 +598,7 @@ test('le GO relit la page, refuse un fichier seulement local, puis gèle la corr
   const refus = await t.commanderBoucle(courant, 'go');
   expect(refus.statusCode).toBe(409);
   expect(refus.json()).toMatchObject({
-    erreur: 'plan_infaisable',
+    error: 'plan_infaisable',
     problemes: [expect.stringMatching(/^pas 76\.2\s*:.*src\/local\.ts/i)],
   });
   expect(t.etat().etat).toEqual(avant);
@@ -614,7 +614,7 @@ test('le GO relit la page, refuse un fichier seulement local, puis gèle la corr
   expect((await t.commanderBoucle(courant, 'go')).statusCode).toBe(200);
   expect(t.etat().etat).toMatchObject({
     go: t.tete(),
-    plan: correction,
+    plan: correction.trimEnd(),
     empreintePlan: expect.any(String),
     planStructure: [corrige, b],
     perimetre: ['README.md', 'note.md', 'src/base.ts', 'src/nouveau/**'],

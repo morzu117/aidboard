@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -592,7 +593,7 @@ test('le GO gèle l’empreinte des paires questions et réponse dans leur ordre
     }
     await t.attendrePhase(indice === 0 ? 'escalade' : 'plan');
   }
-  await t.finir(3, '# Plan\n\nPréparer le carnet.\n\n```perimetre\n["note.md"]\n```');
+  await t.finir(3, '# Plan\n\nPréparer le carnet.' + blocPlanAid(['note.md']));
   await t.attendrePhase('attente_go');
   await t.service.go(courant);
   const empreinte = createHash('sha256').update(JSON.stringify(reponses)).digest('hex');
@@ -798,7 +799,7 @@ test('le GO escalade avec scope si la tête diffère de la découverte validée'
   const t = await temoin();
   await attendreValidation(t);
   expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
-  await t.finir(1, '# Plan\n\nPréparer le carnet.\n\n```perimetre\n["note.md"]\n```');
+  await t.finir(1, '# Plan\n\nPréparer le carnet.' + blocPlanAid(['note.md']));
   await t.attendrePhase('attente_go');
   commitFile(t.worktree, 'fiche.md', '# Fiche');
   // Un GO antérieur à cette reprise concorde avec HEAD, mais pas avec la découverte.

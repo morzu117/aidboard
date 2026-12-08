@@ -24,6 +24,10 @@ export function lirePerimetre(plan: string): ResultatPerimetre {
     return { ok: false, raison: 'perimetre_malforme' };
   }
 
+  return verifierMotifs(motifs);
+}
+
+export function verifierMotifs(motifs: unknown): ResultatPerimetre {
   if (!Array.isArray(motifs)) return { ok: false, raison: 'perimetre_malforme' };
   if (motifs.length === 0) return { ok: false, raison: 'perimetre_vide' };
   if (motifs.some((motif) => typeof motif !== 'string' || !motif.trim() || motif.includes('\0')))

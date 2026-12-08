@@ -75,7 +75,6 @@ appendFileSync(join(cache, 'processus-agents')`,
     writeFileSync(join(dossier, 'home/.cache/consigne-b'), texte);
   }`,
       )
-      .replace(ligneFinale, ligneFinale + '\\n\\n```perimetre\\n["note.txt"]\\n```')
       .replace("case 'dev': {", "case 'dev': {\n      await new Promise(() => {});")
       .replace(
         'repondre({ thread: { id: session } });',

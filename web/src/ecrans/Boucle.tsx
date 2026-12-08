@@ -87,6 +87,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
   const [enCours, setEnCours] = useState(false);
   const [reponse, setReponse] = useState('');
   const [demande, setDemande] = useState('');
+  const [refusPlan, setRefusPlan] = useState<string[]>([]);
   const [refusDecouverte, setRefusDecouverte] = useState<string[]>([]);
   const [refusDemande, setRefusDemande] = useState('');
   const actualiser = useCallback(async () => {
@@ -157,6 +158,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
     setEnCours(true);
     setErreur('');
     if (suffixe === '') setRefusDemande('');
+    if (suffixe === '/go') setRefusPlan([]);
     if (suffixe === '/valider-decouverte') setRefusDecouverte([]);
     try {
       const resultat = await client.request<{ confirmation?: string }>(
@@ -173,6 +175,17 @@ export function Boucle({ sujetId }: { sujetId: string }) {
         const classe = e.body.classe;
         setRefusDemande(
           typeof classe === 'string' ? `Demande refusée : ${classe}` : 'Demande refusée',
+        );
+      } else if (
+        suffixe === '/go' &&
+        e instanceof AidApiError &&
+        e.body.error === 'plan_infaisable'
+      ) {
+        const problemes = e.body.problemes;
+        setRefusPlan(
+          Array.isArray(problemes)
+            ? problemes.filter((probleme): probleme is string => typeof probleme === 'string')
+            : [],
         );
       } else if (suffixe === '/valider-decouverte') {
         const problemes = e instanceof AidApiError ? e.body.problemes : undefined;
@@ -201,6 +214,11 @@ export function Boucle({ sujetId }: { sujetId: string }) {
   const echeance = vue?.etapeCourante?.echeance;
   const conditions = vue?.conditions?.length ? vue.conditions : vue?.escalade?.conditions;
 
+  const blocPlan =
+    vue?.phase === 'attente_go' && vue.planStructure
+      ? vue.plan?.match(/^ {0,3}(`{3,})[ \t]*aid-plan[ \t]*\r?$[\s\S]*?^ {0,3}\1`*[ \t]*\r?$/m)?.[0]
+      : undefined;
+  const planProse = blocPlan ? vue?.plan?.replace(blocPlan, '').trim() : vue?.plan;
   return (
     <section className="sujet-boucle" aria-label="Boucle">
       <p>{limitesBoucle}</p>
@@ -303,9 +321,45 @@ export function Boucle({ sujetId }: { sujetId: string }) {
               )}
             </div>
           )}
-          {vue.plan && <p className="sujet-boucle-plan">{vue.plan}</p>}
+          {planProse && <p className="sujet-boucle-plan">{planProse}</p>}
+          {blocPlan && (
+            <details>
+              <summary data-node="boucle-bloc-aid-plan">Bloc aid-plan</summary>
+              <p className="sujet-boucle-plan">{blocPlan}</p>
+            </details>
+          )}
           {vue.phase === 'attente_go' && vue.brouillonInitial != null && vue.plan != null && (
-            <EcartBrouillon brouillon={vue.brouillonInitial} plan={vue.plan} />
+            <EcartBrouillon brouillon={vue.brouillonInitial} plan={planProse ?? ''} />
+          )}
+          {vue.phase === 'attente_go' && vue.planStructure && (
+            <div>
+              <h3 className="titre-panneau">Pas du plan</h3>
+              <ol>
+                {vue.planStructure.map((pas) => (
+                  <li key={pas.id}>
+                    <strong>
+                      <span>{pas.id}</span> <span>{pas.titre}</span>
+                    </strong>
+                    <div>
+                      <span>{pas.type === 'code' ? 'Code' : 'Échafaudage'}</span> ·{' '}
+                      <span>{pas.effort === 'leger' ? 'Léger' : pas.effort}</span>
+                    </div>
+                    {pas.justification && <div>{pas.justification}</div>}
+                    <div>{pas.type === 'code' ? pas.critere : <code>{pas.commande}</code>}</div>
+                  </li>
+                ))}
+              </ol>
+              {!!vue.dossiersCrees?.length && (
+                <>
+                  <h3 className="titre-panneau">Dossiers à créer</h3>
+                  <ul>
+                    {vue.dossiersCrees.map((dossier) => (
+                      <li key={dossier}>{dossier}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </div>
           )}
           {vue.phase === 'attente_go' && (
             <button
@@ -318,6 +372,16 @@ export function Boucle({ sujetId }: { sujetId: string }) {
             >
               GO
             </button>
+          )}
+          {vue.phase === 'attente_go' && refusPlan.length > 0 && (
+            <div role="alert" className="bandeau-erreur">
+              <p>Plan infaisable</p>
+              <ul>
+                {refusPlan.map((probleme, indice) => (
+                  <li key={indice}>{probleme}</li>
+                ))}
+              </ul>
+            </div>
           )}
           {(vue.escalade?.question || vue.escalade?.raison === 'questions_decouverte') && (
             <form className="sujet-boucle-reponse" onSubmit={repondre}>

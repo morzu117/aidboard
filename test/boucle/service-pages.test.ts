@@ -1,3 +1,4 @@
+import { blocPlanAid, retirerFormatPlan } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,12 +79,13 @@ afterEach(async () => {
   if (dossier) rmSync(dossier, { recursive: true, force: true });
 });
 
-const finirPlan = () =>
-  boucle.traiterEvenementAgent('plan', { type: 'turn_end', texteFinal: plan });
+const finirPlan = (texteFinal = plan + blocPlanAid(['note.md'])) =>
+  boucle.traiterEvenementAgent('plan', { type: 'turn_end', texteFinal });
 
 test('le daemon enregistre la réponse finale du plan avant l’attente du GO', async () => {
   await boucle.lancer(sujet);
-  await finirPlan();
+  retirerFormatPlan(db, sujet);
+  await finirPlan(plan);
   expect(memory.get('aid/plan/s')).toMatchObject({ author: 'plan', body: plan });
   expect(boucle.lire(sujet)).toMatchObject({ phase: 'attente_go', plan });
 });

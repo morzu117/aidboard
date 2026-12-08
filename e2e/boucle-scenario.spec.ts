@@ -514,7 +514,7 @@ test.describe('plan structuré', () => {
     expect(refus.status()).toBe(409);
     const diagnostic = await refus.json();
     expect(diagnostic).toMatchObject({
-      erreur: 'plan_infaisable',
+      error: 'plan_infaisable',
       problemes: [expect.stringMatching(/^pas 76\.2\s*:.*src\/fichier-introuvable\.ts/i)],
     });
     const alerte = panneau.getByRole('alert').filter({ hasText: diagnostic.problemes[0] });

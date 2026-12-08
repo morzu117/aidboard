@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -129,7 +130,7 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: ${delaiDe
   const page = (type: 'plan' | 'dev-handoff', texte: string) =>
     memoire.put(`aid/${type}/s`, texte, { kind: 'append' }, { author: 'test' });
   const finirPlan = async () => {
-    await page('plan', '## 73.5 — Note fictive\nModifier la note.');
+    await page('plan', '## 73.5 — Note fictive\nModifier la note.' + blocPlanAid(['note.md']));
     await envoyer({ type: 'turn_end' });
     expect(lire()).toMatchObject({ phase: 'attente_go' });
   };

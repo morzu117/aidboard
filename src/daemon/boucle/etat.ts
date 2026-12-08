@@ -4,6 +4,7 @@ import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
 import type { DossierDecouverte } from './dossier.js';
 import type { GroupeBoucle } from './groupes.js';
+import type { PasPlan } from './plan-structure.js';
 import type { MesuresEtape } from './mesures.js';
 import type { GenreAgent, ModeLivraison, ReglagesBoucle } from './reglages.js';
 
@@ -154,6 +155,10 @@ export interface EtatBoucle {
   empreinteDemande?: string;
   empreinteDemandeAuGo?: string;
   perimetre?: string[];
+  formatPlan?: 'aid-plan/1';
+  planStructure?: PasPlan[];
+  dossiersCrees?: string[];
+  erreursPlan?: number;
   gate: ResultatEtape | null;
   revue: ResultatEtape | null;
   etapes: Tentative[];

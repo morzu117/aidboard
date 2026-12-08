@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -94,7 +95,7 @@ afterEach(async () => {
 const finirPlan = () =>
   service.traiterEvenementAgent('plan', {
     type: 'turn_end',
-    texteFinal: 'Ajouter une note.',
+    texteFinal: 'Ajouter une note.' + blocPlanAid(['note.md']),
   });
 
 async function allerAuDev() {

@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +28,7 @@ const sujet = 'tp_1';
 const namespace = 'recette-fictive';
 const slug = 'note-fictive';
 const tache = `${namespace}/${slug}`;
-const plan = '# Note fictive\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```';
+const plan = '# Note fictive\n\nAjouter une note.' + blocPlanAid(['note.md']);
 const marqueAgent = 'Témoin textuel confié par le pilote fictif.';
 const rapportGate = 'Tests  1 passed (1)';
 const dev = { schema: 'aid-handoff/1', outcome: 'pass', raisonnement: marqueAgent };

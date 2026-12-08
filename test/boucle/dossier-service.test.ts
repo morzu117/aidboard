@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { expect, test, vi } from 'vitest';
 import { MemoryProposals } from '../../src/daemon/memory/maintain.js';
 import { AgentManager } from '../../src/daemon/pty/manager.js';
@@ -68,7 +69,7 @@ test('au GO, conserve le dossier dans l’API et ne le transmet pas au dev', asy
   expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
   const plan = await t.attendreLancement(1);
   await t.attendreTour(plan.pid);
-  t.terminer(plan.pid, '# Plan\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```');
+  t.terminer(plan.pid, '# Plan\n\nAjouter une note.' + blocPlanAid(['note.md']));
   await expect.poll(() => t.service.lire(courant).phase).toBe('attente_go');
   const ecrire = vi.spyOn(AgentManager.prototype, 'ecrireBoucle');
 

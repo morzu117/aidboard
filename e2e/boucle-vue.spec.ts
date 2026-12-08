@@ -1,3 +1,4 @@
+import { blocPlanAid } from '../test/boucle/plan-aid.js';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -388,7 +389,7 @@ async function verifierVueBoucle(
         page,
         `/api/memory/pages/aid/plan/${sujet.slug}`,
         {
-          text: '## Point exemple\nPréparer une note.',
+          text: '## Point exemple\nPréparer une note.' + blocPlanAid(['note.txt']),
         },
         'PUT',
       ),
@@ -396,6 +397,18 @@ async function verifierVueBoucle(
     writeFileSync(join(dossier, 'plan-ecrit'), '');
     await verifierPhase('attente_go', 'En attente du GO');
     await capturerBoutons(page, 'boucle-attente-go', bouton('go', 'GO'));
+    const resumeBloc = page.getByText('Bloc aid-plan', { exact: true });
+    const jsonPlan = page
+      .locator('details')
+      .filter({ has: resumeBloc })
+      .getByText(/"schema"/);
+    await expect(jsonPlan).toBeHidden();
+    await resumeBloc.click();
+    await expect(jsonPlan).toBeVisible();
+    await capturerBoutons(page, 'boucle-bloc-aid-plan-ouvert', resumeBloc);
+    await resumeBloc.click();
+    await expect(jsonPlan).toBeHidden();
+    await verifierPhase('attente_go', 'En attente du GO');
     await refuserPuisCliquer('go', 'GO', '/go');
     await verifierPhase('escalade', 'Escalade');
     expect(await commande(page, `${url}/go`)).toBe(409);

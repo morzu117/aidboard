@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -134,11 +135,11 @@ describe('origines et configuration Git de la boucle', () => {
     { variable: 'XDG_CONFIG_HOME', valeur: 'xdg-relatif', fichier: 'xdg-relatif/git/config' },
   ] as const;
 
-  async function demarrerDeveloppement() {
+  async function demarrerDeveloppement(cheminsDev: string[] = []) {
     await service.lancer(sujet);
     await service.traiterEvenementAgent('plan', {
       type: 'turn_end',
-      texteFinal: 'Ajouter une note.',
+      texteFinal: 'Ajouter une note.' + blocPlanAid(['note.md', ...cheminsDev]),
     });
     await service.go(sujet);
     expect(service.lire(sujet).phase).toBe('dev');
@@ -163,7 +164,7 @@ describe('origines et configuration Git de la boucle', () => {
       vi.stubEnv('GIT_CONFIG_GLOBAL', undefined);
       vi.stubEnv(variable, valeur);
       const temoin = ouvrirService('config');
-      await demarrerDeveloppement();
+      await demarrerDeveloppement([fichier]);
       // Une modification commitée laisse le worktree propre.
       commitFile(depot, fichier, contenu + '# Modification fictive.\n');
       await service.traiterEvenementAgent('dev', { type: 'turn_end' });

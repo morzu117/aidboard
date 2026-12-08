@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { createHash } from 'node:crypto';
 import { expect, test, vi } from 'vitest';
 import { creerActionsConfirmation } from '../../src/daemon/confirmations/actions.js';
@@ -81,7 +82,7 @@ test("le message de préparation reprend le titre sans la demande d'une boucle p
   await t.service.lancer(courant);
   const plan = await t.attendreLancement(1);
   await t.attendreTour(plan.pid);
-  t.terminer(plan.pid, '# Plan\n\nAjouter une note.');
+  t.terminer(plan.pid, '# Plan\n\nAjouter une note.' + blocPlanAid(['note.md']));
   await expect.poll(() => t.service.lire(courant).phase).toBe('attente_go');
   const ecrire = vi.spyOn(AgentManager.prototype, 'ecrireBoucle');
 
@@ -107,7 +108,7 @@ test('le GO persiste l’empreinte de la demande avec celle du plan et ne transm
   expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
   const plan = await t.attendreLancement(1);
   await t.attendreTour(plan.pid);
-  t.terminer(plan.pid, '# Plan\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```');
+  t.terminer(plan.pid, '# Plan\n\nAjouter une note.' + blocPlanAid(['note.md']));
   await expect.poll(() => t.service.lire(courant).phase).toBe('attente_go');
   const ecrire = vi.spyOn(AgentManager.prototype, 'ecrireBoucle');
 

@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,7 +117,11 @@ boucle: { echelle: [{ fournisseur: claude, modele: sonnet }] }
     tete: () => sh(depot, 'rev-parse', 'HEAD'),
     async go() {
       await service.lancer(sujet);
-      await page('plan', '## 74.3 — Note fictive\nÉcrire la note et vérifier son contenu.');
+      await page(
+        'plan',
+        '## 74.3 — Note fictive\nÉcrire la note et vérifier son contenu.' +
+          blocPlanAid(['README.md', 'note.md']),
+      );
       await finir();
       expect(lire().phase).toBe('attente_go');
       await service.go(sujet);

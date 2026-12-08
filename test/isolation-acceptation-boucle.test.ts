@@ -1,3 +1,4 @@
+import { blocPlanAid } from './boucle/plan-aid.js';
 import * as fs from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -73,7 +74,7 @@ exec "$@"
     expect(plan).toMatchObject({ phase: 'plan', etapeCourante: { type: 'plan' } });
     await d.memory.put(
       'aid/plan/s',
-      '## Point exemple\nModifier la note.',
+      '## Point exemple\nModifier la note.' + blocPlanAid(['note.md']),
       { kind: 'create' },
       { author: 'test' },
     );

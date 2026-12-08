@@ -33,7 +33,7 @@ async function lireGit(depot: string, args: string[]): Promise<string> {
 async function lireBlob(depot: string, commit: string, fichier: string) {
   const objet = `${commit}:${fichier}`;
   const existe = await gitSujet(depot, ['cat-file', '-e', '--end-of-options', objet]);
-  return existe.ok ? lireGit(depot, ['show', '--end-of-options', objet]) : undefined;
+  return existe.ok ? lireGit(depot, ['cat-file', 'blob', '--end-of-options', objet]) : undefined;
 }
 
 type Scripts = Record<string, string | undefined>;
@@ -84,11 +84,6 @@ function fichiersNommes(commande: string): string[] {
   return [...fichiers];
 }
 
-async function commandeGate(depot: string, go: string): Promise<string> {
-  const manifeste = await lireBlob(depot, go, 'agent.yml');
-  return (parse(manifeste ?? '') as { gates?: { gate?: string } } | null)?.gates?.gate ?? '';
-}
-
 function configurationAgent(fichier: string): boolean {
   return (
     fichier.split('/').some((segment) => ['.claude', '.codex'].includes(segment)) ||
@@ -117,19 +112,29 @@ function configurationCi(fichier: string): boolean {
   );
 }
 
-async function fichiersGeles(depot: string, go: string, commande: string): Promise<Set<string>> {
-  const scriptsRacine = scripts(await lireBlob(depot, go, 'package.json'));
+async function fichiersGeles(
+  depot: string,
+  go: string,
+  commande: string,
+  inventaire?: readonly string[],
+): Promise<Set<string>> {
+  const paquet =
+    !inventaire || inventaire.includes('package.json')
+      ? await lireBlob(depot, go, 'package.json')
+      : undefined;
+  const scriptsRacine = scripts(paquet);
   const commandes = [commande];
   for (const nom of scriptsDuGate(commande, scriptsRacine)) {
     const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
     if (typeof script === 'string') commandes.push(script);
   }
   const fichiers = new Set(commandes.flatMap(fichiersNommes));
-  const configs = (
-    await lireGit(depot, ['ls-tree', '-r', '--name-only', '-z', '--end-of-options', go])
-  )
-    .split('\0')
-    .filter(configTest);
+  const fichiersSuivis =
+    inventaire ??
+    (await lireGit(depot, ['ls-tree', '-r', '--name-only', '-z', '--end-of-options', go])).split(
+      '\0',
+    );
+  const configs = fichiersSuivis.filter(configTest);
   for (const config of configs) {
     const source = (await lireBlob(depot, go, config)) ?? '';
     for (const [, valeur] of source.matchAll(
@@ -142,6 +147,39 @@ async function fichiersGeles(depot: string, go: string, commande: string): Promi
     }
   }
   return fichiers;
+}
+
+export async function contexteGel(depot: string, go: string, inventaire?: readonly string[]) {
+  const manifeste = parse((await lireBlob(depot, go, 'agent.yml')) ?? '') as {
+    gates?: { gate?: string };
+    boucle?: { geles?: unknown };
+  } | null;
+  const commande = manifeste?.gates?.gate ?? '';
+  const motifs: unknown = manifeste?.boucle?.geles ?? [];
+  if (!Array.isArray(motifs) || !motifs.every((motif) => typeof motif === 'string' && motif.trim()))
+    throw new Error('boucle.geles : liste de globs attendue');
+  return {
+    commande,
+    nommes: await fichiersGeles(depot, go, commande, inventaire),
+    motifs: motifs as string[],
+  };
+}
+
+export function estGele(
+  fichier: string,
+  { nommes, motifs }: Pick<Awaited<ReturnType<typeof contexteGel>>, 'nommes' | 'motifs'>,
+): boolean {
+  return (
+    configurationAgent(fichier) ||
+    configurationCi(fichier) ||
+    configTest(fichier) ||
+    nommes.has(fichier) ||
+    fichier.startsWith('node_modules/.bin/') ||
+    /^(?:agent\.yml|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.npmrc)$/.test(
+      basename(fichier),
+    ) ||
+    motifs.some((motif) => posix.matchesGlob(fichier, motif))
+  );
 }
 
 interface Constat {
@@ -177,25 +215,17 @@ export async function releverDiff(depot: string, go: string, tete: string) {
   const alertes: Constat[] = [];
   if (!fichiers.length) return { entrees, alertes };
 
-  const commande = await commandeGate(depot, base!);
-  const nommes = await fichiersGeles(depot, base!, commande);
+  const contexte = await contexteGel(depot, base!);
   for (const fichier of fichiers) {
     const nom = basename(fichier);
     const segments = fichier.split('/');
-    if (configurationAgent(fichier)) {
-      entrees.push({ fichier, raison: 'Configuration de projet des agents' });
-    } else if (configurationCi(fichier)) {
-      entrees.push({ fichier, raison: 'Configuration de CI' });
-    } else if (
-      nom === 'agent.yml' ||
-      configTest(fichier) ||
-      nommes.has(fichier) ||
-      fichier.startsWith('node_modules/.bin/') ||
-      /^(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.npmrc)$/.test(
-        nom,
-      )
-    ) {
-      entrees.push({ fichier, raison: 'Entrée gelée du gate' });
+    if (estGele(fichier, contexte)) {
+      const raison = configurationAgent(fichier)
+        ? 'Configuration de projet des agents'
+        : configurationCi(fichier)
+          ? 'Configuration de CI'
+          : 'Entrée gelée du gate';
+      entrees.push({ fichier, raison });
     } else if (segments.includes('.vscode') || ['.envrc', '.gitmodules'].includes(nom)) {
       alertes.push({ fichier, raison: 'Configuration chargée par l’outillage local' });
     } else if (nom === 'package.json') {
@@ -205,7 +235,7 @@ export async function releverDiff(depot: string, go: string, tete: string) {
       ]);
       const avant = scripts(contenuAvant);
       const apres = scripts(contenuApres);
-      const geles = scriptsDuGate(commande, avant);
+      const geles = scriptsDuGate(contexte.commande, avant);
       const changes = [...new Set([...Object.keys(avant), ...Object.keys(apres)])].filter(
         (cle) =>
           Object.getOwnPropertyDescriptor(avant, cle)?.value !==
@@ -719,8 +749,8 @@ export async function empreinteMetadonnees(depot: string): Promise<EmpreinteEnvi
 export async function empreinteDepot(depot: string, go: string): Promise<EmpreinteEnvironnement> {
   const racine = await fs.realpath(depot);
   const { empreinte, relever } = collecteurEmpreinte(racine);
-  const commande = await commandeGate(depot, go);
-  const candidats = await fichiersGeles(depot, go, commande);
+  const contexte = await contexteGel(depot, go);
+  const candidats = new Set(contexte.nommes);
   candidats.add('node_modules/.bin');
   if ((await fs.lstat(join(racine, '.git'))).isFile()) await relever(join(racine, '.git'), '.git');
   const fichiers = (
@@ -766,14 +796,7 @@ export async function empreinteDepot(depot: string, go: string): Promise<Emprein
     .filter(Boolean);
   for (const entree of fichiers) {
     const fichier = entree.slice(3);
-    if (
-      configurationAgent(fichier) ||
-      configurationCi(fichier) ||
-      configTest(fichier) ||
-      /^(?:agent\.yml|package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.npmrc)$/.test(
-        basename(fichier),
-      )
-    ) {
+    if (basename(fichier) === 'package.json' || estGele(fichier, contexte)) {
       candidats.add(fichier);
       empreinte[fichier] = entree.slice(0, 2);
     }

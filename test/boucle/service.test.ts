@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,7 +25,7 @@ import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
 import { poserOrigineBoucle, poserTemoinGitBoucle } from './temoin-git.js';
 
 const sujet = 'tp_1';
-const plan = '## Point exemple\nModifier la note.';
+const plan = '## Point exemple\nModifier la note.' + blocPlanAid(['note.md']);
 let dossier: string;
 let depot: string;
 let db: ReturnType<typeof openDb>;

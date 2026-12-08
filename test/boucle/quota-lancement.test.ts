@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -100,7 +101,7 @@ const motif = ${JSON.stringify(motif)};
 const retablirQuota = ${report === null};
 const terminerPlan = ${JSON.stringify(etape === 'dev')} &&
   JSON.parse(readFileSync(${JSON.stringify(journal)}, 'utf8').split('\\n')[0]).agentId === process.env.AID_AGENT;
-const plan = ${JSON.stringify('## 73.9 — Note fictive\nModifier la note.')};
+const plan = ${JSON.stringify('## 73.9 — Note fictive\nModifier la note.' + blocPlanAid(['note.md']))};
 const fil = terminerPlan ? 'fil-plan-fictif' : 'fil-fictif';
 let signale = false;
 const envoyer = (message) => console.log(JSON.stringify(message));
