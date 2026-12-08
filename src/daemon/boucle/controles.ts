@@ -16,6 +16,7 @@ import {
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { configGitGlobale, gitBoucle } from './git.js';
+import type { PasPlan } from './plan-structure.js';
 
 export function gitSujet(depot: string, args: string[]) {
   return gitBoucle(depot, args).then(
@@ -30,10 +31,12 @@ async function lireGit(depot: string, args: string[]): Promise<string> {
   return resultat.stdout;
 }
 
-async function lireBlob(depot: string, commit: string, fichier: string) {
+async function lireBlob(depot: string, commit: string, fichier: string, brut = false) {
   const objet = `${commit}:${fichier}`;
   const existe = await gitSujet(depot, ['cat-file', '-e', '--end-of-options', objet]);
-  return existe.ok ? lireGit(depot, ['cat-file', 'blob', '--end-of-options', objet]) : undefined;
+  return existe.ok
+    ? (brut ? gitBoucle : lireGit)(depot, ['cat-file', 'blob', '--end-of-options', objet])
+    : undefined;
 }
 
 type Scripts = Record<string, string | undefined>;
@@ -41,10 +44,10 @@ type Scripts = Record<string, string | undefined>;
 function scripts(contenu: string | undefined): Scripts {
   return contenu === undefined
     ? {}
-    : ((JSON.parse(contenu) as { scripts?: Scripts }).scripts ?? {});
+    : ((JSON.parse(contenu) as { scripts?: Scripts } | null)?.scripts ?? {});
 }
 
-function scriptsDuGate(commande: string, avant: Scripts): Set<string> {
+function scriptsDuGate(commande: string, avant: Record<string, unknown>): Set<string> {
   const noms = new Set<string>();
   function relever(texte: string) {
     const appels = texte.matchAll(
@@ -59,12 +62,83 @@ function scriptsDuGate(commande: string, avant: Scripts): Set<string> {
       for (const cle of [nom, `pre${nom}`, `post${nom}`]) {
         if (noms.has(cle)) continue;
         noms.add(cle);
-        if (Object.hasOwn(avant, cle) && avant[cle]) relever(avant[cle]);
+        const texte = Object.getOwnPropertyDescriptor(avant, cle)?.value as unknown;
+        if (typeof texte === 'string') relever(texte);
       }
     }
   }
   relever(commande);
   return noms;
+}
+
+export const commandeNpm = /^npm[ \t]+run[ \t]+([\w:][\w:.-]*)$/;
+
+export function cleNpmrcInterdite(contenu: string | undefined) {
+  return contenu?.match(
+    /^\s*['"]?(?:npm_config_)?(script[-_]shell|node[-_]options)['"]?\s*(?:\[\s*\])?\s*(?==|[;#]|$)/im,
+  )?.[1];
+}
+
+export function installeDependances(commande: string, scriptsRacine: Record<string, unknown>) {
+  return [...scriptsDuGate(commande, scriptsRacine)].some((nom) => {
+    const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
+    return (
+      typeof script === 'string' &&
+      /\bnpm\s+(?:--?\S+\s+)*(?:ci|install|i|clean-install)\b/.test(script)
+    );
+  });
+}
+
+async function lireFichierRegulier(depot: string, chemin: string) {
+  const fichier = join(depot, chemin);
+  const ouvert = await fs
+    .open(fichier, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    .catch((erreur: NodeJS.ErrnoException) => {
+      if (erreur.code !== 'ENOENT') throw erreur;
+    });
+  if (!ouvert) return undefined;
+  try {
+    if (!(await ouvert.stat()).isFile()) throw new Error(`${chemin} doit être un fichier régulier`);
+    return await ouvert.readFile('utf8');
+  } finally {
+    await ouvert.close();
+  }
+}
+
+export async function verifierEchafaudage(
+  depot: string,
+  go: string,
+  tete: string,
+  commande: string,
+  nom: string,
+) {
+  const [paquetGo, paquetTete, paquetLocal, npmrcGo, npmrcTete, npmrcLocal] = await Promise.all([
+    lireBlob(depot, go, 'package.json'),
+    lireBlob(depot, tete, 'package.json'),
+    lireFichierRegulier(depot, 'package.json'),
+    lireBlob(depot, go, '.npmrc', true),
+    lireBlob(depot, tete, '.npmrc', true),
+    lireFichierRegulier(depot, '.npmrc'),
+  ]);
+  if (npmrcTete !== npmrcGo || npmrcLocal !== npmrcTete) return '.npmrc a changé depuis le GO';
+  const cle = cleNpmrcInterdite(npmrcTete);
+  if (cle) return `.npmrc : clé ${cle} interdite`;
+
+  const avant = scripts(paquetGo);
+  const apres = scripts(paquetTete);
+  const local = scripts(paquetLocal);
+  const script = Object.getOwnPropertyDescriptor(avant, nom)?.value as unknown;
+  if (typeof script !== 'string' || !script.trim()) return `script ${nom} absent du GO`;
+  for (const cle of scriptsDuGate(commande, avant)) {
+    const valeur = Object.getOwnPropertyDescriptor(avant, cle)?.value;
+    if (
+      valeur !== Object.getOwnPropertyDescriptor(apres, cle)?.value ||
+      valeur !== Object.getOwnPropertyDescriptor(local, cle)?.value
+    ) {
+      return `script ${cle} modifié depuis le GO`;
+    }
+  }
+  if (installeDependances(commande, avant)) return 'installation de dépendances interdite';
 }
 
 function fichiersNommes(commande: string): string[] {
@@ -117,16 +191,22 @@ async function fichiersGeles(
   go: string,
   commande: string,
   inventaire?: readonly string[],
+  planStructure?: readonly PasPlan[],
 ): Promise<Set<string>> {
   const paquet =
     !inventaire || inventaire.includes('package.json')
       ? await lireBlob(depot, go, 'package.json')
       : undefined;
   const scriptsRacine = scripts(paquet);
-  const commandes = [commande];
-  for (const nom of scriptsDuGate(commande, scriptsRacine)) {
-    const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
-    if (typeof script === 'string') commandes.push(script);
+  const commandes = [
+    commande,
+    ...(planStructure ?? []).flatMap((pas) => (pas.type === 'echafaudage' ? [pas.commande] : [])),
+  ];
+  for (const racine of [...commandes]) {
+    for (const nom of scriptsDuGate(racine, scriptsRacine)) {
+      const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
+      if (typeof script === 'string') commandes.push(script);
+    }
   }
   const fichiers = new Set(commandes.flatMap(fichiersNommes));
   const fichiersSuivis =
@@ -149,19 +229,38 @@ async function fichiersGeles(
   return fichiers;
 }
 
-export async function contexteGel(depot: string, go: string, inventaire?: readonly string[]) {
-  const manifeste = parse((await lireBlob(depot, go, 'agent.yml')) ?? '') as {
+export class ManifesteGelInvalide extends Error {}
+
+export async function lireGelManifeste(depot: string, go: string) {
+  const contenu = await lireBlob(depot, go, 'agent.yml');
+  let manifeste: {
     gates?: { gate?: string };
     boucle?: { geles?: unknown };
   } | null;
+  try {
+    manifeste = parse(contenu ?? '') as typeof manifeste;
+  } catch {
+    throw new ManifesteGelInvalide('agent.yml : YAML invalide');
+  }
   const commande = manifeste?.gates?.gate ?? '';
-  const motifs: unknown = manifeste?.boucle?.geles ?? [];
+  const motifs: unknown = manifeste?.boucle?.geles === undefined ? [] : manifeste.boucle.geles;
   if (!Array.isArray(motifs) || !motifs.every((motif) => typeof motif === 'string' && motif.trim()))
-    throw new Error('boucle.geles : liste de globs attendue');
+    throw new ManifesteGelInvalide('boucle.geles : liste de globs attendue');
+  return { commande, motifs: motifs as string[] };
+}
+
+export async function contexteGel(
+  depot: string,
+  go: string,
+  inventaire?: readonly string[],
+  planStructure?: readonly PasPlan[],
+  manifeste?: Awaited<ReturnType<typeof lireGelManifeste>>,
+) {
+  const { commande, motifs } = manifeste ?? (await lireGelManifeste(depot, go));
   return {
     commande,
-    nommes: await fichiersGeles(depot, go, commande, inventaire),
-    motifs: motifs as string[],
+    nommes: await fichiersGeles(depot, go, commande, inventaire, planStructure),
+    motifs,
   };
 }
 
@@ -187,7 +286,12 @@ interface Constat {
   raison: string;
 }
 
-export async function releverDiff(depot: string, go: string, tete: string) {
+export async function releverDiff(
+  depot: string,
+  go: string,
+  tete: string,
+  planStructure?: readonly PasPlan[],
+) {
   if (go === tete && /^[a-f0-9]{40}$/.test(go)) return { entrees: [], alertes: [] };
   const [base, arrivee] = await Promise.all(
     [go, tete].map((revision) =>
@@ -215,7 +319,7 @@ export async function releverDiff(depot: string, go: string, tete: string) {
   const alertes: Constat[] = [];
   if (!fichiers.length) return { entrees, alertes };
 
-  const contexte = await contexteGel(depot, base!);
+  const contexte = await contexteGel(depot, base!, undefined, planStructure);
   for (const fichier of fichiers) {
     const nom = basename(fichier);
     const segments = fichier.split('/');
@@ -252,8 +356,13 @@ export async function releverDiff(depot: string, go: string, tete: string) {
   return { entrees, alertes };
 }
 
-export async function entreesGelees(depot: string, go: string, tete: string): Promise<Constat[]> {
-  return (await releverDiff(depot, go, tete)).entrees;
+export async function entreesGelees(
+  depot: string,
+  go: string,
+  tete: string,
+  planStructure?: readonly PasPlan[],
+): Promise<Constat[]> {
+  return (await releverDiff(depot, go, tete, planStructure)).entrees;
 }
 
 export async function avertissements(depot: string, go: string, tete: string): Promise<Constat[]> {
@@ -746,10 +855,14 @@ export async function empreinteMetadonnees(depot: string): Promise<EmpreinteEnvi
   return empreinte;
 }
 
-export async function empreinteDepot(depot: string, go: string): Promise<EmpreinteEnvironnement> {
+export async function empreinteDepot(
+  depot: string,
+  go: string,
+  planStructure?: readonly PasPlan[],
+): Promise<EmpreinteEnvironnement> {
   const racine = await fs.realpath(depot);
   const { empreinte, relever } = collecteurEmpreinte(racine);
-  const contexte = await contexteGel(depot, go);
+  const contexte = await contexteGel(depot, go, undefined, planStructure);
   const candidats = new Set(contexte.nommes);
   candidats.add('node_modules/.bin');
   if ((await fs.lstat(join(racine, '.git'))).isFile()) await relever(join(racine, '.git'), '.git');

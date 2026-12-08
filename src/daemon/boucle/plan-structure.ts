@@ -8,7 +8,14 @@ import {
 } from '../../shared/aid-handoff.js';
 import { contientCaractereInvisible } from '../../shared/demande-boucle.js';
 import { nettoyer } from '../../shared/nettoyage.js';
-import { contexteGel, estGele } from './controles.js';
+import {
+  cleNpmrcInterdite,
+  commandeNpm,
+  contexteGel,
+  estGele,
+  installeDependances,
+  lireGelManifeste,
+} from './controles.js';
 import { gitBoucle } from './git.js';
 import { verifierMotifs } from './perimetre.js';
 
@@ -28,7 +35,6 @@ export type ResultatPlan =
   | { problemes: string[] }
   | { problemes?: undefined; pas: PasPlan[]; dossiersCrees: string[]; motifs: string[] };
 
-const commandeNpm = /^npm[ \t]+run[ \t]+([\w:][\w:.-]*)$/;
 const idPas = /^\d+\.\d+$/;
 
 function listeTextes(valeur: unknown): valeur is string[] {
@@ -133,7 +139,12 @@ function prefixeStatique(motif: string) {
   return segments.slice(0, joker < 0 ? segments.length : joker).join('/');
 }
 
-async function verifierArbre(depot: string, commit: string, pas: PasPlan[]): Promise<ResultatPlan> {
+async function verifierArbre(
+  depot: string,
+  commit: string,
+  pas: PasPlan[],
+  manifesteGel: Awaited<ReturnType<typeof lireGelManifeste>>,
+): Promise<ResultatPlan> {
   const git = (args: string[]) => gitBoucle(depot, args);
   const inventaire = await git([
     'ls-tree',
@@ -158,7 +169,7 @@ async function verifierArbre(depot: string, commit: string, pas: PasPlan[]): Pro
   const fichiers = [...arbre]
     .filter(([, entree]) => entree.type !== 'tree')
     .map(([chemin]) => chemin);
-  const gel = await contexteGel(depot, commit, fichiers);
+  const gel = await contexteGel(depot, commit, fichiers, pas, manifesteGel);
   const geles = fichiers.filter((chemin) => estGele(chemin, gel));
   const echafaudage = pas.some((etape) => etape.type === 'echafaudage');
   const configurations = [
@@ -166,6 +177,11 @@ async function verifierArbre(depot: string, commit: string, pas: PasPlan[]): Pro
     '.npmrc',
     ...fichiers.filter((chemin) => posix.basename(chemin) === '.npmrc'),
   ];
+  const npmrc = arbre.get('.npmrc');
+  const cleInterdite =
+    echafaudage && npmrc?.mode?.startsWith('100')
+      ? cleNpmrcInterdite(await git(['cat-file', 'blob', npmrc.oid!]))
+      : undefined;
   const manifeste = arbre.get('package.json');
   const contenu =
     echafaudage && manifeste?.mode?.startsWith('100')
@@ -204,22 +220,26 @@ async function verifierArbre(depot: string, commit: string, pas: PasPlan[]): Pro
         }
         if (posix.basename(prefixe) === '.npmrc') touches.add(prefixe);
       }
-      if (
-        !prefixe ||
+      if (!prefixe) {
+        if (!touches.size) signaler(`périmètre : ${motif}, glob à la racine`);
+      } else if (!joker && arbre.get(prefixe)?.type === 'tree') {
+        signaler(`périmètre : ${motif} est un dossier, utiliser ${prefixe}/**`);
+      } else if (
         (arbre.has(prefixe) && joker && arbre.get(prefixe)?.type !== 'tree') ||
         (!arbre.has(prefixe) &&
           parent !== '.' &&
           arbre.get(parent)?.type !== 'tree' &&
           ![...herites].some((dossier) => prefixe.startsWith(dossier + '/')))
       ) {
-        if (prefixe || touches.size === 0)
-          signaler(`périmètre : ${motif} a un préfixe infaisable (${prefixe})`);
+        signaler(`périmètre : ${motif} a un préfixe infaisable (${prefixe})`);
       } else if (!arbre.has(prefixe)) {
         if (joker) crees.add(prefixe);
         else if (parent !== '.' && !arbre.has(parent)) crees.add(parent);
       }
       for (const fichier of touches)
-        signaler(`périmètre : ${motif} couvre le fichier réservé ${fichier}`);
+        signaler(
+          `périmètre : ${motif}${prefixe ? '' : ' (glob à la racine)'} couvre le fichier réservé ${fichier}`,
+        );
     }
     dossiers.set(etape.id, crees);
     if (etape.type === 'echafaudage') {
@@ -230,6 +250,10 @@ async function verifierArbre(depot: string, commit: string, pas: PasPlan[]): Pro
           : undefined;
       if (typeof script !== 'string' || !script.trim())
         signaler('commande : npm run <nom> avec un script existant attendu');
+      else if (estObjet(scripts) && installeDependances(etape.commande, scripts))
+        signaler('commande : installation de dépendances interdite');
+      if (npmrc && !npmrc.mode?.startsWith('100')) signaler('.npmrc doit être un fichier régulier');
+      if (cleInterdite) signaler(`.npmrc : clé ${cleInterdite} interdite`);
     }
   }
   if (problemes.length) return { problemes };
@@ -246,6 +270,7 @@ export async function verifierPlan(
   commit: string,
   hotesPrives: string[] = [],
 ): Promise<ResultatPlan> {
+  const manifesteGel = await lireGelManifeste(depot, commit);
   const bloc = extraireBloc(texte, 'aid-plan');
   if (bloc === undefined)
     return { problemes: ['aid_plan_absent : un bloc aid-plan unique et clos est attendu'] };
@@ -278,5 +303,5 @@ export async function verifierPlan(
   const { ordre, restants } = trier(pas);
   if (restants.length)
     return { problemes: restants.map(({ id }) => `pas ${id} : cycle dans apres`) };
-  return verifierArbre(depot, commit, ordre);
+  return verifierArbre(depot, commit, ordre, manifesteGel);
 }

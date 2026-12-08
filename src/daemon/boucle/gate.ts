@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -13,7 +13,8 @@ import {
 } from '../isolation/lanceur.js';
 import type { ConsignerGroupe } from './groupes.js';
 import { environnementGate, gitBoucle } from './git.js';
-import { gitSujet, processusDansWorktree } from './controles.js';
+import { commandeNpm, gitSujet, processusDansWorktree, verifierEchafaudage } from './controles.js';
+import type { PasPlan } from './plan-structure.js';
 
 interface OptionsGate {
   isolation?: IsolationCommande;
@@ -21,6 +22,8 @@ interface OptionsGate {
   consignerGroupe?: ConsignerGroupe;
   depot: string;
   tete: string;
+  go?: string;
+  planStructure?: readonly PasPlan[];
   commande: string;
   delaiMs: number;
   graceMs?: number;
@@ -41,6 +44,7 @@ export interface ResultatGate {
   journal: string;
   fichiersAcceptation?: string[];
   erreurIsolation?: string;
+  echafaudages?: { id: string; codeSortie: number | null; dureeMs: number }[];
 }
 
 async function attendreWorktree(
@@ -74,7 +78,8 @@ async function lireTete(depot: string): Promise<string | undefined> {
 
 function executerCommande(
   depot: string,
-  commande: string,
+  programme: string,
+  args: string[],
   env: NodeJS.ProcessEnv,
   delai: number,
   grace: number,
@@ -83,10 +88,9 @@ function executerCommande(
   consignerGroupe?: ConsignerGroupe,
   isolation?: IsolationCommande,
 ): Promise<{ codeSortie: number | null; journal: string }> {
-  const args = ['-c', commande];
-  const lancement = isolation && envelopperCommande(isolation, '/bin/sh', args, env);
+  const lancement = isolation && envelopperCommande(isolation, programme, args, env);
   return new Promise<{ codeSortie: number | null; journal: string }>((rendre, rejeter) => {
-    const enfant = spawn(lancement?.file ?? '/bin/sh', lancement?.args ?? args, {
+    const enfant = spawn(lancement?.file ?? programme, lancement?.args ?? args, {
       cwd: depot,
       env: lancement?.env ?? env,
       detached: true,
@@ -187,13 +191,22 @@ function executerCommande(
   }).finally(lancement?.nettoyer);
 }
 
-async function avecEnvironnementGate<T>(evaluer: (env: NodeJS.ProcessEnv) => Promise<T>) {
+async function avecEnvironnementGate<T>(
+  evaluer: (env: NodeJS.ProcessEnv & { TMPDIR: string }) => Promise<T>,
+) {
   const temporaire = await mkdtemp(join(tmpdir(), 'aid-gate-'));
   try {
-    return await evaluer(environnementGate(temporaire));
+    return await evaluer({ ...environnementGate(), TMPDIR: temporaire });
   } finally {
     await rm(temporaire, { recursive: true, force: true });
   }
+}
+
+function tronquerJournal(texte: string, maximum: number) {
+  const octets = Buffer.from(texte);
+  if (octets.length <= maximum) return texte;
+  while ((octets[maximum]! & 0xc0) === 0x80) maximum--;
+  return octets.subarray(0, maximum).toString();
 }
 
 export async function lancerGate({
@@ -202,6 +215,8 @@ export async function lancerGate({
   consignerGroupe,
   depot,
   tete,
+  go,
+  planStructure,
   commande,
   delaiMs,
   graceMs = 5_000,
@@ -214,6 +229,8 @@ export async function lancerGate({
   let codeSortie: number | null = null;
   let journal = '';
   let fichiersAcceptation: string[] | undefined;
+  const pas = (planStructure ?? []).filter((pas) => pas.type === 'echafaudage');
+  const echafaudages: NonNullable<ResultatGate['echafaudages']> = [];
   function resultat(issue: ResultatGate['issue']): ResultatGate {
     return {
       issue,
@@ -221,17 +238,80 @@ export async function lancerGate({
       codeSortie,
       journal,
       dureeMs: performance.now() - debut,
+      ...(echafaudages.length > 0 && { echafaudages }),
       ...(fichiersAcceptation === undefined ? {} : { fichiersAcceptation }),
     };
+  }
+
+  async function evaluerEchafaudages(
+    environnement: NodeJS.ProcessEnv,
+    echeance: number,
+  ): Promise<ResultatGate['issue']> {
+    const base = Object.fromEntries(
+      Object.entries(environnement).filter(([nom]) => !/^(?:npm_config_|node_options$)/i.test(nom)),
+    );
+    for (const etape of pas) {
+      const nom = commandeNpm.exec(etape.commande)?.[1];
+      let probleme: string | undefined;
+      try {
+        probleme =
+          go && /^[a-f0-9]{40}$/.test(go) && nom
+            ? await verifierEchafaudage(depot, go, tete, etape.commande, nom)
+            : 'commande npm ou commit du GO invalide';
+      } catch {
+        probleme = 'relecture de package.json ou de .npmrc impossible';
+      }
+      const entete = tronquerJournal(`\nPas ${etape.id} : ${probleme ?? nom}\n`, journalMaxOctets);
+      journal = tronquerJournal(journal, journalMaxOctets - Buffer.byteLength(entete)) + entete;
+      if (!nom || probleme) return 'fail';
+
+      if (signal?.aborted || (await lireTete(depot)) !== tete) return 'cannot_evaluate';
+      const execution = await avecEnvironnementGate(async ({ TMPDIR }) => {
+        const env = {
+          ...base,
+          TMPDIR,
+          npm_config_userconfig: join(TMPDIR, 'npm-utilisateur'),
+          npm_config_globalconfig: join(TMPDIR, 'npm-global'),
+        };
+        await Promise.all([
+          writeFile(env.npm_config_userconfig, '', { flag: 'wx', mode: 0o400 }),
+          writeFile(env.npm_config_globalconfig, '', { flag: 'wx', mode: 0o400 }),
+        ]);
+        const debutPas = performance.now();
+        const delai = echeance - debutPas;
+        if (delai <= 0 || signal?.aborted) return 'cannot_evaluate';
+        const { codeSortie, journal: trace } = await executerCommande(
+          depot,
+          'npm',
+          ['run', '--ignore-scripts', nom],
+          env,
+          delai,
+          graceMs,
+          journalMaxOctets - Buffer.byteLength(journal),
+          signal,
+          consignerGroupe,
+          isolation,
+        );
+        echafaudages.push({ id: etape.id, codeSortie, dureeMs: performance.now() - debutPas });
+        journal += trace;
+        return codeSortie === 0 ? 'pass' : 'fail';
+      });
+      if ((await lireTete(depot)) !== tete || signal?.aborted) return 'cannot_evaluate';
+      if (execution !== 'pass') return execution;
+    }
+    return 'pass';
   }
 
   async function evaluer(env?: NodeJS.ProcessEnv): Promise<ResultatGate> {
     if (signal?.aborted || (await lireTete(depot)) !== tete) return resultat('cannot_evaluate');
 
-    const executer = (env: NodeJS.ProcessEnv) =>
-      executerCommande(
+    const echeance = performance.now() + delaiMs;
+    const executer = async (env: NodeJS.ProcessEnv) => ({
+      environnement: env,
+      ...(await executerCommande(
         depot,
-        commande,
+        '/bin/sh',
+        ['-c', commande],
         env,
         delaiMs,
         graceMs,
@@ -239,11 +319,17 @@ export async function lancerGate({
         signal,
         consignerGroupe,
         isolation,
-      );
+      )),
+    });
     // Le TMPDIR isolé disparaît avant les relectures Git, y compris celles des preuves.
-    ({ codeSortie, journal } = await (env ? executer(env) : avecEnvironnementGate(executer)));
+    const execution = await (env ? executer(env) : avecEnvironnementGate(executer));
+    ({ codeSortie, journal } = execution);
     if (codeSortie === null || (await lireTete(depot)) !== tete) return resultat('cannot_evaluate');
     if (codeSortie !== 0) return resultat('fail');
+    if (pas.length) {
+      const issue = await evaluerEchafaudages(execution.environnement, echeance);
+      if (issue !== 'pass') return resultat(issue);
+    }
     if (!acceptation) return resultat('pass');
 
     const { base, chemins, lancer, verifier, produire } = acceptation;

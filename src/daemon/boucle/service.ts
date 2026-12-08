@@ -50,6 +50,7 @@ import {
   constatsEmpreinteHome,
   empreinteEnvironnement,
   entreesGelees,
+  ManifesteGelInvalide,
   releverDiff,
   gitSujet,
   empreinteDepot,
@@ -601,6 +602,12 @@ export class ServiceBoucle {
       }),
       plan: plan === undefined ? null : textePublic(plan),
       ...(etat?.planStructure && { planStructure: etat.planStructure }),
+      ...(etat?.resultatGate?.echafaudages && {
+        resultatGate: {
+          issue: etat.resultatGate.issue,
+          echafaudages: etat.resultatGate.echafaudages,
+        },
+      }),
       ...(etat?.dossiersCrees && { dossiersCrees: etat.dossiersCrees }),
       ...(etat?.brouillonInitial && { brouillonInitial: textePublic(etat.brouillonInitial.texte) }),
       escalade: escalade
@@ -1191,7 +1198,6 @@ export class ServiceBoucle {
       }
       const metadonneesGit =
         boucle.etat.metadonneesGit ?? (await empreinteMetadonnees(sujet.worktree));
-      const empreinteGo = await empreinteDepot(sujet.worktree, tete);
       const { reglages, livraisonRepli } = await this.reglages(sujet, tete);
       const manifeste = reglages.phases.includes('acceptation')
         ? await this.manifeste(sujet, tete)
@@ -1202,6 +1208,7 @@ export class ServiceBoucle {
           : undefined;
       if (structure?.problemes)
         throw new AidHttpError(409, 'plan_infaisable', { problemes: structure.problemes });
+      const empreinteGo = await empreinteDepot(sujet.worktree, tete, structure?.pas);
       const perimetre = structure
         ? { ok: true as const, motifs: structure.motifs }
         : lirePerimetre(page.body);
@@ -1547,6 +1554,7 @@ export class ServiceBoucle {
       gate: {
         go,
         tete: etat.tete,
+        planStructure: etat.planStructure,
         reglagesGeles: true,
         signal: this.gates.get(sujet.id)?.controle.signal,
         acceptation: etat.optionsAcceptation,
@@ -1667,6 +1675,7 @@ export class ServiceBoucle {
         etape.echeance =
           etape.debut + contexte.reglages.delais[type === 'decouverte' ? 'plan' : type] * 60_000;
         if (action.type === 'lancer_etape') {
+          if (action.etape === 'plan') boucle.etat.erreursPlan = 0;
           if (boucle.etat.fournisseursAuGo?.some((genre) => !this.agentDisponible(genre)))
             return await this.escalader(boucle, 'fournisseur_absent');
           if (etape.fournisseurReport) {
@@ -1862,7 +1871,10 @@ export class ServiceBoucle {
     const changements = await this.verifierMetadonnees(boucle, sujet);
     const { go, empreinteGo } = boucle.etat;
     if (changements.length || !go || !empreinteGo) return changements;
-    return comparerEmpreintes(empreinteGo, await empreinteDepot(sujet.worktree, go));
+    return comparerEmpreintes(
+      empreinteGo,
+      await empreinteDepot(sujet.worktree, go, boucle.etat.planStructure),
+    );
   }
 
   private async planChange(boucle: Boucle, sujet: Sujet) {
@@ -2208,7 +2220,13 @@ export class ServiceBoucle {
       : texteFinal === undefined && !precedente?.closed
         ? (precedente?.body ?? '')
         : '';
-    const resultat = await this.verifierPagePlan(sujet, tete, texte);
+    let resultat: ResultatPlan;
+    try {
+      resultat = await this.verifierPagePlan(sujet, tete, texte);
+    } catch (erreur) {
+      if (!(erreur instanceof ManifesteGelInvalide)) throw erreur;
+      return this.escalader(boucle, 'manifeste_invalide', [erreur.message]);
+    }
     if (resultat.problemes) {
       etat.erreursPlan = (etat.erreursPlan ?? 0) + 1;
       if (etat.erreursPlan >= 3 || !etape.agentId)
@@ -2300,7 +2318,12 @@ export class ServiceBoucle {
             await empreinteEnvironnement(homedir(), undefined, { worktree: sujet.worktree }),
           )
         : [];
-      const interdits = await entreesGelees(sujet.worktree, go ?? contexte.teteDepart, tete);
+      const interdits = await entreesGelees(
+        sujet.worktree,
+        go ?? contexte.teteDepart,
+        tete,
+        boucle.etat.planStructure,
+      );
       if (changements.length || interdits.length) {
         await this.escalader(boucle, 'scope', [
           ...changements,
@@ -2600,7 +2623,7 @@ export class ServiceBoucle {
             )
           : null,
         lire(async () => ({
-          fichiersBloquants: (await releverDiff(depot, go, tete)).entrees.map(
+          fichiersBloquants: (await releverDiff(depot, go, tete, etat.planStructure)).entrees.map(
             ({ fichier }) => fichier,
           ),
           environnementIntact:

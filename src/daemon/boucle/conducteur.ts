@@ -27,6 +27,7 @@ interface ContexteConduite {
   revue?: AttenduRevue & { namespace: string };
   gate?: {
     go: string;
+    planStructure?: Parameters<typeof lancerGate>[0]['planStructure'];
     reglagesGeles?: boolean;
     signal?: AbortSignal;
     consignerGroupe?: Parameters<typeof lancerGate>[0]['consignerGroupe'];
@@ -73,13 +74,13 @@ interface DependancesConduite extends LecturesArtefact {
 async function controlerGate(contexte: ContexteConduite, deps: DependancesConduite): Promise<void> {
   if (!contexte.gate || !deps.gate) return deps.escalader('cannot_evaluate');
   const { depot } = contexte;
-  const { go, tete, acceptation } = contexte.gate;
+  const { go, tete, acceptation, planStructure } = contexte.gate;
 
   let constat;
   try {
     const changementsDepot = (await deps.gate.verifierDepot?.()) ?? [];
     if (changementsDepot.length) return deps.escalader('scope', changementsDepot);
-    const { entrees, alertes } = await releverDiff(depot, go, tete);
+    const { entrees, alertes } = await releverDiff(depot, go, tete, planStructure);
     if (entrees.length) {
       return deps.escalader(
         'scope',
@@ -111,6 +112,7 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
       ...(isolation && { isolation }),
       depot,
       tete,
+      ...(planStructure && { go, planStructure }),
       commande: reglages.gate,
       delaiMs: reglages.delais.gate * 60_000,
       consignerGroupe: contexte.gate.consignerGroupe,
