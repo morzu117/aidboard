@@ -7,7 +7,7 @@ CREATE TABLE boucles (
   id TEXT PRIMARY KEY NOT NULL,
   sujet_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
   phase TEXT NOT NULL CHECK (phase IN (
-    'decouverte', 'plan', 'attente_go', 'acceptation', 'dev', 'gate', 'revue',
+    'decouverte', 'attente_decouverte', 'plan', 'attente_go', 'acceptation', 'dev', 'gate', 'revue',
     'triage', 'livraison_prete', 'escalade', 'arretee', 'merge_en_cours', 'mergee'
   )),
   tete TEXT NOT NULL CHECK (length(tete) = 40),

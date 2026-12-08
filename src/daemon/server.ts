@@ -311,6 +311,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     for (const [suffixe, commande] of [
       ['', 'lancer'],
       ['/go', 'go'],
+      ['/valider-decouverte', 'valider_decouverte'],
       ['/reponse', 'reponse'],
       ['/arreter', 'arreter'],
     ] as const) {

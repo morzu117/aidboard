@@ -80,6 +80,7 @@ boucle:
     expect(await lireReglagesBoucle(depot, go)).toEqual({
       phases: ['plan', 'dev', 'review', 'triage', 'retro'],
       gate: undefined,
+      arretDecouverte: true,
       redevCap: 2,
       envCap: 3,
       echelle: [

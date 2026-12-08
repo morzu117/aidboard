@@ -130,6 +130,7 @@ export interface EtatBoucle {
   chronologie?: import('./mesures.js').ChronologieBoucle;
   phase:
     | Etape
+    | 'attente_decouverte'
     | 'attente_go'
     | 'triage'
     | 'livraison_prete'
@@ -163,6 +164,7 @@ export interface EtatBoucle {
 
 export type EvenementBoucle =
   | { type: 'decouverte_terminee' | 'decouverte_repondue' }
+  | { type: 'decouverte_a_valider' | 'decouverte_validee' }
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
   | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
   | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
@@ -317,6 +319,11 @@ export function transition(
   }
 
   const transitions: { [T in EvenementBoucle['type']]: () => ResultatTransition } = {
+    decouverte_a_valider: () =>
+      etat.phase === 'decouverte'
+        ? modifier({ phase: 'attente_decouverte', etapes: clore('pass') })
+        : inchange,
+    decouverte_validee: () => (etat.phase === 'attente_decouverte' ? lancer('plan') : inchange),
     decouverte_terminee: () =>
       etat.phase === 'decouverte' ? lancer('plan', { ...etat, etapes: clore('pass') }) : inchange,
     decouverte_repondue: () => (etat.phase === 'escalade' ? lancer('decouverte') : inchange),

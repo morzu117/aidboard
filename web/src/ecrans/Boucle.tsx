@@ -19,6 +19,7 @@ function libelleEchelon(echelon: NonNullable<VueBoucle['historique'][number]['ec
 }
 const LIBELLES = {
   decouverte: 'Découverte',
+  attente_decouverte: 'Découverte à valider',
   plan: 'Plan',
   attente_go: 'En attente du GO',
   acceptation: 'Acceptation',
@@ -86,6 +87,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
   const [enCours, setEnCours] = useState(false);
   const [reponse, setReponse] = useState('');
   const [demande, setDemande] = useState('');
+  const [refusDecouverte, setRefusDecouverte] = useState<string[]>([]);
   const [refusDemande, setRefusDemande] = useState('');
   const actualiser = useCallback(async () => {
     setVue(await client.request<VueBoucle>('GET', chemin));
@@ -155,6 +157,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
     setEnCours(true);
     setErreur('');
     if (suffixe === '') setRefusDemande('');
+    if (suffixe === '/valider-decouverte') setRefusDecouverte([]);
     try {
       const resultat = await client.request<{ confirmation?: string }>(
         'POST',
@@ -171,6 +174,14 @@ export function Boucle({ sujetId }: { sujetId: string }) {
         setRefusDemande(
           typeof classe === 'string' ? `Demande refusée : ${classe}` : 'Demande refusée',
         );
+      } else if (suffixe === '/valider-decouverte') {
+        const problemes = e instanceof AidApiError ? e.body.problemes : undefined;
+        setRefusDecouverte([
+          e instanceof Error ? e.message : String(e),
+          ...(Array.isArray(problemes)
+            ? problemes.filter((probleme): probleme is string => typeof probleme === 'string')
+            : []),
+        ]);
       } else {
         setErreur(e instanceof Error ? e.message : String(e));
       }
@@ -273,6 +284,25 @@ export function Boucle({ sujetId }: { sujetId: string }) {
               <p className="sujet-boucle-demande">{vue.demande}</p>
             </div>
           )}
+          {vue.phase === 'attente_decouverte' && (
+            <div>
+              <p className="sujet-boucle-demande">{vue.decouverte}</p>
+              <button
+                type="button"
+                className="bouton bouton--primaire"
+                data-node="boucle-valider-decouverte"
+                disabled={occupée}
+                onClick={() => void envoyer('/valider-decouverte')}
+              >
+                Valider la découverte
+              </button>
+              {refusDecouverte.length > 0 && (
+                <p role="alert" className="bandeau-erreur sujet-boucle-demande">
+                  {refusDecouverte.join('\n')}
+                </p>
+              )}
+            </div>
+          )}
           {vue.plan && <p className="sujet-boucle-plan">{vue.plan}</p>}
           {vue.phase === 'attente_go' && vue.brouillonInitial != null && vue.plan != null && (
             <EcartBrouillon brouillon={vue.brouillonInitial} plan={vue.plan} />
@@ -291,6 +321,16 @@ export function Boucle({ sujetId }: { sujetId: string }) {
           )}
           {(vue.escalade?.question || vue.escalade?.raison === 'questions_decouverte') && (
             <form className="sujet-boucle-reponse" onSubmit={repondre}>
+              {vue.escalade.raison === 'questions_decouverte' && (
+                <div>
+                  <h3 className="titre-panneau">Questions de la découverte</h3>
+                  <ul>
+                    {vue.escalade.constats?.map((question) => (
+                      <li key={question}>{question}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {vue.escalade.question && <p>{vue.escalade.question}</p>}
               <label>
                 Réponse
@@ -318,7 +358,9 @@ export function Boucle({ sujetId }: { sujetId: string }) {
           {vue.escalade &&
             !vue.escalade.question &&
             vue.escalade.raison !== 'questions_decouverte' && <p>{vue.escalade.raison}</p>}
-          {vue.escalade?.raison !== 'merge_refuse' && vue.escalade?.constats?.length ? (
+          {vue.escalade?.raison !== 'merge_refuse' &&
+          vue.escalade?.raison !== 'questions_decouverte' &&
+          vue.escalade?.constats?.length ? (
             <ul>
               {vue.escalade.constats.map((constat) => (
                 <li key={constat}>{constat}</li>

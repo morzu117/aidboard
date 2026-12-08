@@ -364,6 +364,8 @@ async function verifierVueBoucle(
         join(dossier, 'decouverte-a-rendre.json'),
         '```aid-decouverte\n{"schema":"aid-decouverte/1","integration":[],"reutilisable":[],"decisions":[],"incertitudes":[],"questions":[]}\n```',
       );
+      await verifierPhase('attente_decouverte', 'Découverte à valider');
+      expect(await commande(page, url + '/valider-decouverte')).toBe(200);
     }
     await verifierPhase('plan', 'Plan');
 

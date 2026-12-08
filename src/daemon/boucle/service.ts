@@ -135,6 +135,7 @@ interface EtatService extends EtatBoucle {
   plan?: string;
   decouverte?: string;
   empreinteDecouverte?: string;
+  teteDecouverte?: string;
   erreursDecouverte?: number;
   reponsesDecouverte?: ReponseDecouverte[];
   empreinteReponsesDecouverteAuGo?: string;
@@ -231,6 +232,7 @@ const executerFichier = promisify(execFile);
 function attendPreparation(etat: EtatBoucle) {
   const sousEtat = etat.etapes.at(-1)?.sousEtat;
   return (
+    etat.phase === 'attente_decouverte' ||
     etat.phase === 'attente_go' ||
     etat.phase === 'escalade' ||
     (etat.phase === 'merge_en_cours' && (sousEtat === 'ci' || sousEtat === 'attente'))
@@ -405,7 +407,11 @@ export class ServiceBoucle {
   private actualiserChronologie(boucle: Boucle, maintenant: number, monotone: number) {
     const { etat } = boucle;
     const chronologie = (etat.chronologie ??= { attentes: [] });
-    if (etat.phase === 'attente_go' || etat.phase === 'escalade') {
+    if (
+      etat.phase === 'attente_decouverte' ||
+      etat.phase === 'attente_go' ||
+      etat.phase === 'escalade'
+    ) {
       chronologie.attenteDepuis ??= maintenant;
     } else if (chronologie.attenteDepuis !== undefined) {
       chronologie.attentes.push([chronologie.attenteDepuis, maintenant]);
@@ -560,6 +566,10 @@ export class ServiceBoucle {
     }
     const courante = etat?.etapes.at(-1);
     const plan = etat?.phase === 'attente_go' ? this.page(etat, sujet, 'plan') : etat?.plan;
+    const decouverte =
+      etat?.phase === 'attente_decouverte'
+        ? this.page(etat, sujet, 'decouverte')
+        : etat?.decouverte;
     const escalade = etat?.escalade;
     const typeCourant = etat?.phase === 'merge_en_cours' ? 'merge' : etat?.phase;
     // Les projections antérieures au merge sur preuves peuvent omettre le mode.
@@ -583,7 +593,7 @@ export class ServiceBoucle {
         demande: etat.demande,
         empreinteDemande: etat.empreinteDemande,
       }),
-      ...(etat?.decouverte && { decouverte: textePublic(etat.decouverte) }),
+      ...(decouverte !== undefined && { decouverte: textePublic(decouverte) }),
       ...(etat?.empreinteDemandeAuGo && { empreinteDemandeAuGo: etat.empreinteDemandeAuGo }),
       ...(etat?.empreinteReponsesDecouverteAuGo && {
         empreinteReponsesDecouverteAuGo: etat.empreinteReponsesDecouverteAuGo,
@@ -1127,6 +1137,32 @@ export class ServiceBoucle {
     });
   }
 
+  validerDecouverte(sujetId: string) {
+    return this.avecVerrou(sujetId, async () => {
+      const boucle = this.exiger(sujetId, 'attente_decouverte');
+      const sujet = this.sujet(sujetId);
+      const { etat } = boucle;
+      const teteDecouverte = etat.etapes.at(-1)?.teteDepart ?? etat.tete;
+      if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== teteDecouverte)
+        throw new AidHttpError(409, 'tete_changee');
+
+      const texte = this.page(etat, sujet, 'decouverte') ?? '';
+      const resultat = await this.verifierPageDecouverte(etat, sujet, teteDecouverte, texte);
+      const changements = await this.verifierDepot(boucle, sujet);
+      if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== teteDecouverte)
+        throw new AidHttpError(409, 'tete_changee');
+      if (changements.length) throw new AidHttpError(409, 'scope', { problemes: changements });
+      if (resultat.problemes)
+        throw new AidHttpError(409, 'decouverte_invalide', { problemes: resultat.problemes });
+      if (resultat.questions.length)
+        throw new AidHttpError(409, 'questions_ouvertes', { problemes: resultat.questions });
+
+      this.gelerDecouverte(etat, teteDecouverte, texte);
+      etat.interventions = (etat.interventions ?? 0) + 1;
+      await this.appliquer(boucle, sujet, { type: 'decouverte_validee' });
+    });
+  }
+
   go(sujetId: string) {
     const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
@@ -1141,7 +1177,11 @@ export class ServiceBoucle {
         throw new AidHttpError(409, 'Les réglages git ont changé avant le GO');
       }
       const tete = await this.git(sujet, 'rev-parse', 'HEAD');
-      if (tete !== (boucle.etat.go ?? boucle.etat.etapes[0]?.teteDepart ?? boucle.etat.tete)) {
+      const { teteDecouverte } = boucle.etat;
+      if (
+        (teteDecouverte !== undefined && tete !== teteDecouverte) ||
+        tete !== (boucle.etat.go ?? boucle.etat.etapes[0]?.teteDepart ?? boucle.etat.tete)
+      ) {
         await this.escalader(boucle, 'scope', ['La tête a changé avant le GO']);
         throw new AidHttpError(409, 'La tête a changé avant le GO');
       }
@@ -2028,8 +2068,12 @@ export class ServiceBoucle {
     );
   }
 
-  private async terminerDecouverte(boucle: Boucle, sujet: Sujet, etape: Tentative, texte: string) {
-    const { etat } = boucle;
+  private async verifierPageDecouverte(
+    etat: EtatService,
+    sujet: Sujet,
+    tete: string,
+    texte: string,
+  ) {
     const index = etat.dossier?.sources.index.etat === 'pret' ? this.deps.index : undefined;
     const resultat =
       Buffer.byteLength(texte) > TAILLE_MAX_REPONSE_BOUCLE
@@ -2044,7 +2088,7 @@ export class ServiceBoucle {
                   'ls-tree',
                   '-z',
                   '--full-tree',
-                  etat.tete,
+                  tete,
                   '--',
                   ref,
                 );
@@ -2063,8 +2107,21 @@ export class ServiceBoucle {
             },
             this.deps.hotesPrives,
           );
+    return resultat;
+  }
+
+  private gelerDecouverte(etat: EtatService, tete: string, texte: string) {
+    etat.decouverte = texte;
+    etat.empreinteDecouverte = createHash('sha256').update(texte).digest('hex');
+    etat.teteDecouverte = tete;
+  }
+
+  private async terminerDecouverte(boucle: Boucle, sujet: Sujet, etape: Tentative, texte: string) {
+    const { etat } = boucle;
+    const tete = etape.teteDepart ?? etat.tete;
+    const resultat = await this.verifierPageDecouverte(etat, sujet, tete, texte);
     const changements = await this.verifierDepot(boucle, sujet);
-    if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== etat.tete)
+    if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== tete)
       changements.push('La tête a changé pendant la découverte');
     if (changements.length) return this.escalader(boucle, 'scope', changements);
     if (resultat.problemes) {
@@ -2080,7 +2137,6 @@ export class ServiceBoucle {
     }
     await this.enregistrerReponse(boucle, sujet, 'decouverte', texte);
     etat.decouverte = texte;
-    etat.empreinteDecouverte = createHash('sha256').update(texte).digest('hex');
     if (resultat.questions.length) {
       const raison =
         (etat.reponsesDecouverte?.length ?? 0) >= 3
@@ -2089,6 +2145,11 @@ export class ServiceBoucle {
       return this.escalader(boucle, raison, resultat.questions);
     }
     if (etape.agentId) await this.deps.agents.arreter(etape.agentId);
+    if (etat.reglages?.arretDecouverte !== false) {
+      await this.appliquer(boucle, sujet, { type: 'decouverte_a_valider' });
+      return;
+    }
+    this.gelerDecouverte(etat, tete, texte);
     await this.appliquer(boucle, sujet, { type: 'decouverte_terminee' });
   }
 
@@ -2683,7 +2744,12 @@ export class ServiceBoucle {
               await this.piloterMerge(boucle, this.sujet(id));
               return;
             }
-            if (!boucle || terminal(boucle.etat.phase) || boucle.etat.phase === 'attente_go')
+            if (
+              !boucle ||
+              terminal(boucle.etat.phase) ||
+              boucle.etat.phase === 'attente_go' ||
+              boucle.etat.phase === 'attente_decouverte'
+            )
               return;
             const sujet = this.sujet(id);
             if (await this.planChange(boucle, sujet)) return;

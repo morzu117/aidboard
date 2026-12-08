@@ -14,6 +14,11 @@ au plus 30 entrées et la liste des questions au plus 10. Une source a le type
 (nom dans l'index). Une question porte uniquement un texte. Laisse la liste
 des questions vide quand la demande est suffisamment claire.
 
+- `integration` indique où la demande se branche dans l’existant.
+- `reutilisable` recense ce qui existe déjà et sert à répondre à la demande.
+- `decisions` recense les décisions déjà prises qui imposent des contraintes pour la suite.
+- `incertitudes` indique ce qui reste inconnu sans bloquer la suite.
+
 ```aid-decouverte
 {
   "schema": "aid-decouverte/1",
@@ -21,6 +26,6 @@ des questions vide quand la demande est suffisamment claire.
   "reutilisable": [{"texte": "Documentation du projet", "source": {"type": "chemin", "ref": "README.md"}}],
   "decisions": [],
   "incertitudes": [],
-  "questions": [{"texte": "Quel format faut-il produire ?"}]
+  "questions": []
 }
 ```

@@ -37,6 +37,7 @@ guardrails:
 phases: [plan, dev, review, triage, retro]
 
 boucle:
+  arret_decouverte: true
   echelle:
     claude:
       - { fournisseur: claude, modele: sonnet }

@@ -211,6 +211,8 @@ export function creerActionsConfirmation(
         switch (commande) {
           case 'lancer':
             return boucle.lancer(topicId, demande);
+          case 'valider_decouverte':
+            return boucle.validerDecouverte(topicId);
           case 'go':
             return boucle.go(topicId);
           case 'reponse':

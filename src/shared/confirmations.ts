@@ -13,7 +13,7 @@ import { sha256Hex } from './sha256.js';
 export interface ParametresActions {
   boucle: {
     topicId: string;
-    commande: 'lancer' | 'go' | 'reponse' | 'arreter';
+    commande: 'lancer' | 'go' | 'reponse' | 'arreter' | 'valider_decouverte';
     reponse: string | null;
     demande?: string;
   };
@@ -249,7 +249,7 @@ const schemas: Record<ActionConfirmee, Record<string, Validation>> = {
   desarmement: {},
   boucle: {
     topicId: identifiant,
-    commande: choix('lancer', 'go', 'reponse', 'arreter'),
+    commande: choix('lancer', 'go', 'reponse', 'arreter', 'valider_decouverte'),
     reponse: nullable(texte(4096)),
   },
   essai: {},

@@ -18,6 +18,7 @@ type StrategieMerge = 'merge' | 'squash';
 type Delais = Record<'plan' | 'acceptation' | 'dev' | 'gate' | 'revue' | 'merge' | 'ci', number>;
 
 export interface ReglagesBoucle {
+  arretDecouverte: boolean;
   phases: string[];
   gate?: string;
   redevCap: number;
@@ -37,6 +38,7 @@ interface Manifeste {
   guardrails?: { redev_cap?: number; env_cap?: number };
   capabilities?: { dev_agent?: unknown; review_agent?: unknown };
   boucle?: {
+    arret_decouverte?: unknown;
     echelle?: unknown;
     livraison?: unknown;
     strategie_merge?: unknown;
@@ -111,6 +113,7 @@ export async function lireReglagesBoucle(
     guardrails: { redev_cap: number; env_cap: number };
     capabilities: { dev_agent: string; review_agent: string };
     boucle: {
+      arret_decouverte: boolean;
       echelle: Record<GenreAgent, Echelon[]>;
       livraison: ModeLivraison;
       strategie_merge: StrategieMerge;
@@ -152,11 +155,19 @@ export async function lireReglagesBoucle(
     throw new Error(`boucle.strategie_merge : stratégie refusée (${String(strategieMerge)})`);
   }
 
+  const arretDecouverte =
+    projet.boucle?.arret_decouverte === undefined
+      ? defauts.boucle.arret_decouverte
+      : projet.boucle.arret_decouverte;
+  if (typeof arretDecouverte !== 'boolean')
+    throw new Error('boucle.arret_decouverte : booléen attendu');
+
   const { quota_max: quotaMax, quota_age_max: quotaAgeMax } = {
     ...defauts.boucle.preparation,
     ...projet.boucle?.preparation,
   };
   return {
+    arretDecouverte,
     preparation: {
       quotaMax:
         typeof quotaMax === 'number' && Number.isFinite(quotaMax) && quotaMax >= 1

@@ -31,6 +31,8 @@ Désigne le sujet suivant ou retire la désignation.
 Affiche la préparation du sujet suivant.
         aid boucle lancer <sujet> [--demande <texte> | --demande-fichier <chemin>]
 Lance une boucle avec une demande facultative.
+        aid boucle valider-decouverte <sujet> [--json]
+Valide la page de découverte et lance le plan.
   --json      affiche la réponse de l'API en JSON
   -h, --help  affiche cette aide`;
 
@@ -152,6 +154,28 @@ export async function runBoucle(args: string[]): Promise<number> {
     if (values.aucun) {
       console.error(AIDE);
       return 1;
+    }
+    if (commande === 'valider-decouverte' && sujet && positionals.length === 2) {
+      const { status, json } = await callDaemon(
+        resolveTarget(resolvePaths()),
+        'POST',
+        `/api/topics/${encodeURIComponent(sujet)}/boucle/valider-decouverte`,
+      );
+      if (status !== 200 && status !== 202) {
+        const problemes = Array.isArray(json.problemes) ? json.problemes : [];
+        console.error(
+          [json.error ?? `Validation impossible (HTTP ${status})`, ...problemes].join('\n'),
+        );
+        return 1;
+      }
+      console.log(
+        values.json
+          ? JSON.stringify(json, null, 2)
+          : status === 202
+            ? 'Confirmation en attente.'
+            : 'Découverte validée.',
+      );
+      return 0;
     }
     if (
       (commande !== 'mesures' &&

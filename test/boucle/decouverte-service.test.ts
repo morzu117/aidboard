@@ -160,6 +160,8 @@ test('une page valide avec chemin de la tête du sujet, page mémoire et symbole
   });
   await t.lancer();
   await t.finir(0, texte);
+  await t.attendrePhase('attente_decouverte');
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
   await expect
     .poll(
       () => {
@@ -446,6 +448,8 @@ test('un index prêt refuse le symbole absent puis accepte le symbole qu’il re
   expect(symbols.mock.calls.map(([, requete]) => requete)).toContain('carnetIntrouvable');
 
   t.terminer(pid, page({ reutilisable: [entree('symbole', 'lireCarnet')] }));
+  await t.attendrePhase('attente_decouverte');
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
   await t.attendrePhase('plan');
   expect(symbols.mock.calls.map(([, requete]) => requete)).toContain('lireCarnet');
 }, 15_000);
@@ -506,6 +510,8 @@ test('des questions valides arrêtent la boucle puis la réponse relance une dé
   expect(bloc).not.toBeNull();
   for (const texte of [...questions, reponse]) expect(bloc![2]).toContain(texte);
   await t.finir(1, page());
+  await t.attendrePhase('attente_decouverte');
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
   await t.attendrePhase('plan');
 }, 15_000);
 
@@ -580,6 +586,10 @@ test('le GO gèle l’empreinte des paires questions et réponse dans leur ordre
   for (const [indice, { reponse }] of reponses.entries()) {
     expect((await t.repondreBoucle(courant, reponse)).statusCode).toBe(200);
     await t.finir(indice + 1, indice === 0 ? avecQuestions() : page());
+    if (indice === 1) {
+      await t.attendrePhase('attente_decouverte');
+      expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
+    }
     await t.attendrePhase(indice === 0 ? 'escalade' : 'plan');
   }
   await t.finir(3, '# Plan\n\nPréparer le carnet.\n\n```perimetre\n["note.md"]\n```');
@@ -750,3 +760,52 @@ test('le rôle définit les quatre listes de constats et laisse les questions de
   expect.soft(definitions).toMatch(/`incertitudes`[^.]*(?:inconnu|incertain)[^.]*sans bloqu/i);
   expect(JSON.parse(exemple![1]!)).toHaveProperty('questions', []);
 });
+
+test('la validation enregistre le commit de départ et vérifie les chemins de la page relue dans son arbre', async () => {
+  const t = await temoin();
+  const teteDecouverte = t.worktreeTete();
+  await attendreValidation(t);
+  writeFileSync(join(t.worktree, 'fiche.md'), '# Fiche locale');
+  await reviserDecouverte(t, page({ integration: [entree('chemin', 'fiche.md')] }));
+  const refus = await t.commanderBoucle(courant, 'valider-decouverte');
+  expect(refus.statusCode).toBe(409);
+  expect(refus.body).toContain('integration[1]');
+  expect(t.etat().etat).not.toHaveProperty('teteDecouverte');
+
+  const correction = page({ integration: [entree('chemin', 'marqueur-base')] });
+  await reviserDecouverte(t, correction);
+
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
+  expect(t.etat().etat).toMatchObject({ teteDecouverte, decouverte: correction });
+}, 15_000);
+
+test('une tête différente au moment de valider donne tete_changee et ne gèle rien', async () => {
+  const t = await temoin();
+  await attendreValidation(t);
+  commitFile(t.worktree, 'fiche.md', '# Fiche');
+  await reviserDecouverte(t, page({ integration: [entree('chemin', 'fiche.md')] }));
+
+  const resultat = await t.commanderBoucle(courant, 'valider-decouverte');
+  expect(resultat.statusCode).toBe(409);
+  expect(resultat.body).toContain('tete_changee');
+  expect(t.etat().etat.phase).toBe('attente_decouverte');
+  expect(t.etat().etat).not.toHaveProperty('empreinteDecouverte');
+  expect(t.etat().etat).not.toHaveProperty('teteDecouverte');
+  expect(t.lancements()).toHaveLength(1);
+}, 15_000);
+
+test('le GO escalade avec scope si la tête diffère de la découverte validée', async () => {
+  const t = await temoin();
+  await attendreValidation(t);
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
+  await t.finir(1, '# Plan\n\nPréparer le carnet.\n\n```perimetre\n["note.md"]\n```');
+  await t.attendrePhase('attente_go');
+  commitFile(t.worktree, 'fiche.md', '# Fiche');
+  // Un GO antérieur à cette reprise concorde avec HEAD, mais pas avec la découverte.
+  t.db
+    .prepare("UPDATE boucles SET donnees = json_set(donnees, '$.go', ?) WHERE id = ?")
+    .run(t.worktreeTete(), t.etat().id);
+
+  expect((await t.commanderBoucle(courant, 'go')).statusCode).toBe(409);
+  expect(t.etat().etat).toMatchObject({ phase: 'escalade', escalade: { raison: 'scope' } });
+}, 15_000);

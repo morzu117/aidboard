@@ -103,6 +103,8 @@ test('le GO persiste l’empreinte de la demande avec celle du plan et ne transm
     decouverte.pid,
     '```aid-decouverte\n{"schema":"aid-decouverte/1","integration":[],"reutilisable":[],"decisions":[],"incertitudes":[],"questions":[]}\n```',
   );
+  await expect.poll(() => t.service.lire(courant).phase).toBe('attente_decouverte');
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
   const plan = await t.attendreLancement(1);
   await t.attendreTour(plan.pid);
   t.terminer(plan.pid, '# Plan\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```');
