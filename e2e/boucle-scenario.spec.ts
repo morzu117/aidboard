@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -19,7 +20,7 @@ import {
   poserTemoinGitBoucle,
 } from '../test/boucle/temoin-git.js';
 import { capturerBoutons } from './captures-boutons.js';
-import { createTopic, registerWorkspace } from './helpers.js';
+import { createTopic, registerWorkspace, state } from './helpers.js';
 import { expect, test as base, type Page } from './test.js';
 
 const cli = join(import.meta.dirname, '../dist/cli/aid.js');
@@ -28,9 +29,50 @@ const port = Number(process.env.AID_E2E_PORT ?? 4871) + 13;
 const origine = `http://127.0.0.1:${port}`;
 
 type Mode =
-  'nominal' | 'sans-artefact' | 'gate-rouge' | 'revue-vide' | 'arret' | 'double-go' | 'redemarrage';
+  | 'nominal'
+  | 'sans-artefact'
+  | 'gate-rouge'
+  | 'revue-vide'
+  | 'arret'
+  | 'double-go'
+  | 'redemarrage'
+  | 'plan-structure';
 type Vue = ReturnType<ServiceBoucle['lire']>;
 type Trace = { role: string; evenement: string; session: string };
+
+const pasPlan = [
+  {
+    id: '76.2',
+    titre: 'Rédiger le carnet',
+    type: 'code',
+    effort: 'fort',
+    justification: 'Plusieurs sources alimentent le carnet.',
+    critere: 'Le carnet affiche son titre.',
+    apres: [],
+    perimetre: ['src/nouveau/**'],
+  },
+  {
+    id: '76.3',
+    titre: 'Préparer le carnet',
+    type: 'echafaudage',
+    effort: 'leger',
+    commande: 'npm run carnet:build',
+    apres: ['76.2'],
+    perimetre: ['src/base.ts'],
+  },
+];
+
+function planStructure(lecture: string) {
+  return (
+    'Écrire la note et vérifier son contenu.\n\n```aid-plan\n' +
+    JSON.stringify({
+      schema: 'aid-plan/1',
+      intention: 'Organiser un carnet fictif.',
+      pas: [{ ...pasPlan[0], lit: [lecture] }, pasPlan[1]],
+    }) +
+    '\n```'
+  );
+}
 
 const phase = (page: Page) => page.getByTestId('boucle-phase');
 const ouvrir = (page: Page) => page.getByRole('button', { name: 'Boucle', exact: true }).click();
@@ -62,6 +104,7 @@ const test = base.extend<{
     processusAgents: () => string[];
     pids: () => number[];
     redemarrer: () => Promise<void>;
+    reviserPlan: (texte: string) => Promise<void>;
   };
 }>({
   mode: ['nominal', { option: true }],
@@ -110,9 +153,22 @@ const test = base.extend<{
     }
 
     try {
-      writeFileSync(join(dossier, 'scenario'), mode);
+      writeFileSync(join(dossier, 'scenario'), mode === 'plan-structure' ? 'nominal' : mode);
       const scriptAgent = join(dossier, 'agent.mjs');
       copyFileSync(faux, scriptAgent);
+      if (mode === 'plan-structure') {
+        const source = readFileSync(scriptAgent, 'utf8');
+        const branchePlan = /(^[ \t]*case 'plan':\n)[\s\S]*?(?=^[ \t]*case 'acceptation':)/m;
+        expect(source).toMatch(branchePlan);
+        writeFileSync(
+          scriptAgent,
+          source.replace(
+            branchePlan,
+            (_branche, ouverture: string) =>
+              ouverture + '      return ' + JSON.stringify(planStructure('src/base.ts')) + ';\n',
+          ),
+        );
+      }
       writeFileSync(
         join(dossier, 'config.yaml'),
         `port: ${port}\nagents:\n  transport: stream\nmemory:\n  embeddings:\n    provider: off\nstructural:\n  engine: off\n`,
@@ -151,6 +207,11 @@ const test = base.extend<{
           '    test/: "node --test {fichiers}"',
         ].join('\n') + '\n',
       );
+      if (mode === 'plan-structure') {
+        mkdirSync(join(depot, 'src'));
+        commitFile(depot, 'src/base.ts', 'export {};');
+        commitFile(depot, 'package.json', '{"scripts":{"carnet:build":"exit 0"}}');
+      }
       sh(depot, 'push', '-q', 'origin', 'HEAD');
       env.PATH = poserTemoinGitBoucle(dossier, depot, undefined, env.PATH).chemin;
       await demarrer();
@@ -169,6 +230,24 @@ const test = base.extend<{
           const reponse = await page.request.get(url, { headers: { 'x-aid-cockpit': '1' } });
           expect(reponse.ok()).toBe(true);
           return reponse.json() as Promise<Vue>;
+        },
+        reviserPlan: async (texte) => {
+          const fiche = (await state(page)).topics.find(({ id }) => id === sujet);
+          if (!fiche || !('slug' in fiche) || typeof fiche.slug !== 'string') {
+            throw new Error('Slug du sujet fictif absent');
+          }
+          const statut = await page.evaluate(
+            async ({ slug, texte }) =>
+              (
+                await fetch(`/api/memory/pages/aid/plan/${slug}`, {
+                  method: 'PUT',
+                  headers: { 'x-aid-cockpit': '1', 'content-type': 'application/json' },
+                  body: JSON.stringify({ text: texte, mode: 'force' }),
+                })
+              ).status,
+            { slug: fiche.slug, texte },
+          );
+          expect(statut).toBe(200);
         },
         traces: (role, evenement) =>
           lignes('agents.jsonl')
@@ -391,5 +470,76 @@ test.describe('redémarrage', () => {
     });
     expect(traces('dev', 'lancement')).toEqual(lancements);
     expect(processusAgents()).toEqual(processusAvant);
+  });
+});
+
+test.describe('plan structuré', () => {
+  test.use({ mode: 'plan-structure' });
+
+  test('le GO affiche les problèmes de la page modifiée puis accepte sa correction', async ({
+    scenario,
+  }) => {
+    const { page, lire, reviserPlan } = scenario;
+    const bouton = page.getByTestId('boucle-go');
+    const panneau = page.getByRole('region', { name: 'Boucle', exact: true });
+    await expect(bouton).toHaveAttribute('data-node', 'boucle-go');
+    await capturerBoutons(page, 'plan-structure-attente-go', bouton);
+    for (const libelle of [
+      /^76\.2$/,
+      /^Rédiger le carnet$/,
+      /^code$/i,
+      /^fort$/i,
+      /^Plusieurs sources alimentent le carnet\.$/,
+      /^Le carnet affiche son titre\.$/,
+      /^76\.3$/,
+      /^Préparer le carnet$/,
+      /^[eé]chafaudage$/i,
+      /^l[eé]ger$/i,
+      /^npm run carnet:build$/,
+      /^src\/nouveau$/,
+    ]) {
+      await expect
+        .soft(panneau.getByText(libelle).first(), `Le panneau GO présente ${libelle}.`)
+        .toBeVisible({ timeout: 800 });
+    }
+
+    const attendreGo = () =>
+      page.waitForResponse(
+        (reponse) =>
+          new URL(reponse.url()).pathname.endsWith('/boucle/go') &&
+          reponse.request().method() === 'POST',
+      );
+    await reviserPlan(planStructure('src/fichier-introuvable.ts'));
+    const [refus] = await Promise.all([attendreGo(), cliquer(page, 'go')]);
+    expect(refus.status()).toBe(409);
+    const diagnostic = await refus.json();
+    expect(diagnostic).toMatchObject({
+      erreur: 'plan_infaisable',
+      problemes: [expect.stringMatching(/^pas 76\.2\s*:.*src\/fichier-introuvable\.ts/i)],
+    });
+    const alerte = panneau.getByRole('alert').filter({ hasText: diagnostic.problemes[0] });
+    await expect(alerte).toBeVisible();
+    const [positionAlerte, positionGo] = await Promise.all([
+      alerte.boundingBox(),
+      bouton.boundingBox(),
+    ]);
+    expect(positionAlerte).not.toBeNull();
+    expect(positionGo).not.toBeNull();
+    const ecartVertical = Math.max(
+      positionGo!.y - positionAlerte!.y - positionAlerte!.height,
+      positionAlerte!.y - positionGo!.y - positionGo!.height,
+    );
+    expect(ecartVertical).toBeLessThanOrEqual(160);
+    await expect(bouton).toBeEnabled();
+    expect(await lire()).toMatchObject({ phase: 'attente_go', escalade: null });
+    await capturerBoutons(page, 'plan-structure-go-refuse', alerte);
+
+    await reviserPlan(planStructure('src/base.ts'));
+    const [succes] = await Promise.all([attendreGo(), cliquer(page, 'go')]);
+    expect(succes.status()).toBe(200);
+    await expect(alerte).toHaveCount(0);
+    await expect(phase(page)).toHaveText('Acceptation');
+    expect(await lire()).toMatchObject({ phase: 'acceptation' });
+    await capturerBoutons(page, 'plan-structure-go-accepte', phase(page));
   });
 });
