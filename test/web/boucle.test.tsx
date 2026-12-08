@@ -108,3 +108,38 @@ test('affiche la question et transmet le texte par POST à /boucle/reponse', asy
     }),
   );
 });
+
+test('le champ Demande est facultatif, compte les caractères et transmet le texte au lancement', async () => {
+  const h = await ouvrir(null, undefined, { [`POST ${route}`]: json(200, {}) });
+  const champ = await screen.findByRole('textbox', { name: 'Demande' });
+  const lancer = screen.getByRole('button', { name: 'Lancer' });
+  expect(champ.hasAttribute('required')).toBe(false);
+  expect(champ.getAttribute('data-node')).toBeTruthy();
+  expect(screen.getByText(/^0\s*\/\s*4\s?000(?: caractères)?$/)).toBeTruthy();
+  expect(lancer).toHaveProperty('disabled', false);
+  const demande = 'Une note.';
+  await userEvent.type(champ, demande);
+  expect(screen.getByText(/^9\s*\/\s*4\s?000(?: caractères)?$/)).toBeTruthy();
+  await userEvent.click(lancer);
+  await waitFor(() =>
+    expect(h.calls).toContainEqual({ method: 'POST', url: route, body: { demande } }),
+  );
+});
+
+test('la boucle affiche la demande en texte brut', async () => {
+  const demande = '<b>x</b> et **y**';
+  await ouvrir('plan', 'plan', {
+    [`GET ${route}`]: json(200, {
+      phase: 'plan',
+      etapeCourante: { ...etapePlan, issue: null },
+      historique: [],
+      plan: null,
+      escalade: null,
+      demande,
+      mesures: { tempsParEtapeMs: {}, interventionsHumaines: 0, redevs: 0 },
+    }),
+  });
+  const texte = await screen.findByText(demande, { exact: true });
+  expect(texte.textContent).toBe(demande);
+  expect(texte.querySelector('b, strong')).toBeNull();
+});

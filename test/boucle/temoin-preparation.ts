@@ -625,6 +625,13 @@ exec "$@"
     identifiantsClaude,
     service,
     designer,
+    lancerAvecDemande: (sujetId: string, demande: string) =>
+      d.app.inject({
+        method: 'POST',
+        url: `/api/topics/${sujetId}/boucle`,
+        headers,
+        payload: { demande },
+      }),
     tic,
     lire,
     mesures,

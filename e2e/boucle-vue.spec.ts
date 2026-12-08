@@ -14,7 +14,7 @@ import type { EtatBoucle } from '../src/daemon/boucle/etat.js';
 import { poserOrigineBoucle, poserTemoinGitBoucle } from '../test/boucle/temoin-git.js';
 import { capturerBoutons } from './captures-boutons.js';
 import { createTopic, registerWorkspace, state } from './helpers.js';
-import { expect, type Page, test } from './test.js';
+import { expect, type Browser, type Page, test } from './test.js';
 
 const cli = join(import.meta.dirname, '../dist/cli/aid.js');
 const faux = join(import.meta.dirname, '../test/fixtures/faux-agent-boucle.mjs');
@@ -41,9 +41,7 @@ async function commande(
   );
 }
 
-test('vue Boucle : chaque commande est active, affiche le refus du daemon, puis réussit', async ({
-  browser,
-}) => {
+async function verifierVueBoucle(browser: Browser, demande?: string) {
   const dossier = realpathSync(mkdtempSync(join(tmpdir(), 'aid-e2e-boucle-')));
   const env = {
     ...process.env,
@@ -136,9 +134,32 @@ test('vue Boucle : chaque commande est active, affiche le refus du daemon, puis 
     const onglet = bouton('ouvrir', 'Boucle');
     await expect(onglet).toHaveAttribute('data-node', 'boucle-ouvrir');
     await onglet.click();
-    await capturerBoutons(page, 'boucle-vide', bouton('lancer', 'Lancer'));
+    await capturerBoutons(
+      page,
+      demande === undefined ? 'boucle-vide' : 'boucle-demande-lancement',
+      bouton('lancer', 'Lancer'),
+    );
+    if (demande !== undefined) {
+      const champ = page.getByRole('textbox', { name: 'Demande' });
+      await expect(champ).toHaveAttribute('data-node', /.+/);
+      await champ.click();
+      await champ.fill(demande);
+    }
     await refuserPuisCliquer('lancer', 'Lancer', '');
     await verifierPhase('plan', 'Plan');
+
+    if (demande !== undefined) {
+      const texteDemande = page.getByText(demande, { exact: true });
+      await expect(texteDemande).toBeVisible();
+      await expect(texteDemande.locator('b, strong')).toHaveCount(0);
+      const lecture = await page.request.get(new URL(url, page.url()).href, {
+        headers: { 'x-aid-cockpit': '1' },
+      });
+      expect(lecture.ok()).toBe(true);
+      expect(await lecture.json()).toMatchObject({ demande });
+      await capturerBoutons(page, 'boucle-demande-affichee', texteDemande);
+      return;
+    }
     expect(await commande(page, url)).toBe(409);
 
     expect([200, 201]).toContain(
@@ -195,4 +216,14 @@ test('vue Boucle : chaque commande est active, affiche le refus du daemon, puis 
       rmSync(dossier, { recursive: true, force: true });
     }
   }
+}
+
+test('vue Boucle : chaque commande est active, affiche le refus du daemon, puis réussit', async ({
+  browser,
+}) => {
+  await verifierVueBoucle(browser);
+});
+
+test('vue Boucle : lance avec une demande, puis affiche son texte brut', async ({ browser }) => {
+  await verifierVueBoucle(browser, '<b>x</b> et **y**');
 });

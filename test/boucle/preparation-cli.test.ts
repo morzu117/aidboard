@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { runBoucle } from '../../src/cli/commands/boucle.js';
 
 const url = 'https://example.com';
@@ -81,4 +84,58 @@ it('preparation affiche le sujet, les tentatives, la raison et le brouillon', as
   expect(texte).toMatch(/\b2\b/);
   expect(texte).toContain(etat.raisonArret);
   expect(texte).toContain(etat.brouillon);
+});
+
+const routeLancer = url + '/api/topics/tp_1/boucle';
+const demande = 'Préciser le format de la note.';
+
+it('lancer --demande transmet le texte au daemon', async () => {
+  const { appel } = repondre({ phase: 'plan' });
+  expect(await runBoucle(['lancer', 'tp_1', '--demande', demande])).toBe(0);
+  expect(appel).toHaveBeenCalledExactlyOnceWith(
+    routeLancer,
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ demande }) }),
+  );
+});
+
+function fichierDemande(texte?: string) {
+  const dossier = mkdtempSync(join(tmpdir(), 'aid-demande-cli-'));
+  onTestFinished(() => rmSync(dossier, { recursive: true, force: true }));
+  const fichier = join(dossier, 'demande.txt');
+  if (texte !== undefined) writeFileSync(fichier, texte);
+  return fichier;
+}
+
+it('lancer --demande-fichier transmet le contenu UTF-8 au daemon', async () => {
+  const { appel } = repondre({ phase: 'plan' });
+  const fichier = fichierDemande(demande);
+  expect(await runBoucle(['lancer', 'tp_1', '--demande-fichier', fichier])).toBe(0);
+  expect(appel).toHaveBeenCalledExactlyOnceWith(
+    routeLancer,
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ demande }) }),
+  );
+});
+
+it('lancer refuse les deux options ensemble sans appeler le daemon', async () => {
+  const { appel, erreur } = repondre({});
+  const fichier = fichierDemande(demande);
+  expect(
+    await runBoucle(['lancer', 'tp_1', '--demande', demande, '--demande-fichier', fichier]),
+  ).not.toBe(0);
+  expect(appel).not.toHaveBeenCalled();
+  const diagnostic = erreur.mock.calls.flat().join('\n');
+  expect(diagnostic).toContain('--demande');
+  expect(diagnostic).toContain('--demande-fichier');
+  expect(diagnostic).toMatch(/usage|incompatibl|mutuellement|ensemble|exclus|choisi|une seule/i);
+});
+
+it.each([
+  ['absent', undefined, /introuvable|absent|inexistant|ENOENT/i],
+  ['trop long', 'x'.repeat(4001), /trop long|4[\s\u00a0\u202f]?000/i],
+] as const)('lancer refuse un fichier %s sans appeler le daemon', async (_, texte, diagnostic) => {
+  const { appel, erreur } = repondre({});
+  const fichier = fichierDemande(texte);
+  expect(await runBoucle(['lancer', 'tp_1', '--demande-fichier', fichier])).not.toBe(0);
+  expect(appel).not.toHaveBeenCalled();
+  expect(erreur.mock.calls.flat().join('\n')).toMatch(diagnostic);
 });
