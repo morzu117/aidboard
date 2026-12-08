@@ -413,6 +413,21 @@ export class MemoryStore {
     }
   }
 
+  dernierReindex(): string | null {
+    const ligne = this.db.prepare('SELECT termine_le FROM memory_reindex WHERE id = 1').get() as
+      { termine_le: string } | undefined;
+    return ligne?.termine_le ?? null;
+  }
+
+  noterReindex(date: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO memory_reindex (id, termine_le) VALUES (1, ?)
+       ON CONFLICT (id) DO UPDATE SET termine_le = excluded.termine_le`,
+      )
+      .run(date);
+  }
+
   // Pour reindex : vide pages et index d'un coup.
   clear(): void {
     this.db.transaction(() => {

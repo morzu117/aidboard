@@ -374,6 +374,7 @@ export async function startDaemon(
       isolationGate: (sujetId, agentId) => agents.isolationGate(sujetId, agentId),
       db: opened,
       memory,
+      hotesPrives: config.hotesPrives,
       planifierMemoireEnAttente: () => {
         try {
           planifierMaintenance(true);
@@ -502,6 +503,7 @@ export async function startDaemon(
       bin: opts.codegraphBin ?? config.structural.bin,
       timeoutMs: config.structural.timeoutMs,
       exclude: config.structural.exclude,
+      db: opened,
     });
     // 12.3 : le service mesh existe seulement si une cell est configurée (D39) ; jamais de connexion automatique
     const meshes = new MeshRegistry({ config, db: opened, store, log });

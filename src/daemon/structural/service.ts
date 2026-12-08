@@ -1,4 +1,5 @@
-import type { ChildProcess } from 'node:child_process';
+import { type ChildProcess, execFileSync } from 'node:child_process';
+import type { Db } from '../db.js';
 import type {
   IndexEngine,
   IndexStatus,
@@ -15,9 +16,10 @@ export interface StructuralServiceOpts {
   bin?: string;
   timeoutMs?: number;
   exclude?: string[];
+  db?: Db;
 }
 
-// DS7 : comme gitLiveInfo pour git, l'état n'est jamais stocké — juste mis en cache 30 s par
+// DS7 : comme gitLiveInfo pour git, le statut du moteur est mis en cache 30 s par
 // chemin pour épargner un sous-processus à chaque GET /api/state.
 const STATUS_CACHE_MS = 30_000;
 
@@ -43,7 +45,7 @@ export class StructuralService {
   private readonly binPath: string | null;
   private readonly statusCache = new Map<string, { at: number; status: IndexStatus }>();
 
-  constructor(opts: StructuralServiceOpts) {
+  constructor(private readonly opts: StructuralServiceOpts) {
     this.engine = opts.engine;
     if (opts.engine === 'off') {
       this.impl = null;
@@ -69,7 +71,7 @@ export class StructuralService {
         'structural.init appelé avec engine = off : ne doit jamais arriver (detect aurait dû le filtrer)',
       );
     }
-    return this.impl.init(root, log);
+    return this.indexer('init', this.impl, root, log);
   }
 
   sync(root: string, log: number): ChildProcess {
@@ -78,14 +80,51 @@ export class StructuralService {
         'structural.sync appelé avec engine = off : ne doit jamais arriver (detect aurait dû le filtrer)',
       );
     }
-    return this.impl.sync(root, log);
+    return this.indexer('sync', this.impl, root, log);
   }
 
-  async status(root: string): Promise<IndexStatus> {
-    if (!this.impl) return OFF_STATUS;
+  private indexer(
+    commande: 'init' | 'sync',
+    moteur: StructuralIndex,
+    racine: string,
+    journal: number,
+  ): ChildProcess {
+    let commit: string | null = null;
+    if (this.opts.db) {
+      try {
+        const sha = execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: racine,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2_000,
+        }).trim();
+        if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) commit = sha;
+      } catch {
+        // Un index peut aussi être lancé hors d'un dépôt Git.
+      }
+    }
+    const processus = moteur[commande](racine, journal);
+    processus.once('exit', (code) => {
+      this.statusCache.delete(racine);
+      const db = this.opts.db;
+      if (code !== 0 || !db?.open) return;
+      db.prepare(
+        `INSERT INTO structural_commits (worktree, moteur, sha) VALUES (?, ?, ?)
+         ON CONFLICT (worktree, moteur) DO UPDATE SET sha = excluded.sha`,
+      ).run(racine, moteur.engine, commit);
+    });
+    return processus;
+  }
+
+  async status(root: string, { frais = false } = {}): Promise<IndexStatus> {
+    if (!this.impl) return this.opts.db ? { ...OFF_STATUS, commit: null } : OFF_STATUS;
     const cached = this.statusCache.get(root);
-    if (cached && Date.now() - cached.at < STATUS_CACHE_MS) return cached.status;
-    const status = await this.impl.status(root);
+    if (!frais && cached && Date.now() - cached.at < STATUS_CACHE_MS) return cached.status;
+    const statutMoteur = await this.impl.status(root);
+    const ligne = this.opts.db
+      ?.prepare('SELECT sha FROM structural_commits WHERE worktree = ? AND moteur = ?')
+      .get(root, this.engine) as { sha: string | null } | undefined;
+    const status = { ...statutMoteur, commit: ligne?.sha ?? null };
     this.statusCache.set(root, { at: Date.now(), status });
     return status;
   }

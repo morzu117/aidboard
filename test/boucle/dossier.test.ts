@@ -401,15 +401,97 @@ test.each([
 
   expect(Buffer.byteLength(texte, 'utf8')).toBeLessThanOrEqual(plafond);
   expect(JSON.parse(texte)).toEqual(dossier);
-  expect(dossier.coupes.length).toBeGreaterThan(0);
-  for (const coupe of dossier.coupes) {
-    expect(coupe).toMatchObject({ section: premiere, raison: 'plafond' });
-    expect(coupe.retires).toBeGreaterThan(0);
+  const notice = (p: MemoryPage) => ({ slug: p.slug, titre: p.title });
+  const noticeLecon = (p: MemoryPage) => ({
+    ...notice(p),
+    texte: p.body,
+    actualisee: p.updatedAt,
+  });
+  const sections = {
+    pages: [{ ...notice(fiche), extrait: fiche.body, score: 1 }],
+    decisions: [{ ...notice(choix), texte: choix.body, raison: choix.frontmatter.raison }],
+    lecons: [noticeLecon(lecon)],
+    leconsPlanification: pages
+      .filter((p) => p.namespace === 'lesson' && p.frontmatter.domaine === 'planification')
+      .map(noticeLecon),
+  };
+  const ordreMemoire = ['pages', 'decisions', 'lecons', 'leconsPlanification'] as const;
+  const ordre = ['index', ...ordreMemoire] as const;
+  const derniere = ordre.indexOf(premiere);
+  expect(dossier.coupes).toEqual(
+    ordre.slice(0, derniere + 1).map((section, position) => ({
+      section,
+      raison: 'plafond',
+      retires: section === 'index' ? 6 : position < derniere ? sections[section].length : 1,
+    })),
+  );
+  expect(dossier.index).toMatchObject({ donnees: [] });
+  const entrees = {
+    pages: dossier.pages,
+    decisions: dossier.decisions,
+    lecons: dossier.lecons,
+    leconsPlanification: dossier.leconsPlanification.retenues,
+  };
+  for (const section of ordreMemoire) {
+    const position = ordre.indexOf(section);
+    if (position < derniere) expect(entrees[section]).toEqual([]);
+    else if (position > derniere) expect(entrees[section]).toEqual(sections[section]);
+    else expect(entrees[section]).toHaveLength(sections[section].length - 1);
   }
   expect(texte.match(new RegExp(corpsVolumineux, 'g'))).toHaveLength(1);
-  if (premiere !== 'index') {
-    expect(dossier.coupes.reduce((total, coupe) => total + coupe.retires, 0)).toBe(1);
-  }
+});
+
+test('vide index et pages puis coupe des décisions avant de toucher aux leçons', async () => {
+  const fiche = page('exemple/cartographie/marais', 'p'.repeat(1_800));
+  const choix = ['a', 'b', 'c'].map((nom) =>
+    decision(`exemple/decision/${nom}`, nom.repeat(1_500)),
+  );
+  const lecons = ['a', 'b', 'c'].map((nom) =>
+    page(`lesson/cartographie/${nom}`, '漢'.repeat(6_900)),
+  );
+  const plan = page('lesson/planification/etapes');
+  const memoire = memoireFictive({
+    pages: [fiche, ...choix, ...lecons, plan],
+    hits: [resultat(fiche)],
+    liens: [
+      {
+        ...liensDecision(fiche, choix[0]!),
+        entrants: choix.flatMap((p) => liensDecision(fiche, p).entrants),
+      },
+    ],
+  });
+  const index = indexFictif(entree.tete, true, 'i'.repeat(1_800));
+  const { dossier, texte } = await assembler(memoire, index);
+
+  expect(Buffer.byteLength(texte, 'utf8')).toBeLessThanOrEqual(plafond);
+  expect(JSON.parse(texte)).toEqual(dossier);
+  const nombreRetire = choix.length - dossier.decisions.length;
+  expect(nombreRetire).toBeGreaterThan(0);
+  expect(nombreRetire).toBeLessThan(choix.length);
+  expect(dossier.coupes).toEqual([
+    { section: 'index', retires: 6, raison: 'plafond' },
+    { section: 'pages', retires: 1, raison: 'plafond' },
+    { section: 'decisions', retires: nombreRetire, raison: 'plafond' },
+  ]);
+  expect(dossier.index).toMatchObject({ donnees: [] });
+  expect(dossier.pages).toEqual([]);
+  expect(dossier.decisions.map((p) => p.slug)).toEqual(
+    choix.slice(0, choix.length - nombreRetire).map((p) => p.slug),
+  );
+  expect(dossier.lecons).toEqual(
+    lecons.map((p) => ({
+      slug: p.slug,
+      titre: p.title,
+      texte: p.body,
+      actualisee: p.updatedAt,
+    })),
+  );
+  expect(dossier.leconsPlanification).toEqual({
+    retenues: [
+      { slug: plan.slug, titre: plan.title, texte: plan.body, actualisee: plan.updatedAt },
+    ],
+    autres: 0,
+  });
 });
 
 test('retire la page au score le plus faible avant celle au score le plus élevé', async () => {

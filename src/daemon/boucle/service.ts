@@ -40,6 +40,8 @@ import { estFenetreQuotaClaude } from '../conversation/claude.js';
 import type { ReleveQuotaCompte } from '../conversation/driver.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
+import type { StructuralIndex } from '../structural/types.js';
+import { assemblerDossier } from './dossier.js';
 import { artefactPresent, executer, lireHandoffEtape } from './conducteur.js';
 import {
   comparerEmpreintes,
@@ -316,6 +318,8 @@ export class ServiceBoucle {
     private readonly deps: {
       db: Db;
       memory: MemoryService;
+      index?: StructuralIndex;
+      hotesPrives?: string[];
       porte?: Porte;
       evenements?: EventStore;
       agents: Agents;
@@ -344,6 +348,10 @@ export class ServiceBoucle {
   brancherPorte(porte: Porte, evenements: EventStore) {
     this.deps.porte = porte;
     this.deps.evenements = evenements;
+  }
+
+  brancherIndex(index: StructuralIndex) {
+    this.deps.index = index;
   }
 
   private avecVerrou<T>(sujetId: string, action: () => Promise<T>): Promise<T> {
@@ -562,6 +570,7 @@ export class ServiceBoucle {
       ...(courante?.type === 'merge' && { conditions: conditionsPubliques(courante) }),
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
+      ...(etat?.dossier && { dossier: etat.dossier }),
       ...(etat?.demande && {
         demande: etat.demande,
         empreinteDemande: etat.empreinteDemande,
@@ -1018,6 +1027,21 @@ export class ServiceBoucle {
       }
       const { reglages, livraisonRepli } = await this.reglages(sujet, tete);
       const manifeste = await this.manifeste(sujet, tete);
+      const { dossier } = await assemblerDossier(
+        {
+          titre: sujet.title,
+          demande,
+          namespace: manifeste.project?.namespace ?? 'aid',
+          racine: sujet.worktree,
+          tete,
+        },
+        {
+          memoire: this.deps.memory,
+          index: this.deps.index,
+          maintenant: this.maintenant,
+          hotesPrives: this.deps.hotesPrives,
+        },
+      );
       const debut = this.maintenant();
       const boucle: Boucle = {
         id: randomUUID(),
@@ -1034,6 +1058,7 @@ export class ServiceBoucle {
           redevs: 0,
           tete,
           empreintePlan: null,
+          dossier,
           ...(demande && {
             demande,
             empreinteDemande: createHash('sha256').update(demande).digest('hex'),
@@ -1414,6 +1439,7 @@ export class ServiceBoucle {
         empreintePlan: etat.empreintePlan ?? '',
         sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug, titre: sujet.title },
         demande: etape.type === 'plan' ? etat.demande : undefined,
+        dossier: etape.type === 'plan' && etat.dossier ? JSON.stringify(etat.dossier) : undefined,
         commitTests: etat.tests?.commits.join(', '),
         findings: etat.findings,
         passages: passages.filter((passage) => passage !== undefined),

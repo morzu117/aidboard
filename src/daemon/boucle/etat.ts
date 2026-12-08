@@ -2,6 +2,7 @@ import type { AidPassage } from '../../shared/aid-passage.js';
 import type { AidHandoff } from '../../shared/aid-handoff.js';
 import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
+import type { DossierDecouverte } from './dossier.js';
 import type { GroupeBoucle } from './groupes.js';
 import type { MesuresEtape } from './mesures.js';
 import type { GenreAgent, ModeLivraison, ReglagesBoucle } from './reglages.js';
@@ -148,6 +149,7 @@ export interface EtatBoucle {
   tete: string;
   empreintePlan: string | null;
   demande?: string;
+  dossier?: DossierDecouverte;
   empreinteDemande?: string;
   empreinteDemandeAuGo?: string;
   perimetre?: string[];

@@ -24,6 +24,7 @@ export interface IndexStatus {
   state: 'ready' | 'indexing' | 'stale' | 'unavailable';
   /** présent quand state === 'unavailable', ou state === 'stale' par worktreeMismatch */
   reason?: string;
+  commit?: string | null;
   indexedAt: string | null;
   files: number;
   symbols: number;

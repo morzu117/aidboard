@@ -12,6 +12,7 @@ import {
 } from '../../shared/memory.js';
 
 export interface MemoryHealth {
+  dernierReindex: string | null;
   pages: Record<string, number>;
   closed: number;
   links: { total: number; pendants: number };
@@ -196,11 +197,11 @@ export class MemoryService {
     q: string,
     scope: string | 'all',
     limit: number,
-    { closes = false } = {},
+    { closes = false, sansModele = false } = {},
   ): Promise<SearchResult> {
     const { store, hybrid } = this.deps;
     let vectorRanks: Map<string, RankedHit> | undefined;
-    const hybridEnabled = hybrid?.enabled();
+    const hybridEnabled = !sansModele && hybrid?.enabled();
     if (hybridEnabled && hybrid) {
       try {
         const [qv] = await hybrid.embedder.embed([q]);
@@ -345,12 +346,17 @@ export class MemoryService {
     return voisins;
   }
 
-  async health(): Promise<MemoryHealth> {
+  health(mode: 'reindex'): Promise<Pick<MemoryHealth, 'dernierReindex'>>;
+  health(): Promise<MemoryHealth>;
+  async health(mode?: 'reindex'): Promise<MemoryHealth | Pick<MemoryHealth, 'dernierReindex'>> {
+    const dernierReindex = this.deps.store.dernierReindex();
+    if (mode === 'reindex') return { dernierReindex };
     const { capture } = this.deps;
     const midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
     const jobs = this.deps.store.jobCounts();
     return {
+      dernierReindex,
       pages: this.deps.store.countByNamespace(),
       ...this.deps.store.derivedCounts(),
       retros: this.deps.store.retroCounts(),
@@ -608,6 +614,7 @@ ${texte}`
           this.deps.log?.(`reindex : ${f.slug} ignorée : ${(err as Error).message}`);
         }
       }
+      store.noterReindex(new Date().toISOString());
       return { pages };
     });
   }
