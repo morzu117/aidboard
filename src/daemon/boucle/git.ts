@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { delimiter, isAbsolute } from 'node:path';
 
 export function lireConfigGitGlobale() {
   const { GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME } = process.env;
@@ -20,7 +20,6 @@ export function configGitGlobale() {
 }
 
 const variablesGate = new Set([
-  'PATH',
   'HOME',
   'USER',
   'LOGNAME',
@@ -33,12 +32,14 @@ const variablesGate = new Set([
 ]);
 
 export function environnementGate(temporaire?: string): NodeJS.ProcessEnv {
+  const chemin = process.env.PATH?.split(delimiter).filter(isAbsolute).join(delimiter);
   return {
     ...Object.fromEntries(
       Object.entries(process.env).filter(
         ([nom]) => variablesGate.has(nom) || nom.startsWith('LC_'),
       ),
     ),
+    ...(chemin !== undefined && { PATH: chemin }),
     ...(temporaire && { TMPDIR: temporaire }),
   };
 }

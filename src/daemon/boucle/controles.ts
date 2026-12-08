@@ -75,7 +75,7 @@ export const commandeNpm = /^npm[ \t]+run[ \t]+([\w:][\w:.-]*)$/;
 
 export function cleNpmrcInterdite(contenu: string | undefined) {
   return contenu?.match(
-    /^\s*['"]?(?:npm_config_)?(script[-_]shell|node[-_]options)['"]?\s*(?:\[\s*\])?\s*(?==|[;#]|$)/im,
+    /^\s*['"]?(?:npm_config_)?(script[-_]shell|node[-_]options|workspaces?)['"]?\s*(?:\[\s*\])?\s*(?==|[;#]|$)/im,
   )?.[1];
 }
 
@@ -141,20 +141,14 @@ export async function verifierEchafaudage(
   if (installeDependances(commande, avant)) return 'installation de dépendances interdite';
 }
 
-function fichiersNommes(commande: string): string[] {
+function fichiersNommes(commande: string, suivis: ReadonlySet<string>): string[] {
+  const jetons = commande.replace(/['"]/g, '').split(/[\s;&|=]+/);
+  // Les arguments de -f et --file= sont aussi des jetons.
   const fichiers = new Set(
-    [...commande.matchAll(/(?:^|[\s"';&|])\.\/([^\s"';&|]+)/g)].map(([, chemin]) =>
-      posix.normalize(chemin!),
-    ),
+    jetons.map((jeton) => posix.normalize(jeton)).filter((fichier) => suivis.has(fichier)),
   );
   if (/(?:^|[\s;&|])(?:g?make)(?=\s|$)/.test(commande))
     for (const fichier of ['GNUmakefile', 'makefile', 'Makefile']) fichiers.add(fichier);
-  for (const [, chemin] of commande.matchAll(
-    /(?:^|[\s;&|])(?:(?:ba|z|da)?sh|node|python3?|ruby|perl)\s+['"]?([\w./-]+\.[\w.-]+)/g,
-  ))
-    fichiers.add(posix.normalize(chemin!));
-  for (const [, chemin] of commande.matchAll(/(?:^|\s)(?:-f\s+|--file=)([^\s;&|]+)/g))
-    fichiers.add(posix.normalize(chemin!));
   return [...fichiers];
 }
 
@@ -208,12 +202,13 @@ async function fichiersGeles(
       if (typeof script === 'string') commandes.push(script);
     }
   }
-  const fichiers = new Set(commandes.flatMap(fichiersNommes));
   const fichiersSuivis =
     inventaire ??
     (await lireGit(depot, ['ls-tree', '-r', '--name-only', '-z', '--end-of-options', go])).split(
       '\0',
     );
+  const suivis = new Set(fichiersSuivis);
+  const fichiers = new Set(commandes.flatMap((texte) => fichiersNommes(texte, suivis)));
   const configs = fichiersSuivis.filter(configTest);
   for (const config of configs) {
     const source = (await lireBlob(depot, go, config)) ?? '';

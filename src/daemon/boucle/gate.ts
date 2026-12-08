@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { produirePreuves } from '../../acceptation/preuve.js';
@@ -209,6 +210,19 @@ function tronquerJournal(texte: string, maximum: number) {
   return octets.subarray(0, maximum).toString();
 }
 
+async function trouverNpm(chemin: string) {
+  for (const dossier of chemin.split(delimiter).filter(isAbsolute)) {
+    const npm = join(dossier, 'npm');
+    try {
+      if (!(await stat(npm)).isFile()) continue;
+      await access(npm, constants.X_OK);
+      return npm;
+    } catch {
+      // Essayer l’entrée suivante du PATH.
+    }
+  }
+}
+
 export async function lancerGate({
   isolation,
   signal,
@@ -250,6 +264,11 @@ export async function lancerGate({
     const base = Object.fromEntries(
       Object.entries(environnement).filter(([nom]) => !/^(?:npm_config_|node_options$)/i.test(nom)),
     );
+    const npm = await trouverNpm(base.PATH ?? '');
+    function ajouterLigne(texte: string) {
+      const ligne = tronquerJournal(`\n${texte}\n`, journalMaxOctets);
+      journal = tronquerJournal(journal, journalMaxOctets - Buffer.byteLength(ligne)) + ligne;
+    }
     for (const etape of pas) {
       const nom = commandeNpm.exec(etape.commande)?.[1];
       let probleme: string | undefined;
@@ -261,9 +280,9 @@ export async function lancerGate({
       } catch {
         probleme = 'relecture de package.json ou de .npmrc impossible';
       }
-      const entete = tronquerJournal(`\nPas ${etape.id} : ${probleme ?? nom}\n`, journalMaxOctets);
-      journal = tronquerJournal(journal, journalMaxOctets - Buffer.byteLength(entete)) + entete;
-      if (!nom || probleme) return 'fail';
+      probleme ??= npm ? undefined : 'npm introuvable dans le PATH du gate';
+      ajouterLigne(`Pas ${etape.id} : ${probleme ?? nom}`);
+      if (!nom || !npm || probleme) return 'fail';
 
       if (signal?.aborted || (await lireTete(depot)) !== tete) return 'cannot_evaluate';
       const execution = await avecEnvironnementGate(async ({ TMPDIR }) => {
@@ -282,7 +301,7 @@ export async function lancerGate({
         if (delai <= 0 || signal?.aborted) return 'cannot_evaluate';
         const { codeSortie, journal: trace } = await executerCommande(
           depot,
-          'npm',
+          npm,
           ['run', '--ignore-scripts', nom],
           env,
           delai,
@@ -294,6 +313,12 @@ export async function lancerGate({
         );
         echafaudages.push({ id: etape.id, codeSortie, dureeMs: performance.now() - debutPas });
         journal += trace;
+        const statut = await gitSujet(depot, ['status', '--porcelain', '--untracked-files=no']);
+        if (!statut.ok) return 'cannot_evaluate';
+        if (statut.stdout) {
+          ajouterLigne(`pas ${etape.id} : l'échafaudage a modifié des fichiers suivis`);
+          return 'fail';
+        }
         return codeSortie === 0 ? 'pass' : 'fail';
       });
       if ((await lireTete(depot)) !== tete || signal?.aborted) return 'cannot_evaluate';

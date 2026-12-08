@@ -342,7 +342,7 @@ export function envelopperCommande(
   );
   const environnement = environnementIsole(env);
   // Seuls les fichiers de configuration npm préparés pour cette commande sont transmis.
-  if (file === 'npm') {
+  if (basename(file) === 'npm') {
     for (const nom of ['npm_config_userconfig', 'npm_config_globalconfig']) {
       if (env[nom] !== undefined) environnement[nom] = env[nom];
     }
