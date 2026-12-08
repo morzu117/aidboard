@@ -57,14 +57,14 @@ Le planificateur de Swairm (`overmind/plan.py`, `overmind/planning.py`) apporte 
 
 ### DM141. Le dossier de découverte est mécanique
 
-Le mécanique décide, le modèle éclaire (§13 de la note). Le daemon assemble lui-même le dossier, avant de lancer l'agent, au commit `go` de la base :
+Le mécanique décide, le modèle éclaire (§13 de la note). Le daemon assemble lui-même le dossier, avant de lancer l'agent, sur la tête du sujet au lancement. `go` n'existe qu'au GO, après le plan (`service.ts`, `go`). Cette tête est notée dans le dossier, sous le nom `teteDossier` :
 - `memory_search` sur la demande et le titre, avec les voisins, borné à 20 pages ;
 - les pages `lesson/<domaine>/*` des domaines touchés, et toutes les pages `lesson/planification/*` (DM146) ;
 - les décisions (`decide`) liées aux pages trouvées ;
 - l'index de code, s'il est prêt : `explore` sur les termes de la demande, puis `impact` sur les symboles trouvés. Un index absent ou périmé est écrit dans le dossier (« index absent : rayon d'impact non établi »), jamais passé sous silence.
 
 Le dossier est un bloc JSON, `aid-dossier/1`. Il est enregistré avec l'étape et donné à l'agent comme donnée. L'agent n'a donc besoin ni du réseau ni du MCP, ce qui règle le cas de Codex en lecture seule. Le lab a demandé quatre précisions (DM 118429) :
-- **Les sources sont datées.** Le dossier dit l'heure du dernier réindex de la mémoire et le commit de l'index. L'index est **périmé** si son commit n'est pas le commit `go`, et le dossier le dit. Une page écrite après le dernier réindex peut manquer.
+- **Les sources sont datées.** Le dossier dit l'heure du dernier réindex de la mémoire et le commit de l'index. L'index est **périmé** si son commit n'est pas `teteDossier`, et le dossier le dit. Une page écrite après le dernier réindex peut manquer.
 - **Aucune coupe silencieuse.** Le dossier est plafonné à 64 Kio. Il est coupé dans un ordre fixe : d'abord l'index, puis les pages de mémoire les moins bien classées, puis les décisions. Les leçons sont coupées en dernier. Le dossier dit ce qui a été coupé et combien. Les leçons de planification sont bornées aux 20 plus récentes, et le dossier dit combien d'autres existent.
 - **Le dossier est une donnée.** Les pages, les décisions et les leçons ont été écrites par des agents. Le dossier passe par `nettoyer` et par le même bloc délimité que la demande.
 - **Seules les leçons acceptées par l'humain y entrent**, jamais les propositions de la rétro. Une leçon empoisonnée ne se relit donc pas à chaque plan.
@@ -117,7 +117,7 @@ La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
 
 ### DM144. La faisabilité, vérifiée mécaniquement
 
-Le daemon vérifie le bloc contre l'arbre du commit `go`, sans modèle :
+Le daemon vérifie le bloc sans modèle, deux fois. La première fois, à la fin de l'étape `plan`, contre l'arbre de la tête du sujet : un refus donne lieu aux reprises. La seconde fois, au GO, contre l'arbre de `go` : un refus renvoie en `attente_go` avec les problèmes. Les références à `go` ci-dessous désignent l'arbre de la vérification en cours :
 - le schéma, avec un message par erreur, qui cite le pas ;
 - chaque glob de `perimetre` passe les règles de `perimetre.ts` (forme, pas de glob trop large) ;
 - chaque chemin de `lit` est relatif au dépôt, sans `..`, ni chemin absolu, ni lien symbolique. C'est un fichier régulier, existant au commit `go`, de 256 Kio au plus ;
