@@ -116,7 +116,7 @@ La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
 - Un pas `echafaudage` n'a pas de test. Son critère est une `commande` qui doit réussir (« le build vide passe, l'outil répond »).
 - `effort` vaut `leger`, `standard` ou `fort`, les noms de `routage.niveaux`. Un pas `fort` porte une `justification` d'une phrase, de 300 caractères au plus. Le modèle déclare l'effort, et pourrait le gonfler pour monter en coût. Le GO humain le valide, et la rétro compte les pas `fort` (lab, DM 118429).
 - Pas de borne en lignes ni en fichiers. Au plus 12 pas par plan : au-delà, le sujet doit être coupé en plusieurs sujets.
-- Le bloc `perimetre` du 71 n'est plus écrit à la main quand `aid-plan/1` est présent. Le périmètre de la boucle est l'union des périmètres des pas.
+- Le bloc `perimetre` du 71 n'est plus écrit à la main quand `aid-plan/1` est présent : les deux blocs ensemble sont refusés. Le périmètre de la boucle est l'union des périmètres des pas. Un plan sans `aid-plan/1` garde le comportement du 71, pour que les boucles existantes ne changent pas, mais le rôle `plan.md` demande `aid-plan/1`.
 
 ### DM144. La faisabilité, vérifiée mécaniquement
 
@@ -124,8 +124,8 @@ Le daemon vérifie le bloc sans modèle, deux fois. La première fois, à la fin
 - le schéma, avec un message par erreur, qui cite le pas ;
 - chaque glob de `perimetre` passe les règles de `perimetre.ts` (forme, pas de glob trop large) ;
 - chaque chemin de `lit` est relatif au dépôt, sans `..`, ni chemin absolu, ni lien symbolique. C'est un fichier régulier, existant au commit `go`, de 256 Kio au plus ;
-- chaque glob de `perimetre` touche un chemin existant, ou un dossier existant, ou un dossier créé par un pas antérieur ;
-- les fichiers de configuration des tests et les trois tests de frontière ne sont jamais dans un périmètre ;
+- chaque glob de `perimetre` touche un chemin existant, ou un dossier existant, ou un dossier créé par un pas antérieur. Précisément : soit P le préfixe statique du glob, avant le premier caractère joker. P doit exister dans l'arbre, ou le parent de P doit être un dossier de l'arbre, ou P doit se trouver sous le préfixe statique d'un glob d'un pas antérieur dans l'ordre topologique ;
+- certains chemins ne sont jamais dans un périmètre : les `acceptation.chemins` du manifeste (les tests du testeur), les fichiers de configuration des tests (`vitest.config.*`, `vitest.workspace.*`, `playwright.config.*`, `jest.config.*`, `.mocharc*`), le manifeste `agent.yml` (il fixe le gate) et `.github/workflows/**`. Un glob qui en couvre un est refusé ;
 - **la commande d'échafaudage** (point bloquant du lab, DM 118429). Un script npm est du shell. Un plan qui ajoute un script, puis l'appelle en échafaudage, ferait donc tourner du shell arbitraire sous couvert d'une liste. Les règles sont les suivantes :
   - la commande est lue en argv, et vaut exactement `npm run <nom>`, sans autre argument. `&&`, `;`, `|`, les redirections et les substitutions sont refusés ;
   - le script `<nom>` existe dans le `package.json` du commit `go` ;
