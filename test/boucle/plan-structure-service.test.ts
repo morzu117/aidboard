@@ -1,8 +1,10 @@
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { releverDiff } from '../../src/daemon/boucle/controles.js';
+import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
 import { AgentManager } from '../../src/daemon/pty/manager.js';
+import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { commitFile, sh } from '../helpers/git.js';
 import { courant, preparer } from './temoin-preparation.js';
 
@@ -722,3 +724,199 @@ test('l’exemple du rôle passe la même vérification qu’une réponse du pla
   expect(t.phase()).toBe('attente_go');
   expect(await t.lire()).toHaveProperty('planStructure');
 });
+
+const configurationsInterdites = [
+  ['ScRiPt-ShElL', 'script[-_]shell'],
+  ['NoDe-OpTiOnS', 'node[-_]options'],
+  ['NpM_CoNfIg_ScRiPt_ShElL', 'script[-_]shell'],
+  ['npm_config_node-options', 'node[-_]options'],
+] as const;
+
+test.each(configurationsInterdites)(
+  'refuse la clé .npmrc %s à la fin du plan',
+  async (cle, diagnostic) => {
+    const t = await temoin();
+    t.scripts({ 'carnet:build_1.0-test': 'touch lance' });
+    t.commettre('.npmrc', `  ${cle} = temoin\n`);
+    const { problemes } = await t.refuser(await t.lancer(), plan([echafaudage()]));
+    expect(problemes.join('\n')).toMatch(new RegExp(`^pas 76\\.3\\s*:.*${diagnostic}`, 'im'));
+    expect(existsSync(join(t.depot, 'lance'))).toBe(false);
+  },
+);
+
+test.each(configurationsInterdites)(
+  'refuse au GO l’ajout d’un pas avec la clé .npmrc %s',
+  async (cle, diagnostic) => {
+    const t = await temoin();
+    t.scripts({ 'carnet:build_1.0-test': 'touch lance' });
+    t.commettre('.npmrc', `${cle}=temoin\n`);
+    await t.accepter(plan(), [code()]);
+    await t.reviser(plan([code(), echafaudage({ apres: ['76.2'] })]));
+    const refus = await t.commanderBoucle(courant, 'go');
+    expect(refus.statusCode).toBe(409);
+    expect(refus.json()).toMatchObject({
+      error: 'plan_infaisable',
+      problemes: expect.arrayContaining([
+        expect.stringMatching(new RegExp(`^pas 76\\.3\\s*:.*${diagnostic}`, 'i')),
+      ]),
+    });
+    expect(t.phase()).toBe('attente_go');
+    expect(existsSync(join(t.depot, 'lance'))).toBe(false);
+  },
+);
+
+function poserGenerateur(t: Temoin) {
+  t.commettre('scripts/gen.js', 'console.log("Carnet");\n');
+  t.scripts({ 'carnet:build_1.0-test': 'npm run generer', generer: 'node scripts/gen.js' });
+}
+
+test('la faisabilité gèle le générateur nommé par un script npm imbriqué', async () => {
+  const t = await temoin();
+  poserGenerateur(t);
+  const pas = [code({ perimetre: ['scripts/**'] }), echafaudage({ apres: ['76.2'] })];
+  const { problemes } = await t.refuser(await t.lancer(), plan(pas));
+  expect(problemes.join('\n')).toMatch(/^pas 76\.2\s*:.*scripts\/gen\.js/im);
+});
+
+test('releverDiff bloque le générateur de la fermeture gelée au GO', async () => {
+  const t = await temoin();
+  poserGenerateur(t);
+  const pas = [code(), echafaudage({ apres: ['76.2'] })];
+  await t.accepter(plan(pas), pas);
+  expect((await t.commanderBoucle(courant, 'go')).statusCode).toBe(200);
+  const go = t.tete();
+  t.commettre('scripts/gen.js', 'console.log("Carnet modifié");\n');
+  const sansEchafaudage = await releverDiff(t.depot, go, t.tete());
+  expect(sansEchafaudage.entrees).toEqual([]);
+  const releverAvecPlan: (
+    depot: string,
+    go: string,
+    tete: string,
+    planStructure: PasPlan[],
+  ) => ReturnType<typeof releverDiff> = releverDiff;
+  const structure = t.etat().etat.planStructure;
+  expect(structure).toEqual(pas);
+  const avecEchafaudage = await releverAvecPlan(t.depot, go, t.tete(), structure!);
+  expect(avecEchafaudage.entrees.map(({ fichier }) => fichier)).toEqual(['scripts/gen.js']);
+});
+
+test.each([
+  ['src', /src\/\*\*/],
+  ['*.md', /glob à la racine/i],
+] as const)('refuse le glob %s avec un diagnostic précis', async (motif, diagnostic) => {
+  const t = await temoin();
+  t.commettre('src/note.ts');
+  const { problemes } = await t.refuser(await t.lancer(), plan([code({ perimetre: [motif] })]));
+  expect(problemes.join('\n')).toMatch(/^pas 76\.2\s*:/im);
+  expect(problemes.join('\n')).toMatch(diagnostic);
+});
+
+test('un boucle.geles invalide à la fin du plan escalade sans reprise', async () => {
+  const t = await temoin();
+  const manifeste = readFileSync(join(t.depot, 'agent.yml'), 'utf8');
+  t.commettre('agent.yml', manifeste.replace('boucle:\n', 'boucle:\n  geles: invalide\n'));
+  const pid = await t.lancer();
+  const agent = t.etat().etat.etapes.at(-1)?.agentId;
+  expect(agent).toEqual(expect.any(String));
+  await expect(
+    t.service.traiterEvenementAgent(agent!, { type: 'turn_end' }, { texteFinal: plan() }),
+  ).resolves.toBeUndefined();
+  expect(t.tours().map((tour) => tour.pid)).toEqual([pid]);
+  expect(await t.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: {
+      raison: 'manifeste_invalide',
+      constats: expect.arrayContaining([expect.stringContaining('boucle.geles')]),
+    },
+  });
+  expect(t.etat().etat.erreursPlan ?? 0).toBe(0);
+});
+
+test('une nouvelle étape plan remet le compteur à zéro après un report d’agent', async () => {
+  const t = await temoin({ quotaClaude: 'allowed' });
+  const premiere = await t.refuser(await t.lancer(), ancienPlan);
+  const seconde = await t.refuser(premiere.pid, ancienPlan);
+  const agent = t.etat().etat.etapes.at(-1)?.agentId;
+  expect(agent).toEqual(expect.any(String));
+  await t.service.traiterEvenementAgent(agent!, {
+    type: 'quota',
+    statut: 'rejected',
+    kind: 'five_hour',
+    resetsAt: null,
+  });
+  await t.service.traiterEvenementAgent(agent!, { type: 'exit', code: 1, signal: null });
+  const nouveau = await t.attendreLancement(1);
+  await t.attendreTour(nouveau.pid);
+  expect.soft(t.etat().etat.erreursPlan ?? 0).toBe(0);
+  const refus = await t.refuser(nouveau.pid, ancienPlan);
+  expect(refus.problemes).toEqual(seconde.problemes);
+  expect(t.etat().etat.erreursPlan).toBe(1);
+});
+
+test('après une escalade plan_infaisable, un plan relancé reçoit une reprise', async () => {
+  const t = await temoin();
+  const premiere = await t.refuser(await t.lancer(), ancienPlan);
+  const seconde = await t.refuser(premiere.pid, ancienPlan);
+  t.terminer(seconde.pid, ancienPlan);
+  await t.attendreDecision(3);
+  expect(await t.lire()).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'plan_infaisable' },
+  });
+  await t.service.arreter(courant);
+  await t.service.lancer(courant);
+  const nouveau = await t.attendreLancement(1);
+  await t.attendreTour(nouveau.pid);
+  const refus = await t.refuser(nouveau.pid, ancienPlan);
+  expect(refus.problemes).toEqual(premiere.problemes);
+  expect(t.etat().etat.erreursPlan).toBe(1);
+});
+
+test('le gate réel reçoit les pas triés au GO et l’API expose leurs résultats', async () => {
+  const t = await temoin();
+  const verifierConfigurations = [
+    'test -f "$npm_config_userconfig"',
+    'test ! -s "$npm_config_userconfig"',
+    'test -f "$npm_config_globalconfig"',
+    'test ! -s "$npm_config_globalconfig"',
+  ].join(' && ');
+  t.scripts({
+    'carnet:build_1.0-test': verifierConfigurations + ' && printf "premier\\n" >> trace-gate',
+    annexe: 'printf "second\\n" >> trace-gate',
+  });
+  t.commettre('.gitignore', 'trace-gate\n');
+  const a = echafaudage({ id: '76.4' });
+  const b = echafaudage({ commande: 'npm run annexe', apres: ['76.4'] });
+  await t.accepter(plan([b, a]), [a, b]);
+  expect((await t.commanderBoucle(courant, 'go')).statusCode).toBe(200);
+  expect(t.etat().etat.planStructure).toEqual([a, b]);
+  const dev = await t.attendreLancement(1);
+  await t.attendreTour(dev.pid);
+  t.commettre('note.md', 'Une note fictive.');
+  await t.memory.put(
+    'aid/dev-handoff/s',
+    blocHandoff('Note ajoutée.'),
+    { kind: 'create' },
+    { author: 'test' },
+  );
+  const terminer = t.service.traiterEvenementAgent(t.idAgent(dev.pid), { type: 'turn_end' });
+  try {
+    await expect.poll(() => existsSync(t.marqueurGate), { timeout: 2500 }).toBe(true);
+    expect(existsSync(join(t.depot, 'trace-gate'))).toBe(false);
+  } finally {
+    t.liberationGate();
+    await terminer;
+  }
+  const trace = join(t.depot, 'trace-gate');
+  expect.soft(existsSync(trace) && readFileSync(trace, 'utf8')).toBe('premier\nsecond\n');
+  expect(await t.lire()).toMatchObject({
+    historique: expect.arrayContaining([expect.objectContaining({ type: 'gate', issue: 'pass' })]),
+    resultatGate: {
+      issue: 'pass',
+      echafaudages: [
+        { id: '76.4', codeSortie: 0, dureeMs: expect.any(Number) },
+        { id: '76.3', codeSortie: 0, dureeMs: expect.any(Number) },
+      ],
+    },
+  });
+}, 15_000);
