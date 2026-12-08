@@ -73,7 +73,9 @@ Le dossier est un bloc JSON, `aid-dossier/1`. Il est enregistré avec l'étape e
 
 - C'est une nouvelle étape, avant `plan`, lancée en lecture seule avec le fournisseur du plan.
 - Elle rend la page `<ns>/decouverte/<slug>` : du texte pour l'humain, plus un bloc `aid-decouverte/1` vérifié par le daemon, avec `integration[]`, `reutilisable[]`, `decisions[]`, `incertitudes[]` et `questions[]`. Chaque entrée cite sa source : un chemin, une page mémoire ou un symbole de l'index. Une entrée sans source est refusée.
-- Si `questions` n'est pas vide, la boucle s'arrête et pose les questions à l'humain. On ne découpe pas une demande floue.
+- L'étape ne tourne que si la boucle a une demande. Sans demande, le plan part de la page du sujet, comme avant. Les boucles existantes ne changent donc pas.
+- Un bloc refusé (JSON, schéma, entrée sans source, source introuvable) est repris deux fois au plus, avec le message exact des problèmes. Ensuite la boucle escalade avec `decouverte_invalide`.
+- Si `questions` n'est pas vide, la boucle escalade avec `questions_decouverte` et pose les questions à l'humain. On ne découpe pas une demande floue. La réponse de l'humain passe par la route de réponse existante, avec les mêmes contrôles que la demande. Elle relance une tentative de découverte, qui reçoit les questions et la réponse comme donnée.
 - Ensuite vient l'arrêt humain, selon le choix de Julien (§5, question 2). L'humain peut corriger la page, qui est alors relue et gelée avec son empreinte, comme le plan au GO.
 
 ### DM143. Le schéma `aid-plan/1`
@@ -163,7 +165,7 @@ Ce document, relu par le lab et par Julien.
 
 ### 76.2 La demande (DM140)
 
-API, CLI et écran de lancement, avec un e2e qui clique sur le champ et sur Lancer. La demande est transmise à la préparation (72) et au plan.
+API, CLI et écran de lancement, avec un e2e qui clique sur le champ et sur Lancer. La demande est transmise à la découverte et au plan, pas à la préparation (72), qui tourne avant tout lancement. Une demande avec un caractère invisible (Unicode Cf) est refusée (lab, DM 118456). Le résumé de la confirmation porte le début de son empreinte.
 
 ### 76.3 Le dossier de découverte (DM141)
 
@@ -171,7 +173,8 @@ L'assemblage mécanique, avec ses plafonds, l'index absent dit en clair, et `aid
 
 ### 76.4 L'étape `decouverte` (DM142)
 
-L'étape, le rôle `decouverte.md`, `aid-decouverte/1`, les questions qui arrêtent la boucle, et l'arrêt humain selon §5.
+- **76.4a** : l'étape, le rôle `decouverte.md`, `aid-decouverte/1`, les reprises, et les questions qui arrêtent la boucle.
+- **76.4b** : l'arrêt humain après la découverte, selon la réponse de Julien (§5, question 2).
 
 ### 76.5 `aid-plan/1` et la faisabilité (DM143, DM144)
 
