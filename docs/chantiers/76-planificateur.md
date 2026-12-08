@@ -128,7 +128,7 @@ Le daemon vérifie le bloc contre l'arbre du commit `go`, sans modèle :
   - si un pas du plan a un périmètre qui couvre `package.json`, le plan ne peut contenir aucun pas `echafaudage` ;
   - au moment de l'exécution, le daemon relit le script dans le `package.json` de la tête. S'il diffère de celui de `go`, le pas échoue sans rien exécuter ;
   - le daemon lance `npm run --ignore-scripts <nom>` : le script nommé tourne, mais ni `pre<nom>` ni `post<nom>` (lab, DM 118432) ;
-  - `.npmrc` change la façon dont la commande tourne (`script-shell`, par exemple). Il est traité comme `package.json` : si un pas couvre un `.npmrc` du dépôt, le plan ne peut contenir aucun échafaudage, et la relecture à la tête compare aussi le `.npmrc` du dépôt à celui de `go`. Le bac du gate ne monte pas le `.npmrc` du domicile ;
+  - `.npmrc` change la façon dont la commande tourne (`script-shell`, par exemple). Il est traité comme `package.json` : si un pas couvre un `.npmrc` du dépôt, le plan ne peut contenir aucun échafaudage, et la relecture à la tête compare aussi le `.npmrc` du dépôt à celui de `go`. Le pas tourne sans le `.npmrc` du domicile (`npm_config_userconfig` vers un fichier vide), et un test de 76.5 le vérifie ;
   - la commande tourne dans le même bac que le gate (65.9), avec les mêmes droits. Un échafaudage ne gagne aucun droit que le gate n'a pas. `npm install`, `npm ci` et tout script qui les appelle relèvent du gate et de l'humain, pas d'un pas du plan.
 
 Un bloc refusé relance l'étape `plan` avec la liste exacte des problèmes. Il y a deux reprises au plus, puis la boucle escalade avec la raison `plan_infaisable` et la liste. Un échec d'environnement (agent absent, quota) suit les règles actuelles et ne consomme pas de reprise.
