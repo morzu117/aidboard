@@ -2,6 +2,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { packageRoot } from '../../cli/version.js';
 import { SCHEMA_PASSAGE, type AidPassage } from '../../shared/aid-passage.js';
+import {
+  contientCaractereInvisible,
+  REFUS_CARACTERE_INVISIBLE,
+} from '../../shared/demande-boucle.js';
 import { nettoyer } from '../../shared/nettoyage.js';
 import type { RoleEtape } from './reglages.js';
 import type { AttenduRevue } from './revue.js';
@@ -70,6 +74,8 @@ export function messageEtape(role: RoleEtape, contexte: ContexteMessage): string
   if (contexte.sujet) parties.push(`Sujet : ${contexte.sujet.namespace}/${contexte.sujet.slug}`);
   if (role === 'plan' && contexte.sujet?.titre) parties.push(`Titre : ${contexte.sujet.titre}`);
   if (role === 'plan' && contexte.demande) {
+    if (contientCaractereInvisible(contexte.demande))
+      throw new Error(`Demande enregistrée refusée : ${REFUS_CARACTERE_INVISIBLE.classe}`);
     const filtre = nettoyer(contexte.demande);
     if (!filtre.ok) throw new Error(`Demande enregistrée refusée : ${filtre.classe}`);
     parties.push(

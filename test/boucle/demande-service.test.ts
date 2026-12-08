@@ -113,3 +113,35 @@ test('le GO persiste l’empreinte de la demande avec celle du plan et ne transm
     empreinteDemande: createHash('sha256').update(demande).digest('hex'),
   });
 }, 15_000);
+
+const refusInvisible = { erreur: 'demande_refusee', classe: 'caractère invisible' };
+const invisibles = ['\u202E', '\u200B', '\u2066', '\u180E', '\uFEFF'];
+
+test.each(invisibles)(
+  'la route refuse une demande contenant %j',
+  async (caractere) => {
+    const t = await preparer();
+    const reponse = await t.lancerAvecDemande(courant, caractere + 'Préparer une note.');
+
+    expect.soft(reponse.statusCode).toBe(400);
+    expect.soft(reponse.json()).toMatchObject(refusInvisible);
+    expect.soft(t.lancements()).toEqual([]);
+  },
+  15_000,
+);
+
+test.each(invisibles)(
+  'la confirmation refuse une demande contenant %j',
+  async (caractere) => {
+    const t = await preparer();
+    const action = creerActionsConfirmation({ db: t.db, boucle: t.service }).boucle;
+
+    await expect(
+      action.preparer(
+        { topicId: courant, commande: 'lancer', demande: caractere + 'Préparer une note.' },
+        { confirmation: true },
+      ),
+    ).rejects.toMatchObject({ status: 400, message: refusInvisible.erreur, extra: refusInvisible });
+  },
+  15_000,
+);

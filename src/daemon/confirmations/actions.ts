@@ -20,6 +20,10 @@ import {
   type ParametresActions,
   type ParamsAction,
 } from '../../shared/confirmations.js';
+import {
+  contientCaractereInvisible,
+  REFUS_CARACTERE_INVISIBLE,
+} from '../../shared/demande-boucle.js';
 import { nettoyer } from '../../shared/nettoyage.js';
 import { fraicheurRevueBoucle, lirePr } from '../../shared/livraison.js';
 import { startAction, scriptEnv, type ActionContext, type ActionSpec } from '../actions/service.js';
@@ -200,6 +204,12 @@ export function creerActionsConfirmation(
           throw new AidHttpError(400, 'Réponse invalide');
         let texteDemande;
         if (commande === 'lancer' && demande !== undefined) {
+          if (typeof demande === 'string' && contientCaractereInvisible(demande))
+            throw new AidHttpError(
+              400,
+              REFUS_CARACTERE_INVISIBLE.erreur,
+              REFUS_CARACTERE_INVISIBLE,
+            );
           texteDemande = typeof demande === 'string' ? demande.trim() : '';
           if (!texteDemande || [...texteDemande].length > 4000)
             throw new AidHttpError(400, 'demande_invalide', { erreur: 'demande_invalide' });

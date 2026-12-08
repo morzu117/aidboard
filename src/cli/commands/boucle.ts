@@ -1,5 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { libellesRefusAcceptation } from '../../shared/refus-acceptation.js';
+import {
+  contientCaractereInvisible,
+  REFUS_CARACTERE_INVISIBLE,
+} from '../../shared/demande-boucle.js';
 import { lirePassage } from '../../shared/aid-passage.js';
 import { parseArgs } from 'node:util';
 import type { MesuresSujet } from '../../daemon/boucle/mesures-sujet.js';
@@ -69,6 +73,10 @@ export async function runBoucle(args: string[]): Promise<number> {
           );
           return 1;
         }
+      }
+      if (texte !== undefined && contientCaractereInvisible(texte)) {
+        console.error(JSON.stringify(REFUS_CARACTERE_INVISIBLE));
+        return 1;
       }
       if (texte !== undefined && (!texte.trim() || [...texte.trim()].length > 4000)) {
         console.error('La demande doit contenir entre 1 et 4 000 caractères après trim.');
