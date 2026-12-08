@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 8 décembre 2026.** C'est un sujet de la note d'idéation du 17 novembre (§3 ter, §3 quater, §12.1 et §13). Julien l'a désigné comme suivant après la sortie de GitHub, et il a dit de continuer le 8 décembre. Le lab a été prévenu avant le plan (DM 118426). Deux choix attendent Julien (§5). **Le plan est soumis à Julien et au lab avant tout code.** |
+| État | **Révision 1, 8 décembre 2026 : la relecture du lab (DM 118429) reprise dans DM140, DM141, DM143, DM144, DM145 et DM146, avec quatre e2e de plus en 76.8. Le point bloquant, la commande d'échafaudage, est fermé en DM144.** Révision 0, 8 décembre 2026. C'est un sujet de la note d'idéation du 17 novembre (§3 ter, §3 quater, §12.1 et §13). Julien l'a désigné comme suivant après la sortie de GitHub, et il a dit de continuer le 8 décembre. Le lab a été prévenu avant le plan (DM 118426). Deux choix attendent Julien (§5). **Le plan est soumis à Julien et au lab avant tout code.** |
 | Emplacement final | `docs/chantiers/76-planificateur.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 75. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -49,7 +49,10 @@ Le planificateur de Swairm (`overmind/plan.py`, `overmind/planning.py`) apporte 
 - `POST /api/topics/:id/boucle` accepte `demande`, un texte de 1 à 4 000 caractères. Le texte est facultatif, pour ne casser aucun client existant. Sans demande, la découverte part du titre du sujet.
 - `aid boucle lancer` gagne `--demande <texte>` et `--demande-fichier <chemin>`. L'écran de lancement gagne un champ de texte.
 - La demande est enregistrée avec la boucle et ne change plus. Une nouvelle demande, c'est une nouvelle boucle.
-- La demande est une donnée, jamais une consigne : elle est transmise dans un bloc délimité, comme le brouillon du 72, et filtrée par `nettoyer` (66).
+- La demande est une donnée, jamais une consigne : elle est filtrée par `nettoyer` (66) et transmise dans un bloc délimité. Le délimiteur est tiré au hasard pour chaque boucle, et la demande ne peut donc pas le refermer. Un test passe une demande qui contient un délimiteur fermant (lab, DM 118429).
+- L'empreinte de la demande est gelée au GO, avec celle du plan. Le plan reste lié à cette demande précise.
+- L'écran affiche la demande en texte brut, sans interpréter ni Markdown ni HTML.
+- Les termes que la demande envoie à `memory_search` et à l'index sont plafonnés : 20 termes de 64 caractères au plus.
 
 ### DM141. Le dossier de découverte est mécanique
 
@@ -59,7 +62,11 @@ Le mécanique décide, le modèle éclaire (§13 de la note). Le daemon assemble
 - les décisions (`decide`) liées aux pages trouvées ;
 - l'index de code, s'il est prêt : `explore` sur les termes de la demande, puis `impact` sur les symboles trouvés. Un index absent ou périmé est écrit dans le dossier (« index absent : rayon d'impact non établi »), jamais passé sous silence.
 
-Le dossier est un bloc JSON délimité, `aid-dossier/1`, plafonné à 64 Kio. Il est enregistré avec l'étape et donné à l'agent comme donnée. L'agent n'a donc besoin ni du réseau ni du MCP, ce qui règle le cas de Codex en lecture seule.
+Le dossier est un bloc JSON, `aid-dossier/1`. Il est enregistré avec l'étape et donné à l'agent comme donnée. L'agent n'a donc besoin ni du réseau ni du MCP, ce qui règle le cas de Codex en lecture seule. Le lab a demandé quatre précisions (DM 118429) :
+- **Les sources sont datées.** Le dossier dit l'heure du dernier réindex de la mémoire et le commit de l'index. L'index est **périmé** si son commit n'est pas le commit `go`, et le dossier le dit. Une page écrite après le dernier réindex peut manquer.
+- **Aucune coupe silencieuse.** Le dossier est plafonné à 64 Kio. Il est coupé dans un ordre fixe : d'abord l'index, puis les pages de mémoire les moins bien classées, puis les décisions. Les leçons sont coupées en dernier. Le dossier dit ce qui a été coupé et combien. Les leçons de planification sont bornées aux 20 plus récentes, et le dossier dit combien d'autres existent.
+- **Le dossier est une donnée.** Les pages, les décisions et les leçons ont été écrites par des agents. Le dossier passe par `nettoyer` et par le même bloc délimité que la demande.
+- **Seules les leçons acceptées par l'humain y entrent**, jamais les propositions de la rétro. Une leçon empoisonnée ne se relit donc pas à chaque plan.
 
 ### DM142. L'étape `decouverte`
 
@@ -94,7 +101,7 @@ La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
       "commande": "npm run build",
       "effort": "leger",
       "apres": ["76.2"],
-      "perimetre": ["package.json"]
+      "perimetre": ["src/nouveau/**"]
     }
   ]
 }
@@ -103,7 +110,7 @@ La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
 - `id` suit `N.M`, et chaque `id` est unique. `apres` ne cite que des pas connus, sans cycle. Le daemon trie les pas par ordre topologique stable.
 - Un pas `code` a un `critere` : un comportement que le testeur écrit en test avant le code. Un critère qui couvre plusieurs comportements est un pas trop gros. Le refuser relève de la revue du plan par l'humain, pas d'une borne en lignes.
 - Un pas `echafaudage` n'a pas de test. Son critère est une `commande` qui doit réussir (« le build vide passe, l'outil répond »).
-- `effort` vaut `leger`, `standard` ou `fort`, les noms de `routage.niveaux`.
+- `effort` vaut `leger`, `standard` ou `fort`, les noms de `routage.niveaux`. Un pas `fort` porte une `justification` d'une phrase, de 300 caractères au plus. Le modèle déclare l'effort, et pourrait le gonfler pour monter en coût. Le GO humain le valide, et la rétro compte les pas `fort` (lab, DM 118429).
 - Pas de borne en lignes ni en fichiers. Au plus 12 pas par plan : au-delà, le sujet doit être coupé en plusieurs sujets.
 - Le bloc `perimetre` du 71 n'est plus écrit à la main quand `aid-plan/1` est présent. Le périmètre de la boucle est l'union des périmètres des pas.
 
@@ -112,10 +119,15 @@ La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
 Le daemon vérifie le bloc contre l'arbre du commit `go`, sans modèle :
 - le schéma, avec un message par erreur, qui cite le pas ;
 - chaque glob de `perimetre` passe les règles de `perimetre.ts` (forme, pas de glob trop large) ;
-- chaque chemin de `lit` existe ;
+- chaque chemin de `lit` est relatif au dépôt, sans `..`, ni chemin absolu, ni lien symbolique. C'est un fichier régulier, existant au commit `go`, de 256 Kio au plus ;
 - chaque glob de `perimetre` touche un chemin existant, ou un dossier existant, ou un dossier créé par un pas antérieur ;
 - les fichiers de configuration des tests et les trois tests de frontière ne sont jamais dans un périmètre ;
-- une `commande` d'échafaudage est un script de `package.json` ou une commande de la liste `outils` d'`agent.yml`, jamais une ligne de shell libre.
+- **la commande d'échafaudage** (point bloquant du lab, DM 118429). Un script npm est du shell. Un plan qui ajoute un script, puis l'appelle en échafaudage, ferait donc tourner du shell arbitraire sous couvert d'une liste. Les règles sont les suivantes :
+  - la commande est lue en argv, et vaut exactement `npm run <nom>`, sans autre argument. `&&`, `;`, `|`, les redirections et les substitutions sont refusés ;
+  - le script `<nom>` existe dans le `package.json` du commit `go` ;
+  - si un pas du plan a un périmètre qui couvre `package.json`, le plan ne peut contenir aucun pas `echafaudage` ;
+  - au moment de l'exécution, le daemon relit le script dans le `package.json` de la tête. S'il diffère de celui de `go`, le pas échoue sans rien exécuter ;
+  - la commande tourne dans le même bac que le gate (65.9), avec les mêmes droits. Un échafaudage ne gagne aucun droit que le gate n'a pas. `npm install`, `npm ci` et tout script qui les appelle relèvent du gate et de l'humain, pas d'un pas du plan.
 
 Un bloc refusé relance l'étape `plan` avec la liste exacte des problèmes. Il y a deux reprises au plus, puis la boucle escalade avec la raison `plan_infaisable` et la liste. Un échec d'environnement (agent absent, quota) suit les règles actuelles et ne consomme pas de reprise.
 
@@ -130,7 +142,8 @@ Un bloc refusé relance l'étape `plan` avec la liste exacte des problèmes. Il 
 
 - À la fin d'une boucle, le daemon écrit dans le récit de rétro les faits de planification mesurés : refus de faisabilité et leurs problèmes, `questions` posées, escalades de l'échelle avec leur rang, `redev_cap` atteint, fichiers hors périmètre, pas dont l'acceptation a échoué.
 - La rétro (le modèle local) peut en tirer au plus 2 propositions dans le domaine `planification` (`lesson/planification/<slug>`). Elles restent des propositions que l'humain accepte, comme les autres leçons. Seule la rétro écrit dans `lesson/`.
-- Le dossier de découverte du sujet suivant les contient toutes (DM141).
+- Le récit compte aussi les pas `fort` du plan, et dit si le dev a dû monter sur l'échelle quand même.
+- Le dossier de découverte du sujet suivant contient les leçons acceptées, les 20 plus récentes, et jamais une proposition (DM141).
 
 ### DM147. Ce qui ne change pas
 
@@ -171,12 +184,20 @@ Les faits dans le récit de rétro, le domaine `planification`, et la relecture 
 
 ### 76.8 Les e2e de scénario
 
-Avec le faux agent de la boucle : une demande, la découverte, un arrêt, un plan refusé puis accepté à la reprise, le GO, le merge. Puis une demande floue qui s'arrête sur des questions.
+Avec le faux agent de la boucle :
+- une demande, la découverte, l'arrêt, un plan refusé puis accepté à la reprise, le GO et le merge ;
+- une demande floue qui s'arrête sur des questions ;
+- une demande qui contient le délimiteur fermant ;
+- un plan qui ajoute un script npm, puis l'appelle en échafaudage, et qui est refusé ;
+- un dossier tronqué qui dit ce qui a été coupé ;
+- une proposition de leçon non acceptée, absente du dossier suivant (lab, DM 118429).
 
 ## 5. Questions à Julien
 
 1. **Le périmètre de ce chantier.** Recommandé : la découverte, le plan structuré, la faisabilité et l'effort, avec un seul dev par plan. L'exécution pas à pas (un testeur et un dev par pas) et le redécoupage en cours de route iraient dans un chantier 77. Autre choix : tout d'un coup, avec une machine à états de la boucle refaite par pas.
 2. **L'arrêt après la découverte.** Recommandé : un arrêt séparé, actif par défaut, avec un réglage `boucle.arret_decouverte: false` pour l'enlever. C'est le moment où une correction coûte le moins (note, §3 quater). Autre choix : un seul arrêt au GO, où l'humain voit la découverte au-dessus du plan.
+
+Le lab est d'accord avec les deux recommandations (DM 118429). La décision reste à Julien.
 
 ## 6. Pièges
 
