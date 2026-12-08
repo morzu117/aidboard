@@ -632,6 +632,12 @@ exec "$@"
         headers,
         payload: { demande },
       }),
+    lireBoucle: (sujetId: string) =>
+      d.app.inject({
+        method: 'GET',
+        url: `/api/topics/${sujetId}/boucle`,
+        headers,
+      }),
     tic,
     lire,
     mesures,
