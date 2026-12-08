@@ -95,7 +95,7 @@ La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
       "critere": "Le test … passe au rouge avant le code, puis au vert.",
       "effort": "standard",
       "apres": [],
-      "perimetre": ["src/daemon/boucle/**", "test/boucle/**"],
+      "perimetre": ["src/daemon/boucle/**"],
       "lit": ["src/daemon/boucle/etat.ts"]
     },
     {
@@ -126,6 +126,7 @@ Le daemon vérifie le bloc sans modèle, deux fois. La première fois, à la fin
 - chaque chemin de `lit` est relatif au dépôt, sans `..`, ni chemin absolu, ni lien symbolique. C'est un fichier régulier, existant au commit `go`, de 256 Kio au plus ;
 - chaque glob de `perimetre` touche un chemin existant, ou un dossier existant, ou un dossier créé par un pas dont il dépend. Précisément : P est le préfixe statique du glob, coupé au segment de chemin, avant le premier segment qui contient un joker (`*`, `?`, `[`, `{`, ou un extglob `@(`, `+(`, `?(`, `*(`, `!(`). P doit exister dans l'arbre ; ou le parent de P doit être un dossier de l'arbre ; ou P doit être sous le préfixe statique P_A d'un glob d'un pas A qui est un **ancêtre** du pas dans le graphe `apres` (transitif), **et** P_A ne doit pas exister dans l'arbre, c'est-à-dire que A crée bien ce dossier (lab, DM 118491). La page du GO montre les dossiers que le plan crée, pour qu'une faute de frappe se voie ;
 - **les fichiers gelés.** Il n'y a qu'une seule définition, partagée avec le contrôle du merge (`controles.ts`, `releverDiff`) : un prédicat exporté `estGele`. Il réunit les configurations de test, d'agent et de CI, les fichiers nommés par le gate et ses configurations, les lockfiles, `.npmrc`, et les globs du nouveau champ `boucle.geles` du manifeste, qui rend la règle extensible pour chaque projet. Un glob de périmètre est refusé s'il couvre un fichier gelé **qui existe** dans l'arbre vérifié (`posix.matchesGlob` sur chaque fichier gelé de l'arbre). Un glob comme `src/**` n'est donc pas refusé parce qu'il pourrait couvrir un futur `src/CLAUDE.md`. La faisabilité est une alerte précoce ; la garantie reste `releverDiff` au merge, qui voit les créations. `package.json` n'est pas gelé en bloc, puisque ajouter une dépendance est normal : seuls ses scripts du gate le sont, comme au merge (lab, DM 118491) ;
+- **les tests du testeur** (`acceptation.chemins`) ne passent pas par le périmètre. Ils sont gardés par `verifierAcceptation` au merge, qui refuse un test modifié, renommé ou supprimé par le dev, et `couvrirDiff` exempte leurs préfixes. Un périmètre ne nomme donc jamais de tests, et l'exemple ci-dessus n'en contient pas (lab, DM 118496) ;
 - **la commande d'échafaudage** (point bloquant du lab, DM 118429). Un script npm est du shell. Un plan qui ajoute un script, puis l'appelle en échafaudage, ferait donc tourner du shell arbitraire sous couvert d'une liste. Les règles sont les suivantes :
   - la commande est lue en argv, et vaut exactement `npm run <nom>`, sans autre argument. `&&`, `;`, `|`, les redirections et les substitutions sont refusés ;
   - le script `<nom>` existe dans le `package.json` du commit `go` ;
