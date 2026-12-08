@@ -42,7 +42,12 @@ async function commande(
   );
 }
 
-async function verifierVueBoucle(browser: Browser, demande?: string, decouverte = false) {
+async function verifierVueBoucle(
+  browser: Browser,
+  demande?: string,
+  decouverte = false,
+  validation?: 'directe' | 'avec-correction',
+) {
   const dossier = realpathSync(mkdtempSync(join(tmpdir(), 'aid-e2e-boucle-')));
   const env = {
     ...process.env,
@@ -167,6 +172,111 @@ async function verifierVueBoucle(browser: Browser, demande?: string, decouverte 
       await champ.fill(demande);
     }
     await refuserPuisCliquer('lancer', 'Lancer', '');
+    if (validation) {
+      const texte = '# Carnet fictif\n<b>Découverte brute</b> et **détails**\n';
+      const bloc = {
+        schema: 'aid-decouverte/1',
+        integration: [],
+        reutilisable: [],
+        decisions: [],
+        incertitudes: [],
+        questions: [],
+      };
+      const assembler = (champs: object) =>
+        texte + '```aid-decouverte\n' + JSON.stringify({ ...bloc, ...champs }) + '\n```';
+      const initiale = assembler({});
+      const lire = async () => {
+        const resultat = await page.request.get(new URL(url, page.url()).href, {
+          headers: { 'x-aid-cockpit': '1' },
+        });
+        expect(resultat.ok()).toBe(true);
+        return resultat.json();
+      };
+      await expect.poll(async () => (await lire()).phase).toBe('decouverte');
+      writeFileSync(join(dossier, 'decouverte-a-rendre.json'), initiale);
+      await expect.poll(async () => (await lire()).phase).not.toBe('decouverte');
+      const vue = await lire();
+      if (vue.phase === 'plan') {
+        await expect(phase).toHaveText('Plan');
+        await capturerBoutons(page, `boucle-${validation}-plan-sans-arret`, phase);
+      }
+      expect(vue).toMatchObject({ phase: 'attente_decouverte', decouverte: initiale, plan: null });
+      await expect(phase).toHaveText('Découverte à valider');
+
+      const contenu = page.getByText(initiale.replace(/\s+/g, ' '), { exact: true });
+      await expect(contenu).toBeVisible();
+      await expect(contenu.locator('b, strong')).toHaveCount(0);
+      const libelle = 'Valider la découverte';
+      const cible = page
+        .getByRole('button', { name: libelle, exact: true })
+        .and(page.locator('[data-node="boucle-valider-decouverte"]'));
+      await expect(cible).toBeEnabled();
+      await capturerBoutons(page, 'boucle-attente-decouverte', cible);
+
+      const suffixe = '/valider-decouverte';
+      const cliquer = async () => {
+        const reponse = page.waitForResponse(
+          (r) => new URL(r.url()).pathname === url + suffixe && r.request().method() === 'POST',
+        );
+        await cible.click();
+        return reponse;
+      };
+
+      let attendue = initiale;
+      if (validation === 'avec-correction') {
+        const routeMemoire = `/api/memory/pages/aid/decouverte/${sujet.slug}`;
+        const corriger = async (text: string) => {
+          expect(await commande(page, routeMemoire, { text, mode: 'force' }, 'PUT')).toBe(200);
+        };
+        await corriger(assembler({ integration: [{ texte: 'Une note sans source.' }] }));
+        const refus = await cliquer();
+        expect(refus.status()).toBe(409);
+        const probleme = 'integration[1] : source absente ou invalide.';
+        expect(await refus.text()).toContain(probleme);
+        const alerte = page.getByRole('alert').filter({ hasText: probleme });
+        await expect(alerte).toBeVisible();
+        const [positionAlerte, positionBouton] = await Promise.all([
+          alerte.boundingBox(),
+          cible.boundingBox(),
+        ]);
+        expect(positionAlerte).not.toBeNull();
+        expect(positionBouton).not.toBeNull();
+        const ecartVertical = Math.max(
+          positionBouton!.y - positionAlerte!.y - positionAlerte!.height,
+          positionAlerte!.y - positionBouton!.y - positionBouton!.height,
+        );
+        expect(ecartVertical).toBeLessThanOrEqual(160);
+        await expect(phase).toHaveText('Découverte à valider');
+        expect(await lire()).toMatchObject({ phase: 'attente_decouverte', plan: null });
+        await capturerBoutons(page, 'boucle-validation-decouverte-refusee', cible);
+        attendue = assembler({
+          integration: [
+            { texte: 'Manifeste fictif.', source: { type: 'chemin', ref: 'agent.yml' } },
+          ],
+        });
+        await corriger(attendue);
+      } else {
+        expect(await commande(page, '/api/confirmations/armer')).toBe(200);
+        const refus = await cliquer();
+        expect(refus.status()).toBe(409);
+        expect(await refus.json()).toMatchObject({ error: 'confirmation_impossible' });
+        expect(await lire()).toMatchObject({ phase: 'attente_decouverte', plan: null });
+        expect(await commande(page, '/api/confirmations/desarmer', { phrase: 'DÉSARMER' })).toBe(
+          200,
+        );
+      }
+
+      await expect(cible).toBeEnabled();
+      expect((await cliquer()).status()).toBe(200);
+      await verifierPhase('plan', 'Plan');
+      expect(await lire()).toMatchObject({
+        decouverte: attendue,
+        etapeCourante: { type: 'plan' },
+        mesures: { interventionsHumaines: 1 },
+      });
+      await capturerBoutons(page, 'boucle-plan-apres-validation', phase);
+      return;
+    }
     if (decouverte) {
       const lire = async () => {
         const resultat = await page.request.get(new URL(url, page.url()).href, {
@@ -341,4 +451,16 @@ test('vue Boucle : affiche les questions de découverte, puis refuse et accepte 
   browser,
 }) => {
   await verifierVueBoucle(browser, 'Recenser les notes fictives.', true);
+});
+
+test('vue Boucle : la validation de découverte demande confirmation puis lance le plan', async ({
+  browser,
+}) => {
+  await verifierVueBoucle(browser, 'Recenser les notes fictives.', false, 'directe');
+});
+
+test('vue Boucle : une découverte modifiée en mémoire est refusée puis validée après correction', async ({
+  browser,
+}) => {
+  await verifierVueBoucle(browser, 'Recenser les notes fictives.', false, 'avec-correction');
 });

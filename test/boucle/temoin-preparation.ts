@@ -635,6 +635,8 @@ exec "$@"
         headers,
         payload: { demande },
       }),
+    commanderBoucle: (sujetId: string, commande: string) =>
+      d.app.inject({ method: 'POST', url: `/api/topics/${sujetId}/boucle/${commande}`, headers }),
     repondreBoucle: (sujetId: string, reponse: unknown) =>
       d.app.inject({
         method: 'POST',

@@ -62,3 +62,34 @@ test('la migration conserve les boucles et les étapes de la base 043 et accepte
     rmSync(racine, { recursive: true, force: true });
   }
 });
+
+test('la migration 044 accepte et conserve une boucle en attente_decouverte', () => {
+  const racine = mkdtempSync(join(tmpdir(), 'aid-attente-decouverte-migration-'));
+  try {
+    const origine = findMigrationsDir();
+    for (const fichier of readdirSync(origine)) {
+      if (/^\d{3}_.+\.sql$/.test(fichier) && Number(fichier.slice(0, 3)) <= 44) {
+        copyFileSync(join(origine, fichier), join(racine, fichier));
+      }
+    }
+    const db = openDb(join(racine, 'etat.db'), racine);
+    try {
+      expect(db.pragma('user_version', { simple: true })).toBe(44);
+      seedTopic(db);
+      db.prepare('INSERT INTO boucles VALUES (?, ?, ?, ?, ?)').run(
+        'boucle-fictive',
+        'tp_1',
+        'attente_decouverte',
+        'a'.repeat(40),
+        '{}',
+      );
+      expect(db.prepare('SELECT phase FROM boucles').get()).toEqual({
+        phase: 'attente_decouverte',
+      });
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(racine, { recursive: true, force: true });
+  }
+});

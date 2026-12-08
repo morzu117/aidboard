@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { expect, test } from 'vitest';
-import { resumeAction } from '../src/shared/confirmations.js';
+import {
+  CLASSE_ACTION,
+  type ParametresActions,
+  resumeAction,
+  validerParamsAction,
+} from '../src/shared/confirmations.js';
 
 const params = { topicId: 'sujet-1', commande: 'lancer', reponse: null } as const;
 const base = 'Boucle du sujet sujet-1 : lancer';
@@ -21,4 +26,14 @@ test.each([
 
 test('le résumé du lancement sans demande est conservé', () => {
   expect(resumeAction('boucle', params)).toBe(base);
+});
+
+test('la validation de découverte est une action toujours confirmée et nommée dans le résumé PDA', () => {
+  const validation = { topicId: params.topicId, commande: 'valider_decouverte', reponse: null };
+
+  expect(CLASSE_ACTION.boucle).toBe('toujours');
+  expect.soft(validerParamsAction('boucle', validation)).toBe(true);
+  expect(resumeAction('boucle', validation as ParametresActions['boucle'])).toContain(
+    'valider_decouverte',
+  );
 });

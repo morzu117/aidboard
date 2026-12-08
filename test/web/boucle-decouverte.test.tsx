@@ -51,3 +51,33 @@ test('ouvre le formulaire de réponse existant quand les questions arrivent dans
   await userEvent.type(champ, 'Un tableau pour les lecteurs.');
   expect(envoyer).toHaveProperty('disabled', false);
 });
+
+test('présente le texte brut et la commande pendant l’arrêt de découverte', async () => {
+  const decouverte = '# Carnet\n<b>Résumé fictif</b> et **détails**';
+  await ouvrir({ phase: 'attente_decouverte', decouverte });
+
+  expect.soft((await screen.findByTestId('boucle-phase')).textContent).toBe('Découverte à valider');
+  const texte = screen.queryByText(decouverte, { normalizer: (valeur) => valeur });
+  expect.soft(texte?.textContent).toBe(decouverte);
+  expect.soft(texte?.querySelector('b, strong')).toBeNull();
+  const bouton = screen.queryByRole('button', { name: 'Valider la découverte' });
+  expect.soft(bouton?.getAttribute('data-node')).toBe('boucle-valider-decouverte');
+  expect(bouton).toHaveProperty('disabled', false);
+});
+
+test('liste les questions sous leur titre avant le champ de réponse', async () => {
+  await ouvrir({
+    phase: 'escalade',
+    escalade: { raison: 'questions_decouverte', constats: questions },
+  });
+  const champ = await screen.findByRole('textbox', { name: 'Réponse' });
+  const titre = screen.queryByRole('heading', { name: 'Questions de la découverte' });
+  expect.soft(titre).not.toBeNull();
+  for (const question of questions) {
+    const texte = screen.getByText(question, { exact: true });
+    expect.soft(titre?.compareDocumentPosition(texte) ?? 0).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect
+      .soft(texte.compareDocumentPosition(champ) & Node.DOCUMENT_POSITION_FOLLOWING)
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+});
