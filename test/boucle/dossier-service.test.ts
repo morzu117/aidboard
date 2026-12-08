@@ -58,7 +58,16 @@ test('enregistre le dossier à la tête du sujet et envoie au plan exactement le
 test('au GO, conserve le dossier dans l’API et ne le transmet pas au dev', async () => {
   const t = await preparer();
   expect((await t.lancerAvecDemande(courant, demande)).statusCode).toBe(200);
-  await t.finirPlan();
+  const decouverte = await t.attendreLancement(0);
+  await t.attendreTour(decouverte.pid);
+  t.terminer(
+    decouverte.pid,
+    '```aid-decouverte\n{"schema":"aid-decouverte/1","integration":[],"reutilisable":[],"decisions":[],"incertitudes":[],"questions":[]}\n```',
+  );
+  const plan = await t.attendreLancement(1);
+  await t.attendreTour(plan.pid);
+  t.terminer(plan.pid, '# Plan\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```');
+  await expect.poll(() => t.service.lire(courant).phase).toBe('attente_go');
   const ecrire = vi.spyOn(AgentManager.prototype, 'ecrireBoucle');
 
   await t.service.go(courant);
@@ -79,6 +88,14 @@ test('continue jusqu’au plan avec un dossier minimal explicite quand la mémoi
   const ecrire = vi.spyOn(AgentManager.prototype, 'ecrireBoucle');
 
   expect((await t.lancerAvecDemande(courant, demande)).statusCode).toBe(200);
+  const decouverte = await t.attendreLancement(0);
+  await t.attendreTour(decouverte.pid);
+  t.terminer(
+    decouverte.pid,
+    '```aid-decouverte\n{"schema":"aid-decouverte/1","integration":[],"reutilisable":[],"decisions":[],"incertitudes":[],"questions":[]}\n```',
+  );
+  const plan = await t.attendreLancement(1);
+  await t.attendreTour(plan.pid);
   expect(t.service.lire(courant).phase).toBe('plan');
   const reponse = await t.lireBoucle(courant);
   expect(reponse.statusCode).toBe(200);

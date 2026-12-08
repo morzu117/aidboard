@@ -429,17 +429,18 @@ export async function startDaemon(
                 void boucle.traiterEvenementAgent(agent.id, evenement).catch(journalBoucle);
             });
           }
-          const lectureSeule = role === 'plan' || role === 'review';
+          const rendPage = role === 'plan' || role === 'decouverte';
+          const lectureSeule = rendPage || role === 'review';
           let texteFinal: string | null | undefined;
           agents.observerBoucle(agent.id, (evenement) => {
-            if (role === 'plan' && evenement.type === 'message' && evenement.role === 'assistant') {
+            if (rendPage && evenement.type === 'message' && evenement.role === 'assistant') {
               texteFinal =
                 Buffer.byteLength(evenement.text) <= TAILLE_MAX_REPONSE_BOUCLE
                   ? evenement.text
                   : null;
             }
             if (lectureSeule && evenement.type === 'turn_end') {
-              const reponse = evenement.texteFinal ?? (role === 'plan' ? texteFinal : undefined);
+              const reponse = evenement.texteFinal ?? (rendPage ? texteFinal : undefined);
               const texte =
                 !evenement.ok ||
                 (typeof reponse === 'string' &&

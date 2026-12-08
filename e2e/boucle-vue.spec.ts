@@ -249,6 +249,12 @@ async function verifierVueBoucle(browser: Browser, demande?: string, decouverte 
       await expect(champ).toHaveCount(0);
       return;
     }
+    if (demande !== undefined) {
+      writeFileSync(
+        join(dossier, 'decouverte-a-rendre.json'),
+        '```aid-decouverte\n{"schema":"aid-decouverte/1","integration":[],"reutilisable":[],"decisions":[],"incertitudes":[],"questions":[]}\n```',
+      );
+    }
     await verifierPhase('plan', 'Plan');
 
     if (demande !== undefined) {

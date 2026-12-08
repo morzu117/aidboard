@@ -11,7 +11,7 @@ export interface Echelon {
   modele?: string;
 }
 
-export type RoleEtape = 'plan' | 'acceptation' | 'dev' | 'review';
+export type RoleEtape = 'decouverte' | 'plan' | 'acceptation' | 'dev' | 'review';
 
 export type ModeLivraison = 'humain' | 'preuves';
 type StrategieMerge = 'merge' | 'squash';
@@ -23,7 +23,7 @@ export interface ReglagesBoucle {
   redevCap: number;
   envCap: number;
   echelle: Echelon[];
-  genres: Record<RoleEtape, GenreAgent>;
+  genres: Record<Exclude<RoleEtape, 'decouverte'>, GenreAgent>;
   livraison: ModeLivraison;
   strategieMerge: StrategieMerge;
   checksAttendus: string[];

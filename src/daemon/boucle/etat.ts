@@ -18,7 +18,7 @@ const suiteMerge = {
 type SousEtatMerge = keyof typeof suiteMerge;
 export type ConditionRefusee = { nom: string; vraie: false; valeur: unknown; raison?: string };
 
-type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
+type Etape = 'decouverte' | 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
 export type Issue = 'pass' | 'fail' | 'cannot_evaluate' | 'skipped' | 'delai_depasse';
 
@@ -162,6 +162,7 @@ export interface EtatBoucle {
 }
 
 export type EvenementBoucle =
+  | { type: 'decouverte_terminee' | 'decouverte_repondue' }
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
   | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
   | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
@@ -316,6 +317,9 @@ export function transition(
   }
 
   const transitions: { [T in EvenementBoucle['type']]: () => ResultatTransition } = {
+    decouverte_terminee: () =>
+      etat.phase === 'decouverte' ? lancer('plan', { ...etat, etapes: clore('pass') }) : inchange,
+    decouverte_repondue: () => (etat.phase === 'escalade' ? lancer('decouverte') : inchange),
     plan_termine: () => {
       if (evenement.type !== 'plan_termine' || etat.phase !== 'plan') return inchange;
       return modifier({

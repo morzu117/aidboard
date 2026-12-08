@@ -529,3 +529,66 @@ test.each([
   },
   15_000,
 );
+
+test('le quatrième tour de questions escalade sans autoriser une nouvelle tentative', async () => {
+  const t = await temoin();
+  await poserQuestions(t);
+  for (let tour = 1; tour <= 3; tour++) {
+    expect((await t.repondreBoucle(courant, 'Une réponse de lecteur.')).statusCode).toBe(200);
+    await t.finir(tour, avecQuestions());
+    await t.attendrePhase('escalade');
+    expect(await t.lire()).toMatchObject({
+      escalade: {
+        raison: tour === 3 ? 'decouverte_sans_issue' : 'questions_decouverte',
+        constats: questions,
+      },
+    });
+  }
+  expect((await t.repondreBoucle(courant, 'Encore une réponse.')).statusCode).toBe(409);
+  expect(t.lancements()).toHaveLength(4);
+  expect(t.traces().filter((trace) => trace.type === 'tour')).toHaveLength(4);
+}, 25_000);
+
+test('les erreurs de découverte restent cumulées après une réponse humaine', async () => {
+  const t = await temoin();
+  await t.lancer();
+  await t.finir(0, 'Bloc absent.');
+  const premiere = await attendreReprise(t, 1);
+  t.terminer(premiere.pid, avecQuestions());
+  await t.attendrePhase('escalade');
+  const indice = t.lancements().length;
+  expect((await t.repondreBoucle(courant, 'Un tableau.')).statusCode).toBe(200);
+  const agent = await t.attendreLancement(indice);
+  await t.attendreTour(agent.pid);
+  t.terminer(agent.pid, 'Bloc absent.');
+  const seconde = await attendreReprise(t, 3);
+  t.terminer(seconde.pid, 'Bloc absent.');
+  await t.attendrePhase('escalade');
+  expect(await t.lire()).toMatchObject({
+    escalade: { raison: 'decouverte_invalide', constats: seconde.problemes },
+  });
+  expect(t.traces().filter((trace) => trace.type === 'tour')).toHaveLength(4);
+}, 20_000);
+
+test('le GO gèle l’empreinte des paires questions et réponse dans leur ordre', async () => {
+  const t = await temoin();
+  await poserQuestions(t);
+  const reponses = [
+    { questions, reponse: 'Le format est un tableau.' },
+    { questions, reponse: 'Le public est un groupe de lecteurs.' },
+  ];
+  for (const [indice, { reponse }] of reponses.entries()) {
+    expect((await t.repondreBoucle(courant, reponse)).statusCode).toBe(200);
+    await t.finir(indice + 1, indice === 0 ? avecQuestions() : page());
+    await t.attendrePhase(indice === 0 ? 'escalade' : 'plan');
+  }
+  await t.finir(3, '# Plan\n\nPréparer le carnet.\n\n```perimetre\n["note.md"]\n```');
+  await t.attendrePhase('attente_go');
+  await t.service.go(courant);
+  const empreinte = createHash('sha256').update(JSON.stringify(reponses)).digest('hex');
+  expect(t.etat().etat).toMatchObject({ empreinteReponsesDecouverteAuGo: empreinte });
+  expect(await t.lire()).toMatchObject({ empreinteReponsesDecouverteAuGo: empreinte });
+  expect(await t.lire()).toMatchObject({
+    empreinteDemandeAuGo: createHash('sha256').update(demande).digest('hex'),
+  });
+}, 25_000);

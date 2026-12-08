@@ -58,7 +58,7 @@ it('migre de 041 à 042, conserve les lignes et impose une seule désignation gl
       const avant = lireLignes();
 
       migrate(db, origine);
-      expect(db.pragma('user_version', { simple: true })).toBe(43);
+      expect(db.pragma('user_version', { simple: true })).toBe(44);
       expect(lireLignes()).toEqual(avant);
       expect(db.pragma('foreign_key_check')).toEqual([]);
       expect(db.prepare('SELECT * FROM boucle_preparation').all()).toEqual([]);

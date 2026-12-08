@@ -123,7 +123,7 @@ export interface Agent {
   id: string;
   runId: string;
   kind: AgentKind;
-  role: 'orchestrator' | Phase | 'free' | 'acceptation';
+  role: 'orchestrator' | Phase | 'free' | 'acceptation' | 'decouverte';
   transport: 'pty' | 'headless' | 'remote' | 'stream';
   status: AgentStatus;
   cwd: string;

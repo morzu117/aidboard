@@ -18,6 +18,7 @@ function libelleEchelon(echelon: NonNullable<VueBoucle['historique'][number]['ec
     .join(' · ');
 }
 const LIBELLES = {
+  decouverte: 'Découverte',
   plan: 'Plan',
   attente_go: 'En attente du GO',
   acceptation: 'Acceptation',
@@ -180,7 +181,9 @@ export function Boucle({ sujetId }: { sujetId: string }) {
 
   function repondre(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void envoyer('/reponse', { reponse: reponse.trim() });
+    void envoyer('/reponse', {
+      reponse: vue?.escalade?.raison === 'questions_decouverte' ? reponse : reponse.trim(),
+    });
   }
 
   const sousEtat = vue?.etapeCourante?.sousEtat;
@@ -286,9 +289,9 @@ export function Boucle({ sujetId }: { sujetId: string }) {
               GO
             </button>
           )}
-          {vue.escalade?.question && (
+          {(vue.escalade?.question || vue.escalade?.raison === 'questions_decouverte') && (
             <form className="sujet-boucle-reponse" onSubmit={repondre}>
-              <p>{vue.escalade.question}</p>
+              {vue.escalade.question && <p>{vue.escalade.question}</p>}
               <label>
                 Réponse
                 <input
@@ -312,7 +315,9 @@ export function Boucle({ sujetId }: { sujetId: string }) {
               </button>
             </form>
           )}
-          {vue.escalade && !vue.escalade.question && <p>{vue.escalade.raison}</p>}
+          {vue.escalade &&
+            !vue.escalade.question &&
+            vue.escalade.raison !== 'questions_decouverte' && <p>{vue.escalade.raison}</p>}
           {vue.escalade?.raison !== 'merge_refuse' && vue.escalade?.constats?.length ? (
             <ul>
               {vue.escalade.constats.map((constat) => (

@@ -723,7 +723,10 @@ export class AgentManager {
         remonterTexteFinal: true,
         extraArgs: o.kind === 'claude' ? ['--strict-mcp-config'] : [],
         modeleBoucle: o.modele,
-        sandbox: o.roleBoucle === 'plan' || o.roleBoucle === 'review' ? 'read-only' : undefined,
+        sandbox:
+          o.roleBoucle === 'plan' || o.roleBoucle === 'review' || o.roleBoucle === 'decouverte'
+            ? 'read-only'
+            : undefined,
       }),
       releverQuotaCompte: (pourcentage: number) => {
         this.releverQuotaCompte?.(o.kind, pourcentage);

@@ -36,7 +36,7 @@ interface ContexteConduite {
 }
 
 interface Acteur {
-  genre: ReglagesBoucle['genres'][RoleEtape];
+  genre: ReglagesBoucle['genres']['plan'];
   modele: string;
   sessionId: string;
 }
@@ -166,7 +166,7 @@ export async function executer(
       const acteur = await deps.lancer({
         depot: contexte.depot,
         role,
-        genre: contexte.reglages.genres[role],
+        genre: contexte.reglages.genres[role === 'decouverte' ? 'plan' : role],
       });
       await deps.consignerActeur({ ...acteur, role });
       return deps.ecrire(acteur.sessionId, texte);
@@ -229,6 +229,7 @@ export async function artefactPresent(
       }
       return false;
     }
+    case 'decouverte':
     case 'revue':
     case 'gate':
     case 'triage':
