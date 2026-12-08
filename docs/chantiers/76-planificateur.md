@@ -204,7 +204,7 @@ Avec le faux agent de la boucle :
 1. **Le périmètre de ce chantier.** Recommandé : la découverte, le plan structuré, la faisabilité et l'effort, avec un seul dev par plan. L'exécution pas à pas (un testeur et un dev par pas) et le redécoupage en cours de route iraient dans un chantier 77. Autre choix : tout d'un coup, avec une machine à états de la boucle refaite par pas.
 2. **L'arrêt après la découverte.** Recommandé : un arrêt séparé, actif par défaut, avec un réglage `boucle.arret_decouverte: false` pour l'enlever. C'est le moment où une correction coûte le moins (note, §3 quater). Autre choix : un seul arrêt au GO, où l'humain voit la découverte au-dessus du plan.
 
-Le lab est d'accord avec les deux recommandations (DM 118429). La décision reste à Julien.
+Le lab est d'accord avec les deux recommandations (DM 118429). **Julien a choisi les deux recommandations le 2026-12-08** : l'exécution pas à pas et le redécoupage vont au chantier 77, et l'arrêt séparé après la découverte est actif par défaut, avec `boucle.arret_decouverte: false` pour l'enlever (76.4b).
 
 ## 6. Pièges
 
