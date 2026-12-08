@@ -49,7 +49,7 @@ Le planificateur de Swairm (`overmind/plan.py`, `overmind/planning.py`) apporte 
 - `POST /api/topics/:id/boucle` accepte `demande`, un texte de 1 à 4 000 caractères. Le texte est facultatif, pour ne casser aucun client existant. Sans demande, la découverte part du titre du sujet.
 - `aid boucle lancer` gagne `--demande <texte>` et `--demande-fichier <chemin>`. L'écran de lancement gagne un champ de texte.
 - La demande est enregistrée avec la boucle et ne change plus. Une nouvelle demande, c'est une nouvelle boucle.
-- La demande est une donnée, jamais une consigne : elle est filtrée par `nettoyer` (66) et transmise dans un bloc délimité. Le délimiteur est tiré au hasard pour chaque boucle, et la demande ne peut donc pas le refermer. Un test passe une demande qui contient un délimiteur fermant (lab, DM 118429).
+- La demande est une donnée, jamais une consigne : elle est filtrée par `nettoyer` (66) et transmise dans un bloc délimité. La clôture est celle du brouillon du 72 (`blocCloture`) : elle a un accent grave de plus que la plus longue suite d'accents graves de la demande, donc la demande ne peut pas la refermer. Un test passe une demande qui contient un délimiteur fermant (lab, DM 118429).
 - L'empreinte de la demande est gelée au GO, avec celle du plan. Le plan reste lié à cette demande précise.
 - L'écran affiche la demande en texte brut, sans interpréter ni Markdown ni HTML.
 - Les termes que la demande envoie à `memory_search` et à l'index sont plafonnés : 20 termes de 64 caractères au plus.
