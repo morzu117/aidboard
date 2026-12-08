@@ -182,6 +182,8 @@ L'assemblage mécanique, avec ses plafonds, l'index absent dit en clair, et `aid
 
 Le schéma, la vérification contre l'arbre de `go`, les deux reprises avec les messages exacts, l'escalade `plan_infaisable`, et le rôle `plan.md` réécrit.
 
+Le contrôle porte sur le plan final de la boucle, c'est-à-dire l'étape `plan` lancée après `lancer`, même quand elle part d'un brouillon préparé (72). Le brouillon de la préparation reste une donnée d'entrée et n'est jamais validé : la préparation tourne avant que la boucle existe, et sa session se ferme au premier tour. Les reprises et leur compteur appartiennent à la boucle. La garantie ne baisse pas, puisque le plan final et le GO sont toujours vérifiés (décision du manager, 8 décembre, après l'arrêt du dev 76.5a).
+
 ### 76.6 Ce que le plan nourrit (DM145)
 
 Le périmètre dérivé, la couverture de l'acceptation par pas, le rang de départ, `boucle.effort_rang`.
