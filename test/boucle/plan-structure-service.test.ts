@@ -1,8 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { releverDiff } from '../../src/daemon/boucle/controles.js';
-import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
+import { verifierPlan, type PasPlan } from '../../src/daemon/boucle/plan-structure.js';
 import { AgentManager } from '../../src/daemon/pty/manager.js';
 import { blocHandoff } from '../helpers/handoff-boucle.js';
 import { commitFile, sh } from '../helpers/git.js';
@@ -730,6 +739,10 @@ const configurationsInterdites = [
   ['NoDe-OpTiOnS', 'node[-_]options'],
   ['NpM_CoNfIg_ScRiPt_ShElL', 'script[-_]shell'],
   ['npm_config_node-options', 'node[-_]options'],
+  ['WoRkSpAcE', 'workspace'],
+  ['WoRkSpAcEs', 'workspaces'],
+  ['NpM_CoNfIg_WoRkSpAcE', 'workspace'],
+  ['npm_config_WORKSPACES', 'workspaces'],
 ] as const;
 
 test.each(configurationsInterdites)(
@@ -920,3 +933,77 @@ test('le gate réel reçoit les pas triés au GO et l’API expose leurs résult
     },
   });
 }, 15_000);
+
+const commandesGenerateur = [
+  ['node --import tsx scripts/gen.ts', ['scripts/gen.ts']],
+  ['node --experimental-strip-types scripts/gen.ts', ['scripts/gen.ts']],
+  ['node --env-file=.env scripts/x.js', ['.env', 'scripts/x.js']],
+  ['tsx scripts/gen.ts', ['scripts/gen.ts']],
+  [`"node" 'scripts/a.js'`, ['scripts/a.js']],
+  ['outil=./scripts/gen.ts; autre & exemple | suite', ['scripts/gen.ts']],
+] as const;
+
+describe.each(['gate', 'echafaudage'] as const)(
+  'fichiers nommés par la fermeture du %s',
+  (origine) => {
+    function preparerCommande(commande: string) {
+      const depot = mkdtempSync(join(tmpdir(), 'aid-gel-commande-'));
+      onTestFinished(() => rmSync(depot, { recursive: true, force: true }));
+      sh(depot, 'init', '-q');
+      const commettre = (fichier: string, contenu = 'Contenu fictif.') => {
+        mkdirSync(dirname(join(depot, fichier)), { recursive: true });
+        commitFile(depot, fichier, contenu);
+      };
+      const tete = () => sh(depot, 'rev-parse', 'HEAD');
+      const nom = 'carnet:build_1.0-test';
+      commettre(
+        'package.json',
+        JSON.stringify({ scripts: { [nom]: 'npm run generer', generer: commande } }),
+      );
+      if (origine === 'gate') commettre('agent.yml', 'gates: { gate: "npm run ' + nom + '" }');
+      commettre('note.md');
+      const annexes = origine === 'echafaudage' ? [echafaudage({ apres: ['76.2'] })] : [];
+      return { depot, commettre, tete, annexes };
+    }
+
+    test.each(commandesGenerateur)('refuse scripts/** pour %s', async (commande, fichiers) => {
+      const { depot, commettre, tete, annexes } = preparerCommande(commande);
+      for (const fichier of fichiers) commettre(fichier);
+      const pas = [code({ perimetre: ['scripts/**'] }), ...annexes];
+      const { problemes } = await verifierPlan(plan(pas), depot, tete());
+      const script = fichiers.find((fichier) => fichier.startsWith('scripts/'))!;
+      expect(
+        (problemes ?? []).some(
+          (probleme) => /^pas 76\.2\s*:/i.test(probleme) && probleme.includes(script),
+        ),
+      ).toBe(true);
+    });
+
+    test.each(commandesGenerateur)(
+      'relève le changement des fichiers nommés dans %s',
+      async (commande, fichiers) => {
+        const { depot, commettre, tete, annexes } = preparerCommande(commande);
+        for (const fichier of fichiers) commettre(fichier);
+        const go = tete();
+        for (const fichier of fichiers) commettre(fichier, 'contenu modifié');
+        const diff = await releverDiff(depot, go, tete(), annexes as PasPlan[]);
+        expect(diff.entrees).toEqual(
+          expect.arrayContaining(fichiers.map((fichier) => expect.objectContaining({ fichier }))),
+        );
+      },
+    );
+
+    test('ignore un dossier et un fichier absent de l’arbre du GO', async () => {
+      const { depot, commettre, tete, annexes } = preparerCommande(
+        'node ./scripts; node ./scripts/nouveau.js',
+      );
+      commettre('scripts/existant.js');
+      const pas = [code({ perimetre: ['scripts/**'] }), ...annexes];
+      const go = tete();
+      expect(await verifierPlan(plan(pas), depot, go)).toHaveProperty('pas', pas);
+      commettre('scripts/existant.js', 'contenu modifié');
+      commettre('scripts/nouveau.js');
+      expect((await releverDiff(depot, go, tete(), annexes as PasPlan[])).entrees).toEqual([]);
+    });
+  },
+);

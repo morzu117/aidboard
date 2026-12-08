@@ -1,9 +1,18 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { lancerGate } from '../../src/daemon/boucle/gate.js';
+import { environnementGate } from '../../src/daemon/boucle/git.js';
 import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
 import * as isolation from '../../src/daemon/isolation/lanceur.js';
 import { commitFile, sh } from '../helpers/git.js';
@@ -163,6 +172,10 @@ test.each([
 test.each([
   ['ScRiPt-ShElL', '/bin/sh', /script[-_]shell/i],
   ['npm_config_NODE_OPTIONS', '--no-warnings', /node[-_]options/i],
+  ['WoRkSpAcE', 'temoin', /clé workspace interdite/i],
+  ['WoRkSpAcEs', 'true', /clé workspaces interdite/i],
+  ['NpM_CoNfIg_WoRkSpAcE', 'temoin', /clé workspace interdite/i],
+  ['npm_config_WORKSPACES', 'true', /clé workspaces interdite/i],
 ] as const)(
   'refuse à l’exécution la clé %s, même avec un .npmrc identique au GO',
   async (cle, valeur, diagnostic) => {
@@ -258,9 +271,10 @@ test('utilise le même profil d’isolation et un argv npm direct', async () => 
   expect(envelopper.mock.calls.map(([bacUtilise, file, args]) => [bacUtilise, file, args])).toEqual(
     [
       [bac, '/bin/sh', ['-c', 'printf "gate\\n" > ordre']],
-      [bac, 'npm', ['run', '--ignore-scripts', 'carnet']],
+      [bac, expect.any(String), ['run', '--ignore-scripts', 'carnet']],
     ],
   );
+  expect(isAbsolute(envelopper.mock.calls[1]![1])).toBe(true);
   expect(existsSync(join(depot, 'lance'))).toBe(true);
 });
 
@@ -291,3 +305,64 @@ test('borne le journal cumulé du gate et d’un échafaudage', async () => {
   expect.soft(resultat.journal).toContain('carnet');
   expect(Buffer.byteLength(resultat.journal)).toBeLessThanOrEqual(256);
 });
+
+test.each([
+  ['modification', 'printf modifie > note.md'],
+  ['suppression', 'rm note.md'],
+  ['modification indexée', 'printf modifie > note.md; git add note.md'],
+])('refuse une %s suivie après le premier pas et arrête la suite', async (_cas, commande) => {
+  commitFile(depot, 'note.md', 'Note fictive');
+  const go = scripts({ carnet: commande, dernier: 'printf restauration > note.md; touch lance' });
+  const verifier = vi.fn().mockResolvedValue({ ok: true, points: {}, fautes: [] });
+  const produire = vi.fn().mockResolvedValue([]);
+  const resultat = await lancer(go, [pas('carnet'), pas('dernier', '76.4', ['76.3'])], {
+    acceptation: { base: go, chemins: [], lancer: {}, verifier, produire },
+  });
+  expect.soft(resultat.issue).toBe('fail');
+  expect.soft(resultat.journal).toContain("pas 76.3 : l'échafaudage a modifié des fichiers suivis");
+  expect.soft(existsSync(join(depot, 'lance'))).toBe(false);
+  expect.soft(verifier).not.toHaveBeenCalled();
+  expect(produire).not.toHaveBeenCalled();
+});
+
+test('accepte un fichier non suivi écrit par le pas et lance l’acceptation', async () => {
+  const go = scripts({ carnet: ecrireTemoin });
+  const verifier = vi.fn().mockResolvedValue({ ok: true, points: {}, fautes: [] });
+  const produire = vi
+    .fn()
+    .mockResolvedValue([{ preuve: { head: go, outcome: 'pass' }, fautes: [] }]);
+  const resultat = await lancer(go, [pas('carnet')], {
+    acceptation: { base: go, chemins: [], lancer: {}, verifier, produire },
+  });
+  expect(resultat.issue).toBe('pass');
+  expect(existsSync(join(depot, 'lance'))).toBe(true);
+  expect(produire).toHaveBeenCalledOnce();
+});
+
+test('retire les entrées vides et relatives du PATH du gate', () => {
+  const absolu = join(depot, 'bin');
+  vi.stubEnv('PATH', `:.:${absolu}:bin:`);
+  expect(environnementGate().PATH).toBe(absolu);
+});
+
+test.each([true, false])(
+  'ignore npm à la racine du dépôt (npm disponible : %s)',
+  async (disponible) => {
+    const go = scripts({ carnet: ecrireTemoin });
+    writeFileSync(join(depot, 'npm'), '#!/bin/sh\n: > faux-npm\n', { mode: 0o700 });
+    if (disponible) {
+      vi.stubEnv('PATH', ':.:' + (process.env.PATH ?? ''));
+    } else {
+      const git = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const bin = join(depot, 'bin');
+      mkdirSync(bin);
+      symlinkSync(git, join(bin, 'git'));
+      vi.stubEnv('PATH', ':.:' + bin);
+    }
+    const resultat = await lancer(go, [pas('carnet')]);
+    expect.soft(existsSync(join(depot, 'faux-npm'))).toBe(false);
+    expect.soft(existsSync(join(depot, 'lance'))).toBe(disponible);
+    expect.soft(resultat.issue).toBe(disponible ? 'pass' : 'fail');
+    if (!disponible) expect(resultat.journal).toMatch(/pas 76\.3 :.*npm introuvable/i);
+  },
+);
