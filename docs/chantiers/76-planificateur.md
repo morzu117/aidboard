@@ -1,0 +1,194 @@
+# Chantier 76 : le planificateur
+
+| Champ | Valeur |
+|---|---|
+| État | **Révision 0, 8 décembre 2026.** C'est un sujet de la note d'idéation du 17 novembre (§3 ter, §3 quater, §12.1 et §13). Julien l'a désigné comme suivant après la sortie de GitHub, et il a dit de continuer le 8 décembre. Le lab a été prévenu avant le plan (DM 118426). Deux choix attendent Julien (§5). **Le plan est soumis à Julien et au lab avant tout code.** |
+| Emplacement final | `docs/chantiers/76-planificateur.md` sur `main` |
+| Base | `main` |
+| Organisation | Comme au 75. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
+| Dépend de | 69 (la boucle), 72 (la préparation), 73 (l'échelle), 74 (les passages), tous mergés. |
+| Validation | Le gate et `gate:e2e` à chaque point qui touche la boucle, puis des e2e de scénario avec le faux agent de la boucle. Pas de recette manuelle (Julien, 26 novembre). Merge avec la CI verte, après la relecture du lab. |
+
+## 1. Pourquoi
+
+La note du 17 novembre veut un planificateur qui fasse ce que feraient un PO et un architecte ensemble. Il regarde d'abord ce qui existe, puis il découpe le travail en pas, chacun vérifiable. Swairm découpait par la taille (150 lignes, 3 fichiers), et à l'aveugle (§12.1). A-I-D découpe par le sens : on découpe tant qu'un pas n'a pas son test écrit d'avance, et on s'arrête dès que chaque pas en a un.
+
+Le relevé du code (8 décembre) montre ce qui manque.
+- **La demande n'arrive pas à l'agent.** Un sujet n'a qu'un titre et un slug, et l'étape `plan` reçoit seulement le slug (`messages.ts`).
+- **La découverte n'est ni une étape, ni un artefact.** Le rôle `plan` la demande (`kernel/roles/plan.md`), mais rien ne la vérifie. Les outils `index_*` du MCP ne sont pas branchés pour les agents de la boucle, qui tournent en `--strict-mcp-config` sans configuration. Pour Codex, le bac en lecture seule coupe en plus le réseau.
+- **Le plan est de la prose.** Seul le bloc `perimetre` est contrôlé. L'acceptation reconnaît les points par leurs titres `### N.M`. Il n'y a ni pas typé, ni dépendance, ni critère vérifiable par pas, ni contrôle de faisabilité.
+- **Aucun niveau d'effort par pas.** `routage.niveaux` (`leger`, `standard`, `fort`) existe, mais il ne sert qu'à `aid avis`. L'échelle ne monte que sur un échec.
+- **Rien n'apprend.** Une escalade ou un `redev_cap` atteint n'écrit aucune leçon, et la rétro ne lit pas les événements de la boucle.
+
+Le planificateur de Swairm (`overmind/plan.py`, `overmind/planning.py`) apporte une logique qui vaut d'être reprise. Rien n'est copié :
+- des pas typés avec dépendances, triés par ordre topologique ;
+- une faisabilité vérifiée mécaniquement contre l'arbre du dépôt, dont les messages repartent tels quels au modèle, avec deux reprises au plus ;
+- un refus « questions » distinct de l'échec ;
+- un pas « commande » sans modèle pour la configuration.
+
+## 2. Cible et hors-périmètre
+
+**Cible.**
+- L'humain écrit sa **demande** en texte libre au lancement de la boucle.
+- Le daemon assemble un **dossier de découverte** de façon mécanique : la mémoire, les leçons du domaine et de planification, et l'index de code quand il existe. Une étape `decouverte` en tire une page lisible : les points d'intégration, ce qui existe déjà et peut servir, les décisions passées qui contraignent, les incertitudes. L'humain la voit avant le découpage.
+- L'étape `plan` découpe. Elle rend un bloc `aid-plan/1` : des pas ordonnés, chacun avec un critère vérifiable, un type (`code` ou `echafaudage`), un niveau d'effort et un périmètre. Le daemon vérifie le bloc et renvoie au modèle la liste exacte des problèmes, deux fois au plus.
+- Le plan structuré nourrit ce qui existe déjà : le périmètre du merge, la couverture de l'acceptation et l'échelon de départ.
+- Les faits de la boucle (escalades, `redev_cap`, refus de faisabilité, sorties de périmètre) deviennent des **leçons de planification**, proposées par la rétro et relues au plan suivant.
+
+**Hors-périmètre.**
+- L'exécution pas à pas et le redécoupage en cours de route. Un plan reste exécuté par une seule chaîne acceptation, dev, gate, revue (§5, question 1).
+- Le parallélisme et l'arbitrage des rayons d'impact entre sujets (69).
+- Toute écriture sur le board ou le mesh. Un plan ne crée pas de cartes.
+- La comparaison, au merge, du rayon d'impact déclaré avec celui de l'index.
+- La ligne `Swairm: projet#id`, `ligne_swairm` et `src/shared/swairm-board.ts` (D285). `aid-preuve/1`, `aid-handoff/1` et `aid-passage/1` ne changent pas.
+
+## 3. Décisions
+
+### DM140. La demande
+
+- `POST /api/topics/:id/boucle` accepte `demande`, un texte de 1 à 4 000 caractères. Le texte est facultatif, pour ne casser aucun client existant. Sans demande, la découverte part du titre du sujet.
+- `aid boucle lancer` gagne `--demande <texte>` et `--demande-fichier <chemin>`. L'écran de lancement gagne un champ de texte.
+- La demande est enregistrée avec la boucle et ne change plus. Une nouvelle demande, c'est une nouvelle boucle.
+- La demande est une donnée, jamais une consigne : elle est transmise dans un bloc délimité, comme le brouillon du 72, et filtrée par `nettoyer` (66).
+
+### DM141. Le dossier de découverte est mécanique
+
+Le mécanique décide, le modèle éclaire (§13 de la note). Le daemon assemble lui-même le dossier, avant de lancer l'agent, au commit `go` de la base :
+- `memory_search` sur la demande et le titre, avec les voisins, borné à 20 pages ;
+- les pages `lesson/<domaine>/*` des domaines touchés, et toutes les pages `lesson/planification/*` (DM146) ;
+- les décisions (`decide`) liées aux pages trouvées ;
+- l'index de code, s'il est prêt : `explore` sur les termes de la demande, puis `impact` sur les symboles trouvés. Un index absent ou périmé est écrit dans le dossier (« index absent : rayon d'impact non établi »), jamais passé sous silence.
+
+Le dossier est un bloc JSON délimité, `aid-dossier/1`, plafonné à 64 Kio. Il est enregistré avec l'étape et donné à l'agent comme donnée. L'agent n'a donc besoin ni du réseau ni du MCP, ce qui règle le cas de Codex en lecture seule.
+
+### DM142. L'étape `decouverte`
+
+- C'est une nouvelle étape, avant `plan`, lancée en lecture seule avec le fournisseur du plan.
+- Elle rend la page `<ns>/decouverte/<slug>` : du texte pour l'humain, plus un bloc `aid-decouverte/1` vérifié par le daemon, avec `integration[]`, `reutilisable[]`, `decisions[]`, `incertitudes[]` et `questions[]`. Chaque entrée cite sa source : un chemin, une page mémoire ou un symbole de l'index. Une entrée sans source est refusée.
+- Si `questions` n'est pas vide, la boucle s'arrête et pose les questions à l'humain. On ne découpe pas une demande floue.
+- Ensuite vient l'arrêt humain, selon le choix de Julien (§5, question 2). L'humain peut corriger la page, qui est alors relue et gelée avec son empreinte, comme le plan au GO.
+
+### DM143. Le schéma `aid-plan/1`
+
+La page du plan garde sa prose et porte un seul bloc `aid-plan/1` :
+
+```json
+{
+  "schema": "aid-plan/1",
+  "intention": "…",
+  "pas": [
+    {
+      "id": "76.2",
+      "titre": "…",
+      "type": "code",
+      "critere": "Le test … passe au rouge avant le code, puis au vert.",
+      "effort": "standard",
+      "apres": [],
+      "perimetre": ["src/daemon/boucle/**", "test/boucle/**"],
+      "lit": ["src/daemon/boucle/etat.ts"]
+    },
+    {
+      "id": "76.3",
+      "type": "echafaudage",
+      "titre": "…",
+      "commande": "npm run build",
+      "effort": "leger",
+      "apres": ["76.2"],
+      "perimetre": ["package.json"]
+    }
+  ]
+}
+```
+
+- `id` suit `N.M`, et chaque `id` est unique. `apres` ne cite que des pas connus, sans cycle. Le daemon trie les pas par ordre topologique stable.
+- Un pas `code` a un `critere` : un comportement que le testeur écrit en test avant le code. Un critère qui couvre plusieurs comportements est un pas trop gros. Le refuser relève de la revue du plan par l'humain, pas d'une borne en lignes.
+- Un pas `echafaudage` n'a pas de test. Son critère est une `commande` qui doit réussir (« le build vide passe, l'outil répond »).
+- `effort` vaut `leger`, `standard` ou `fort`, les noms de `routage.niveaux`.
+- Pas de borne en lignes ni en fichiers. Au plus 12 pas par plan : au-delà, le sujet doit être coupé en plusieurs sujets.
+- Le bloc `perimetre` du 71 n'est plus écrit à la main quand `aid-plan/1` est présent. Le périmètre de la boucle est l'union des périmètres des pas.
+
+### DM144. La faisabilité, vérifiée mécaniquement
+
+Le daemon vérifie le bloc contre l'arbre du commit `go`, sans modèle :
+- le schéma, avec un message par erreur, qui cite le pas ;
+- chaque glob de `perimetre` passe les règles de `perimetre.ts` (forme, pas de glob trop large) ;
+- chaque chemin de `lit` existe ;
+- chaque glob de `perimetre` touche un chemin existant, ou un dossier existant, ou un dossier créé par un pas antérieur ;
+- les fichiers de configuration des tests et les trois tests de frontière ne sont jamais dans un périmètre ;
+- une `commande` d'échafaudage est un script de `package.json` ou une commande de la liste `outils` d'`agent.yml`, jamais une ligne de shell libre.
+
+Un bloc refusé relance l'étape `plan` avec la liste exacte des problèmes. Il y a deux reprises au plus, puis la boucle escalade avec la raison `plan_infaisable` et la liste. Un échec d'environnement (agent absent, quota) suit les règles actuelles et ne consomme pas de reprise.
+
+### DM145. Ce que le plan structuré nourrit
+
+- **Le périmètre.** L'union des pas remplace le bloc `perimetre`. Les conditions `perimetre` du merge et `horsPerimetre` restent les mêmes.
+- **L'acceptation.** Les points à couvrir sont les pas `code`, avec leurs critères donnés au testeur. Les pas `echafaudage` sont vérifiés par leur commande au gate. Sans `aid-plan/1` (sessions hors boucle, anciens plans), la lecture des titres `### N.M` reste.
+- **L'échelon de départ.** L'effort le plus haut des pas fixe le rang de départ du dev et de l'acceptation sur l'échelle : `leger` et `standard` donnent le rang 0, `fort` donne le rang 1, borné à la longueur de l'échelle. Le réglage `boucle.effort_rang` d'`agent.yml` peut changer cette table. L'escalade sur échec ne change pas. Cela lève l'exclusion du 73 (« pas d'échelon choisi par la difficulté ») : la difficulté est déclarée par le plan, que l'humain valide au GO.
+- **Le GO.** Il gèle la page, son empreinte et le bloc vérifié. Une modification du bloc après le GO renvoie en `attente_go`, comme aujourd'hui, et repasse par la faisabilité.
+
+### DM146. Les leçons de planification
+
+- À la fin d'une boucle, le daemon écrit dans le récit de rétro les faits de planification mesurés : refus de faisabilité et leurs problèmes, `questions` posées, escalades de l'échelle avec leur rang, `redev_cap` atteint, fichiers hors périmètre, pas dont l'acceptation a échoué.
+- La rétro (le modèle local) peut en tirer au plus 2 propositions dans le domaine `planification` (`lesson/planification/<slug>`). Elles restent des propositions que l'humain accepte, comme les autres leçons. Seule la rétro écrit dans `lesson/`.
+- Le dossier de découverte du sujet suivant les contient toutes (DM141).
+
+### DM147. Ce qui ne change pas
+
+- La chaîne acceptation, dev, gate, revue, triage, et un seul dev par plan.
+- Le GO humain, le délai de merge, les preuves et la porte des confirmations.
+- Les rôles restent des fichiers de `kernel/roles/`. `plan.md` est réécrit pour le découpage. `decouverte.md` est nouveau.
+- Les sessions hors boucle gardent leur plan en prose.
+
+## 4. Points
+
+### 76.1 Le plan
+
+Ce document, relu par le lab et par Julien.
+
+### 76.2 La demande (DM140)
+
+API, CLI et écran de lancement, avec un e2e qui clique sur le champ et sur Lancer. La demande est transmise à la préparation (72) et au plan.
+
+### 76.3 Le dossier de découverte (DM141)
+
+L'assemblage mécanique, avec ses plafonds, l'index absent dit en clair, et `aid-dossier/1`. Tests avec une mémoire et un index fictifs.
+
+### 76.4 L'étape `decouverte` (DM142)
+
+L'étape, le rôle `decouverte.md`, `aid-decouverte/1`, les questions qui arrêtent la boucle, et l'arrêt humain selon §5.
+
+### 76.5 `aid-plan/1` et la faisabilité (DM143, DM144)
+
+Le schéma, la vérification contre l'arbre de `go`, les deux reprises avec les messages exacts, l'escalade `plan_infaisable`, et le rôle `plan.md` réécrit.
+
+### 76.6 Ce que le plan nourrit (DM145)
+
+Le périmètre dérivé, la couverture de l'acceptation par pas, le rang de départ, `boucle.effort_rang`.
+
+### 76.7 Les leçons de planification (DM146)
+
+Les faits dans le récit de rétro, le domaine `planification`, et la relecture par le dossier.
+
+### 76.8 Les e2e de scénario
+
+Avec le faux agent de la boucle : une demande, la découverte, un arrêt, un plan refusé puis accepté à la reprise, le GO, le merge. Puis une demande floue qui s'arrête sur des questions.
+
+## 5. Questions à Julien
+
+1. **Le périmètre de ce chantier.** Recommandé : la découverte, le plan structuré, la faisabilité et l'effort, avec un seul dev par plan. L'exécution pas à pas (un testeur et un dev par pas) et le redécoupage en cours de route iraient dans un chantier 77. Autre choix : tout d'un coup, avec une machine à états de la boucle refaite par pas.
+2. **L'arrêt après la découverte.** Recommandé : un arrêt séparé, actif par défaut, avec un réglage `boucle.arret_decouverte: false` pour l'enlever. C'est le moment où une correction coûte le moins (note, §3 quater). Autre choix : un seul arrêt au GO, où l'humain voit la découverte au-dessus du plan.
+
+## 6. Pièges
+
+- Un e2e se lance avec `env -u SWARPH_SELF -u MESH_GATEWAY_URL`, et avec bwrap dans le PATH pour les specs de la boucle.
+- `npm run gate` ne lance pas les e2e : chaque point qui touche la boucle lance aussi `gate:e2e`.
+- La table `boucle_etapes` n'accepte que certaines issues (migration 041). Une nouvelle étape ou une nouvelle issue passe par une migration.
+- Les testeurs Codex écrivent parfois un objet imbriqué dans `expect.objectContaining` comme une égalité exacte : le brief le leur interdit.
+- Aucun vrai nom de cell, de projet ou d'hôte dans les fixtures (gardes 49 et 54).
+
+## 7. Fini quand
+
+- Une boucle lancée avec une demande produit un dossier, une page de découverte vérifiée, puis un plan `aid-plan/1` accepté par la faisabilité, et va jusqu'au merge sur preuves en e2e.
+- Un plan infaisable est repris avec les messages exacts, puis escaladé après deux reprises.
+- Le rang de départ suit l'effort déclaré, et la rétro propose une leçon de planification après une escalade.
+- Le lab a relu le plan et le diff. La CI est verte.
