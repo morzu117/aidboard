@@ -116,3 +116,19 @@ boucle: { echelle: ${JSON.stringify(echelle)} }
 `),
   ).toMatchObject({ envCap: 10, echelle });
 });
+
+test('76.6 : le noyau déclare les rangs de départ par effort', () => {
+  const defauts = parse(
+    readFileSync(new URL('../../kernel/defaults.yml', import.meta.url), 'utf8'),
+  );
+  expect(defauts.boucle.effort_rang).toEqual({ leger: 1, standard: 1, fort: 2 });
+});
+
+test.each(['{ leger: 0 }', '{ standard: 7 }', '{ fort: 1.5 }', '{ inconnu: 2 }'])(
+  '76.6 : refuse boucle.effort_rang=%s à la lecture du manifeste',
+  async (effortRang) => {
+    await expect(regler(`boucle: { effort_rang: ${effortRang} }`)).rejects.toThrow(
+      /boucle\.effort_rang/,
+    );
+  },
+);

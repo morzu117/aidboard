@@ -1,10 +1,12 @@
 import type { Db } from '../../src/daemon/db.js';
 
-export function blocPlanAid(perimetre: string[]) {
+import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
+
+export function blocPlanAid(perimetre: string[], pas?: PasPlan[]) {
   const plan = {
     schema: 'aid-plan/1',
     intention: 'Préparer la note.',
-    pas: [
+    pas: pas ?? [
       {
         id: '69.7',
         titre: 'Préparer la note',
