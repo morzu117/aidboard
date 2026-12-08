@@ -5,6 +5,7 @@ import { lignesEtape, lignesSujet } from '../../../src/shared/affichage-mesures-
 import { limitesBoucle } from '../../../src/shared/limites-boucle.js';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { ServiceBoucle } from '../../../src/daemon/boucle/service.js';
+import { AidApiError } from '../data/api.js';
 import { useAidClient } from '../data/useAidState.js';
 import { EcartBrouillon, PanneauPreparation, type VuePreparation } from './PreparationBoucle.js';
 import { useConfirmation } from '../ui/AttenteConfirmation.js';
@@ -83,10 +84,15 @@ export function Boucle({ sujetId }: { sujetId: string }) {
   const [erreur, setErreur] = useState('');
   const [enCours, setEnCours] = useState(false);
   const [reponse, setReponse] = useState('');
+  const [demande, setDemande] = useState('');
+  const [refusDemande, setRefusDemande] = useState('');
   const actualiser = useCallback(async () => {
     setVue(await client.request<VueBoucle>('GET', chemin));
   }, [client, chemin]);
-  const confirmation = useConfirmation(actualiser, true);
+  const confirmation = useConfirmation(async () => {
+    setDemande('');
+    await actualiser();
+  }, true);
   const occupée = enCours || Boolean(confirmation.id && !confirmation.terminee);
 
   useEffect(() => {
@@ -147,6 +153,7 @@ export function Boucle({ sujetId }: { sujetId: string }) {
   async function envoyer(suffixe: string, corps = {}) {
     setEnCours(true);
     setErreur('');
+    if (suffixe === '') setRefusDemande('');
     try {
       const resultat = await client.request<{ confirmation?: string }>(
         'POST',
@@ -154,10 +161,18 @@ export function Boucle({ sujetId }: { sujetId: string }) {
         corps,
       );
       if (confirmation.recevoir(resultat)) return;
+      if (suffixe === '') setDemande('');
       if (suffixe === '/reponse') setReponse('');
       await actualiser();
     } catch (e) {
-      setErreur(e instanceof Error ? e.message : String(e));
+      if (suffixe === '' && e instanceof AidApiError && e.body.erreur === 'demande_refusee') {
+        const classe = e.body.classe;
+        setRefusDemande(
+          typeof classe === 'string' ? `Demande refusée : ${classe}` : 'Demande refusée',
+        );
+      } else {
+        setErreur(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setEnCours(false);
     }
@@ -220,16 +235,40 @@ export function Boucle({ sujetId }: { sujetId: string }) {
             </ul>
           ) : null}
           {(!vue.phase || vue.phase === 'arretee' || vue.phase === 'livraison_prete') && (
-            <button
-              type="button"
-              className="bouton bouton--primaire"
-              data-testid="boucle-lancer"
-              data-node="boucle-lancer"
-              disabled={occupée}
-              onClick={() => void envoyer('')}
-            >
-              Lancer
-            </button>
+            <div className="sujet-boucle-lancement">
+              <label>
+                Demande
+                <textarea
+                  data-node="boucle-demande"
+                  rows={3}
+                  aria-invalid={Boolean(refusDemande)}
+                  value={demande}
+                  onChange={(event) => setDemande(event.target.value)}
+                />
+              </label>
+              <small>{[...demande.trim()].length} / 4 000 caractères</small>
+              {refusDemande && (
+                <p role="alert" className="bandeau-erreur">
+                  {refusDemande}
+                </p>
+              )}
+              <button
+                type="button"
+                className="bouton bouton--primaire"
+                data-testid="boucle-lancer"
+                data-node="boucle-lancer"
+                disabled={occupée}
+                onClick={() => void envoyer('', demande.trim() ? { demande } : {})}
+              >
+                Lancer
+              </button>
+            </div>
+          )}
+          {vue.demande && (
+            <div>
+              <h3 className="titre-panneau">Demande</h3>
+              <p className="sujet-boucle-demande">{vue.demande}</p>
+            </div>
           )}
           {vue.plan && <p className="sujet-boucle-plan">{vue.plan}</p>}
           {vue.phase === 'attente_go' && vue.brouillonInitial != null && vue.plan != null && (

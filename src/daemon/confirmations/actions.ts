@@ -20,6 +20,7 @@ import {
   type ParametresActions,
   type ParamsAction,
 } from '../../shared/confirmations.js';
+import { nettoyer } from '../../shared/nettoyage.js';
 import { fraicheurRevueBoucle, lirePr } from '../../shared/livraison.js';
 import { startAction, scriptEnv, type ActionContext, type ActionSpec } from '../actions/service.js';
 import { findAssetDir } from '../assets.js';
@@ -190,21 +191,38 @@ export function creerActionsConfirmation(
   return {
     ...creerActionsHost(deps),
     boucle: {
-      async preparer({ topicId, commande, reponse }) {
+      async preparer({ topicId, commande, reponse, demande }) {
         if (!topicId || !commande) throw new AidHttpError(400, 'Commande de boucle invalide');
         if (
           commande === 'reponse' &&
           (typeof reponse !== 'string' || !reponse.trim() || reponse.length > 4096)
         )
           throw new AidHttpError(400, 'Réponse invalide');
-        return { topicId, commande, reponse: commande === 'reponse' ? reponse! : null };
+        let texteDemande;
+        if (commande === 'lancer' && demande !== undefined) {
+          texteDemande = typeof demande === 'string' ? demande.trim() : '';
+          if (!texteDemande || [...texteDemande].length > 4000)
+            throw new AidHttpError(400, 'demande_invalide', { erreur: 'demande_invalide' });
+          const filtre = nettoyer(texteDemande);
+          if (!filtre.ok)
+            throw new AidHttpError(400, 'demande_refusee', {
+              erreur: 'demande_refusee',
+              classe: filtre.classe,
+            });
+        }
+        return {
+          topicId,
+          commande,
+          reponse: commande === 'reponse' ? reponse! : null,
+          ...(texteDemande && { demande: texteDemande }),
+        };
       },
-      async executer({ topicId, commande, reponse }) {
+      async executer({ topicId, commande, reponse, demande }) {
         const boucle = deps.boucle;
         if (!boucle) throw new AidHttpError(404, 'Service de boucle indisponible');
         switch (commande) {
           case 'lancer':
-            return boucle.lancer(topicId);
+            return boucle.lancer(topicId, demande);
           case 'go':
             return boucle.go(topicId);
           case 'reponse':

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { expect, test, vi } from 'vitest';
+import { creerActionsConfirmation } from '../../src/daemon/confirmations/actions.js';
 import { AgentManager } from '../../src/daemon/pty/manager.js';
 import { nettoyer } from '../../src/shared/nettoyage.js';
 import { autre, courant, preparer } from './temoin-preparation.js';
@@ -40,20 +41,39 @@ test('le message du plan indique aussi le titre sans demande', async () => {
   expect(message).not.toContain(mention);
 }, 15_000);
 
-test('le plan ne transmet pas une demande refusée par nettoyer', async () => {
+const demandeRefusee = 'Consulter note-privee.aid-e2e.ts.net.';
+const refus = { erreur: 'demande_refusee', classe: 'hôte privé' };
+
+test('le lancement refuse la demande avant de créer une boucle ou de lancer un agent', async () => {
   const t = await preparer();
-  const demandeRefusee = 'Consulter note-privee.aid-e2e.ts.net.';
-  expect(nettoyer(demandeRefusee)).toEqual({ ok: false, classe: 'hôte privé' });
-  const nettoyage = await import('../../src/shared/nettoyage.js');
-  const filtrer = vi.spyOn(nettoyage, 'nettoyer');
+  expect(nettoyer(demandeRefusee)).toEqual({ ok: false, classe: refus.classe });
   const ecrire = vi.spyOn(AgentManager.prototype, 'ecrireBoucle');
 
-  await t.lancerAvecDemande(courant, demandeRefusee);
-  expect.soft(filtrer.mock.calls.some(([texte]) => texte.includes(demandeRefusee))).toBe(true);
-  expect(ecrire.mock.calls.map(([, texte]) => texte).join('\n')).not.toContain(demandeRefusee);
+  const reponse = await t.lancerAvecDemande(courant, demandeRefusee);
+
+  expect.soft(reponse.statusCode).toBe(400);
+  expect.soft(reponse.json()).toMatchObject(refus);
+  expect
+    .soft(t.db.prepare('SELECT 1 FROM boucles WHERE sujet_id = ?').get(courant))
+    .toBeUndefined();
+  expect.soft(t.lancements()).toEqual([]);
+  expect(ecrire).not.toHaveBeenCalled();
 }, 15_000);
 
-test('le message de préparation reprend le titre et la demande enregistrée du sujet désigné', async () => {
+test('la préparation de la confirmation refuse la demande avant toute confirmation', async () => {
+  const t = await preparer();
+  const action = creerActionsConfirmation({ db: t.db, boucle: t.service }).boucle;
+
+  await expect(
+    action.preparer(
+      { topicId: courant, commande: 'lancer', demande: demandeRefusee },
+      { confirmation: true },
+    ),
+  ).rejects.toMatchObject({ status: 400, message: refus.erreur, extra: refus });
+  expect(t.db.prepare('SELECT 1 FROM pda_demandes').get()).toBeUndefined();
+}, 15_000);
+
+test("le message de préparation reprend le titre sans la demande d'une boucle passée", async () => {
   const t = await preparer();
   t.db.prepare('UPDATE topics SET title = ? WHERE id = ?').run(titre, autre);
   expect((await t.lancerAvecDemande(autre, demande)).statusCode).toBe(200);
@@ -70,7 +90,8 @@ test('le message de préparation reprend le titre et la demande enregistrée du 
   expect(ecrire).toHaveBeenCalled();
   const message = ecrire.mock.lastCall![1];
   expect(message).toContain(titre);
-  expect(message).toContain(`${mention}\n${bloc}`);
+  expect(message).not.toContain(mention);
+  expect(message).not.toContain(demande);
 }, 15_000);
 
 test('le GO persiste l’empreinte de la demande avec celle du plan et ne transmet pas la demande au dev', async () => {

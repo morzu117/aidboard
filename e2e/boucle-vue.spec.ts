@@ -143,6 +143,26 @@ async function verifierVueBoucle(browser: Browser, demande?: string) {
       const champ = page.getByRole('textbox', { name: 'Demande' });
       await expect(champ).toHaveAttribute('data-node', /.+/);
       await champ.click();
+      const demandeRefusee = 'Consulter note-privee.aid-e2e.ts.net.';
+      await champ.fill(demandeRefusee);
+      const lancer = bouton('lancer', 'Lancer');
+      await expect(lancer).toBeEnabled();
+      const reponse = page.waitForResponse(
+        (r) => new URL(r.url()).pathname === url && r.request().method() === 'POST',
+      );
+      await lancer.click();
+      const refus = await reponse;
+      expect(refus.status()).toBe(400);
+      expect(await refus.json()).toMatchObject({ erreur: 'demande_refusee', classe: 'hôte privé' });
+      const alerte = page.getByRole('alert').filter({ hasText: 'Demande refusée : hôte privé' });
+      await expect(alerte).toBeVisible();
+      await expect(champ).toHaveValue(demandeRefusee);
+      const lecture = await page.request.get(new URL(url, page.url()).href, {
+        headers: { 'x-aid-cockpit': '1' },
+      });
+      expect(lecture.ok()).toBe(true);
+      expect(await lecture.json()).toMatchObject({ phase: null });
+      await capturerBoutons(page, 'boucle-demande-refusee', alerte);
       await champ.fill(demande);
     }
     await refuserPuisCliquer('lancer', 'Lancer', '');

@@ -110,6 +110,31 @@
   white-space: pre-wrap;
 }
 
+.sujet-boucle-lancement,
+.sujet-boucle-lancement label {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+.sujet-boucle-lancement {
+  justify-items: start;
+  width: min(100%, 36rem);
+}
+
+.sujet-boucle-lancement label {
+  width: 100%;
+}
+
+.sujet-boucle-lancement textarea {
+  min-width: 0;
+  resize: vertical;
+}
+
+.sujet-boucle-demande {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .sujet-boucle-reponse {
   display: grid;
   justify-items: start;

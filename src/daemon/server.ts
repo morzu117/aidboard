@@ -313,10 +313,15 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
       ['/reponse', 'reponse'],
       ['/arreter', 'arreter'],
     ] as const) {
-      app.post<{ Params: { id: string }; Body: { reponse?: string } }>(
+      app.post<{ Params: { id: string }; Body: { reponse?: string; demande?: unknown } }>(
         chemin + suffixe,
         async (req, reply) => {
-          const entree = { topicId: req.params.id, commande, reponse: req.body?.reponse };
+          const entree = {
+            topicId: req.params.id,
+            commande,
+            reponse: req.body?.reponse,
+            demande: req.body?.demande,
+          };
           const demande = await porte.demander('boucle', entree, req);
           if ('confirmation' in demande)
             return reply.code(202).send({ confirmation: demande.confirmation });

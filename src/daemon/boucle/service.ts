@@ -114,6 +114,7 @@ type EvenementAgent =
 interface Sujet {
   id: string;
   slug: string;
+  title: string;
   worktree: string;
   state: string;
   base: string;
@@ -357,7 +358,9 @@ export class ServiceBoucle {
 
   private sujet(id: string): Sujet {
     const sujet = this.deps.db
-      .prepare('SELECT id, slug, worktree, state, base, branch, pr_number FROM topics WHERE id = ?')
+      .prepare(
+        'SELECT id, slug, title, worktree, state, base, branch, pr_number FROM topics WHERE id = ?',
+      )
       .get(id) as Sujet | undefined;
     if (!sujet) throw new AidHttpError(404, 'Sujet inconnu');
     return sujet;
@@ -559,6 +562,10 @@ export class ServiceBoucle {
       ...(courante?.type === 'merge' && { conditions: conditionsPubliques(courante) }),
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
+      ...(etat?.demande && {
+        demande: etat.demande,
+        empreinteDemande: etat.empreinteDemande,
+      }),
       plan: plan === undefined ? null : textePublic(plan),
       ...(etat?.brouillonInitial && { brouillonInitial: textePublic(etat.brouillonInitial.texte) }),
       escalade: escalade
@@ -971,7 +978,7 @@ export class ServiceBoucle {
     });
   }
 
-  lancer(sujetId: string) {
+  lancer(sujetId: string, demande?: string) {
     const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
       const sujet = this.sujet(sujetId);
@@ -1027,6 +1034,10 @@ export class ServiceBoucle {
           redevs: 0,
           tete,
           empreintePlan: null,
+          ...(demande && {
+            demande,
+            empreinteDemande: createHash('sha256').update(demande).digest('hex'),
+          }),
           metadonneesGit,
           gate: null,
           revue: null,
@@ -1130,6 +1141,9 @@ export class ServiceBoucle {
         tete,
         plan: page.body,
         empreintePlan: empreintePlan(page),
+        ...(boucle.etat.empreinteDemande && {
+          empreinteDemandeAuGo: boucle.etat.empreinteDemande,
+        }),
         perimetre: perimetre.ok ? perimetre.motifs : undefined,
         acceptation: reglages.phases.includes('acceptation'),
         redevCap: reglages.redevCap,
@@ -1398,7 +1412,8 @@ export class ServiceBoucle {
         plan: etat.plan ?? '',
         brouillon: etat.brouillonInitial,
         empreintePlan: etat.empreintePlan ?? '',
-        sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug },
+        sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug, titre: sujet.title },
+        demande: etape.type === 'plan' ? etat.demande : undefined,
         commitTests: etat.tests?.commits.join(', '),
         findings: etat.findings,
         passages: passages.filter((passage) => passage !== undefined),

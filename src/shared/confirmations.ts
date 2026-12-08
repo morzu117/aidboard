@@ -13,6 +13,7 @@ export interface ParametresActions {
     topicId: string;
     commande: 'lancer' | 'go' | 'reponse' | 'arreter';
     reponse: string | null;
+    demande?: string;
   };
   'mesh.commandant.repondre': {
     mesh: string;
@@ -255,7 +256,19 @@ const schemas: Record<ActionConfirmee, Record<string, Validation>> = {
 export function validerParamsAction(action: ActionConfirmee, params: unknown): boolean {
   if (!params || typeof params !== 'object' || Array.isArray(params)) return false;
   const schema = schemas[action];
-  const p = params as Record<string, unknown>;
+  let p = params as Record<string, unknown>;
+  if (action === 'boucle' && Object.hasOwn(p, 'demande')) {
+    const { demande, ...base } = p;
+    if (
+      base.commande !== 'lancer' ||
+      typeof demande !== 'string' ||
+      !demande ||
+      demande.trim() !== demande ||
+      [...demande].length > 4000
+    )
+      return false;
+    p = base;
+  }
   if (action === 'merge' && Object.hasOwn(p, 'daemon')) {
     const { daemon, ...humain } = p;
     const d = daemon as Record<string, unknown> | null;

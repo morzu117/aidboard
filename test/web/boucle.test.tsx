@@ -126,6 +126,22 @@ test('le champ Demande est facultatif, compte les caractères et transmet le tex
   );
 });
 
+test('le refus de la demande s’affiche près du champ et conserve la saisie', async () => {
+  await ouvrir(null, undefined, {
+    [`POST ${route}`]: json(400, { erreur: 'demande_refusee', classe: 'hôte privé' }),
+  });
+  const champ = await screen.findByRole('textbox', { name: 'Demande' });
+  const demande = 'Consulter note-privee.aid-e2e.ts.net.';
+  await userEvent.type(champ, demande);
+  await userEvent.click(screen.getByRole('button', { name: 'Lancer' }));
+
+  const refus = await screen.findByRole('alert');
+  expect(refus.textContent).toMatch(/demande refusée.*hôte privé/i);
+  expect(champ.parentElement?.parentElement?.contains(refus)).toBe(true);
+  expect(champ).toHaveProperty('value', demande);
+  expect(screen.getByRole('button', { name: 'Lancer' })).toHaveProperty('disabled', false);
+});
+
 test('la boucle affiche la demande en texte brut', async () => {
   const demande = '<b>x</b> et **y**';
   await ouvrir('plan', 'plan', {

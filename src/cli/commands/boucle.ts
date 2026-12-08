@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { libellesRefusAcceptation } from '../../shared/refus-acceptation.js';
 import { lirePassage } from '../../shared/aid-passage.js';
 import { parseArgs } from 'node:util';
@@ -24,6 +25,8 @@ Affiche les conditions du merge et son bloc de preuves.
 Désigne le sujet suivant ou retire la désignation.
         aid boucle preparation [--json]
 Affiche la préparation du sujet suivant.
+        aid boucle lancer <sujet> [--demande <texte> | --demande-fichier <chemin>]
+Lance une boucle avec une demande facultative.
   --json      affiche la réponse de l'API en JSON
   -h, --help  affiche cette aide`;
 
@@ -36,6 +39,8 @@ export async function runBoucle(args: string[]): Promise<number> {
         json: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         aucun: { type: 'boolean' },
+        demande: { type: 'string' },
+        'demande-fichier': { type: 'string' },
       },
     });
     if (values.help) {
@@ -43,6 +48,55 @@ export async function runBoucle(args: string[]): Promise<number> {
       return 0;
     }
     const [commande, sujet] = positionals;
+    const { demande, 'demande-fichier': fichier } = values;
+    if (commande === 'lancer') {
+      if (demande !== undefined && fichier !== undefined) {
+        console.error('Les options --demande et --demande-fichier sont incompatibles.');
+        return 1;
+      }
+      if (!sujet || positionals.length !== 2 || values.aucun) {
+        console.error(AIDE);
+        return 1;
+      }
+      let texte = demande;
+      if (fichier !== undefined) {
+        try {
+          texte = await readFile(fichier, 'utf8');
+        } catch (erreur) {
+          const code = (erreur as NodeJS.ErrnoException).code;
+          console.error(
+            code === 'ENOENT' ? 'Fichier de demande introuvable.' : 'Fichier de demande illisible.',
+          );
+          return 1;
+        }
+      }
+      if (texte !== undefined && (!texte.trim() || [...texte.trim()].length > 4000)) {
+        console.error('La demande doit contenir entre 1 et 4 000 caractères après trim.');
+        return 1;
+      }
+      const { status, json } = await callDaemon(
+        resolveTarget(resolvePaths()),
+        'POST',
+        `/api/topics/${encodeURIComponent(sujet)}/boucle`,
+        texte === undefined ? undefined : { demande: texte },
+      );
+      if (status !== 200 && status !== 202) {
+        console.error(json.error ?? `Lancement impossible (HTTP ${status})`);
+        return 1;
+      }
+      console.log(
+        values.json
+          ? JSON.stringify(json, null, 2)
+          : status === 202
+            ? 'Confirmation en attente.'
+            : 'Boucle lancée.',
+      );
+      return 0;
+    }
+    if (demande !== undefined || fichier !== undefined) {
+      console.error(AIDE);
+      return 1;
+    }
     if (commande === 'suivant' || commande === 'preparation') {
       const mutation = commande === 'suivant';
       const nombreAttendu = mutation && !values.aucun ? 2 : 1;

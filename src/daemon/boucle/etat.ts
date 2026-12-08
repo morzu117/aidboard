@@ -147,6 +147,9 @@ export interface EtatBoucle {
   redevs: number;
   tete: string;
   empreintePlan: string | null;
+  demande?: string;
+  empreinteDemande?: string;
+  empreinteDemandeAuGo?: string;
   perimetre?: string[];
   gate: ResultatEtape | null;
   revue: ResultatEtape | null;
