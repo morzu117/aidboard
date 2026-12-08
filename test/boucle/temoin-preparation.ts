@@ -100,6 +100,7 @@ interface Options {
   quotaAgeMax?: number;
   delaiPlan?: number | string;
   preuves?: boolean;
+  consommerReponses?: boolean;
   depotDistinct?: boolean;
   environnementFictif?: string[];
 }
@@ -384,6 +385,7 @@ entree.on('line', (ligne) => {
       const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (lire(${JSON.stringify(join(home, '.config/swarph/temoin.peer_token'))}) ? '# Jeton lisible' : '# Jeton masqué') : lire(join(${JSON.stringify(racine)}, 'reponse-' + pid));
       if (texte === null) return;
       clearInterval(attente);
+      if (${Boolean(options.consommerReponses)} && !vraiBwrap) fs.rmSync(join(${JSON.stringify(racine)}, 'reponse-' + pid));
       envoyer({ type: 'result', subtype: 'success', result: texte });
     }, 10);
     attente.unref();
@@ -407,6 +409,7 @@ entree.on('line', (ligne) => {
       const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (jetonLisible ? '# Jeton lisible' : '# Jeton masqué') : lire(commande);
       if (texte === null) return;
       clearInterval(attente);
+      if (${Boolean(options.consommerReponses)} && !vraiBwrap) fs.rmSync(commande);
       envoyer({ method: 'item/completed', params: {
         threadId, turnId, item: { id: 'commentaire', type: 'agentMessage', phase: 'commentary', text: 'Texte intermédiaire' },
       } });
@@ -631,6 +634,13 @@ exec "$@"
         url: `/api/topics/${sujetId}/boucle`,
         headers,
         payload: { demande },
+      }),
+    repondreBoucle: (sujetId: string, reponse: unknown) =>
+      d.app.inject({
+        method: 'POST',
+        url: `/api/topics/${sujetId}/boucle/reponse`,
+        headers,
+        payload: { reponse },
       }),
     lireBoucle: (sujetId: string) =>
       d.app.inject({

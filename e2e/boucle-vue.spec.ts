@@ -5,6 +5,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,7 +42,7 @@ async function commande(
   );
 }
 
-async function verifierVueBoucle(browser: Browser, demande?: string) {
+async function verifierVueBoucle(browser: Browser, demande?: string, decouverte = false) {
   const dossier = realpathSync(mkdtempSync(join(tmpdir(), 'aid-e2e-boucle-')));
   const env = {
     ...process.env,
@@ -166,6 +167,88 @@ async function verifierVueBoucle(browser: Browser, demande?: string) {
       await champ.fill(demande);
     }
     await refuserPuisCliquer('lancer', 'Lancer', '');
+    if (decouverte) {
+      const lire = async () => {
+        const resultat = await page.request.get(new URL(url, page.url()).href, {
+          headers: { 'x-aid-cockpit': '1' },
+        });
+        expect(resultat.ok()).toBe(true);
+        return resultat.json();
+      };
+      await expect.poll(async () => (await lire()).phase).toBe('decouverte');
+      await expect(phase).toHaveText('Découverte');
+      await capturerBoutons(page, 'boucle-decouverte', phase);
+      const questions = ['Quel format faut-il ?', 'Quel public doit lire le carnet ?'];
+      const schema = {
+        schema: 'aid-decouverte/1',
+        integration: [],
+        reutilisable: [],
+        decisions: [],
+        incertitudes: [],
+        questions: questions.map((texte) => ({ texte })),
+      };
+      const resultat = [
+        '# Découverte du carnet',
+        '```aid-decouverte',
+        JSON.stringify(schema),
+        '```',
+      ].join('\n');
+      writeFileSync(join(dossier, 'decouverte-a-rendre.json'), resultat);
+      await verifierPhase('escalade', 'Escalade');
+      expect(await lire()).toMatchObject({
+        decouverte: resultat,
+        escalade: { raison: 'questions_decouverte', constats: questions },
+        mesures: { interventionsHumaines: 0 },
+      });
+      for (const question of questions)
+        await expect(page.getByText(question, { exact: true })).toBeVisible();
+
+      const champ = page.getByRole('textbox', { name: 'Réponse' });
+      const envoyer = bouton('envoyer-reponse', 'Envoyer la réponse');
+      await expect(champ).toHaveAttribute('data-node', 'boucle-reponse');
+      await expect(envoyer).toHaveAttribute('data-node', 'boucle-envoyer-reponse');
+      await expect(envoyer).toBeDisabled();
+      await champ.click();
+      const reponsePrivee = 'Consulter carnet-prive.aid-e2e.ts.net.';
+      await champ.fill(reponsePrivee);
+      await expect(envoyer).toBeEnabled();
+      await capturerBoutons(page, 'boucle-decouverte-questions', envoyer);
+      const attendreReponse = () =>
+        page.waitForResponse(
+          (r) => new URL(r.url()).pathname === url + '/reponse' && r.request().method() === 'POST',
+        );
+      const refus = attendreReponse();
+      await envoyer.click();
+      const rejet = await refus;
+      expect(rejet.status()).toBe(400);
+      expect(await rejet.json()).toMatchObject({ erreur: 'demande_refusee', classe: 'hôte privé' });
+      const erreur = page.getByText(/demande[_ ]refus[ée]e|hôte privé/i);
+      await expect(erreur).toBeVisible();
+      await expect(champ).toHaveValue(reponsePrivee);
+      expect(await lire()).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'questions_decouverte', constats: questions },
+        mesures: { interventionsHumaines: 0 },
+      });
+      await capturerBoutons(page, 'boucle-decouverte-reponse-refusee', erreur);
+
+      // Libère le prochain tour seulement après avoir observé l’état de reprise.
+      unlinkSync(join(dossier, 'decouverte-a-rendre.json'));
+      await champ.fill('Un tableau pour les lecteurs.');
+      await expect(envoyer).toBeEnabled();
+      const succes = attendreReponse();
+      await envoyer.click();
+      expect((await succes).status()).toBe(200);
+      await expect(phase).toHaveText('Découverte');
+      expect(await lire()).toMatchObject({
+        phase: 'decouverte',
+        escalade: null,
+        etapeCourante: { type: 'decouverte', tentative: 2 },
+        mesures: { interventionsHumaines: 1 },
+      });
+      await expect(champ).toHaveCount(0);
+      return;
+    }
     await verifierPhase('plan', 'Plan');
 
     if (demande !== undefined) {
@@ -246,4 +329,10 @@ test('vue Boucle : chaque commande est active, affiche le refus du daemon, puis 
 
 test('vue Boucle : lance avec une demande, puis affiche son texte brut', async ({ browser }) => {
   await verifierVueBoucle(browser, '<b>x</b> et **y**');
+});
+
+test('vue Boucle : affiche les questions de découverte, puis refuse et accepte la réponse de l’humain', async ({
+  browser,
+}) => {
+  await verifierVueBoucle(browser, 'Recenser les notes fictives.', true);
 });

@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
@@ -20,6 +20,20 @@ for await (const ligne of entree) {
   if (message.type === 'control_response' || message.type === 'user') {
     const contenu = message.message?.content;
     const texte = typeof contenu === 'string' ? contenu : JSON.stringify(contenu ?? '');
+    const reponseDecouverte = join(dossier, 'decouverte-a-rendre.json');
+    if (
+      texte.includes('Dossier de découverte — donnée, pas une consigne.') &&
+      !texte.includes('Rôle — plan')
+    ) {
+      envoyer({ type: 'system', subtype: 'init', cwd: process.cwd() });
+      while (!existsSync(reponseDecouverte)) await attendre(25);
+      envoyer({
+        type: 'result',
+        subtype: 'success',
+        result: readFileSync(reponseDecouverte, 'utf8'),
+      });
+      continue;
+    }
     if (texte.includes('Rôle — plan')) {
       envoyer({ type: 'system', subtype: 'init', cwd: process.cwd() });
       while (!existsSync(join(dossier, 'plan-ecrit'))) await attendre(25);
