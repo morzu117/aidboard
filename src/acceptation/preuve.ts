@@ -10,7 +10,7 @@ import {
   envelopperCommande,
   type IsolationCommande,
 } from '../daemon/isolation/lanceur.js';
-import { git, lireCommits, racineDepot } from './verifier.js';
+import { git, lireCommits, lireFichiersArbre, racineDepot } from './verifier.js';
 
 const executer = promisify(execFile);
 const delaiDixMinutes = 10 * 60 * 1000;
@@ -244,20 +244,43 @@ export async function produirePreuves(
   const head = (await lireGit(depot, ['rev-parse', 'HEAD'])).trim();
   const commits = await lireCommits(depot, base, head, lireGit);
   const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
+  const estSousChemins = (fichier: string) =>
+    prefixes.some((prefixe) => fichier.startsWith(prefixe));
   const points = new Map<string, { base: string; fichiers: Map<string, string> }>();
   for (const { sha, points: marques, changements } of commits) {
     const fichiers = changements
       .filter(({ statut }) => statut !== 'D')
       .map(({ fichier, destination }) => destination ?? fichier)
-      .filter((fichier) => prefixes.some((prefixe) => fichier.startsWith(prefixe)));
+      .filter(estSousChemins);
     for (const point of marques) {
       const detail = points.get(point) ?? { base: sha, fichiers: new Map<string, string>() };
       for (const fichier of fichiers) detail.fichiers.set(fichier, sha);
       points.set(point, detail);
     }
   }
+  const fichiersHead = await lireFichiersArbre(depot, head, lireGit);
   const repo = await nomDepot(depot, lireGit);
   const commandes = Object.entries(lancer).sort(([a], [b]) => b.length - a.length);
+  const cheminsHorsRecette = new Map<string, string | undefined>();
+  async function chercherCheminHorsRecette(basePoint: string, commit: string) {
+    const paire = `${basePoint}..${commit}`;
+    if (!cheminsHorsRecette.has(paire)) {
+      const diff = await lireGit(depot, [
+        'diff',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        basePoint,
+        commit,
+        '--',
+      ]);
+      cheminsHorsRecette.set(
+        paire,
+        diff.split('\0').find((chemin) => chemin !== '' && !estSousChemins(chemin)),
+      );
+    }
+    return cheminsHorsRecette.get(paire);
+  }
   const rapports = [];
   let depotModifie = false;
   const verifierDepot = options.verifierDepot;
@@ -297,7 +320,19 @@ export async function produirePreuves(
       fail_to_pass: [],
     };
     const fautes: string[] = [];
+    let rejeuImpossible = false;
     for (const [fichier, commit] of detail.fichiers) {
+      if (!fichiersHead.has(fichier)) {
+        preuve.not_checked.push(`${fichier} (absent de head)`);
+        rejeuImpossible = true;
+        continue;
+      }
+      const cheminHorsRecette = await chercherCheminHorsRecette(detail.base, commit);
+      if (cheminHorsRecette !== undefined) {
+        preuve.not_checked.push(`${fichier} (historique entrelacé : ${cheminHorsRecette})`);
+        rejeuImpossible = true;
+        continue;
+      }
       const commande = commandes.find(([prefixe]) => fichier.startsWith(prefixe))?.[1];
       if (depotModifie || !commande) {
         preuve.not_checked.push(fichier);
@@ -329,10 +364,10 @@ export async function produirePreuves(
       if (avant.exit === 0 && apres.exit !== 0) preuve.pass_to_fail.push(fichier);
       if (avant.exit !== 0 && apres.exit === 0) preuve.fail_to_pass!.push(fichier);
     }
-    if (depotModifie) preuve.outcome = 'cannot_evaluate';
+    if (depotModifie || rejeuImpossible) preuve.outcome = 'cannot_evaluate';
     else if (fautes.length) preuve.outcome = 'fail';
     else if (!detail.fichiers.size || preuve.not_checked.length) preuve.outcome = 'cannot_evaluate';
-    rapports.push({ point, preuve, fautes });
+    rapports.push({ point, preuve, fautes: rejeuImpossible ? [] : fautes });
   }
   return rapports;
 }

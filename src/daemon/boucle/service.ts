@@ -32,7 +32,7 @@ import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
 import { verifierBarrieres } from '../../acceptation/barrieres.js';
-import { verifierAcceptation } from '../../acceptation/verifier.js';
+import { lireFichiersArbre, verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
 import type { ConversationEvent } from '../../shared/conversation.js';
@@ -1815,7 +1815,10 @@ export class ServiceBoucle {
             return this.deps.isolationGate?.(sujet.id, dev?.agentId ?? boucle.id);
           },
           lireEmpreinte: async () => boucle.etat.empreinte,
-          verifierMetadonnees: async () => (await controlerMetadonnees?.()) ?? [],
+          verifierMetadonnees: async () => {
+            if (!controlerMetadonnees) throw new Error('relevé des métadonnées absent');
+            return controlerMetadonnees();
+          },
           verifierDepot: async () => {
             const changements = await controlerMetadonnees?.();
             if (changements?.length) return changements;
@@ -2316,6 +2319,7 @@ export class ServiceBoucle {
         chemins,
         lireGit: gitBoucle,
       });
+      const fichiersHead = await lireFichiersArbre(sujet.worktree, 'HEAD', gitBoucle);
       const attendus = new Set(pasCode.map(({ id }) => id));
       const marques = new Map(Object.entries(points));
       const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
@@ -2326,7 +2330,10 @@ export class ServiceBoucle {
         const point = marques.get(id);
         if (
           point &&
-          !point.fichiers.some((fichier) => prefixes.some((prefixe) => fichier.startsWith(prefixe)))
+          !point.fichiers.some(
+            (fichier) =>
+              fichiersHead.has(fichier) && prefixes.some((prefixe) => fichier.startsWith(prefixe)),
+          )
         )
           constats.push(`Point ${id} sans fichier de test`);
       }

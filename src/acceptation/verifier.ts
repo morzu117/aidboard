@@ -39,6 +39,15 @@ export async function racineDepot(depot: string, lireGit = git): Promise<string>
   return (await lireGit(depot, ['rev-parse', '--show-toplevel'])).replace(/\n$/, '');
 }
 
+export async function lireFichiersArbre(
+  depot: string,
+  revision: string,
+  lireGit = git,
+): Promise<Set<string>> {
+  const liste = await lireGit(depot, ['ls-tree', '-r', '-z', '--name-only', revision, '--']);
+  return new Set(liste.split('\0').slice(0, -1));
+}
+
 export async function lireCommits(
   depot: string,
   base: string,

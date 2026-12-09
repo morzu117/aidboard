@@ -356,6 +356,8 @@ export function transition(
     },
     go: () => {
       if (etat.phase !== 'attente_go') return inchange;
+      // Ce garde couvre une reprise de l’acceptation après un dev dans le même GO.
+      // Le pilote ne relance pas l’acceptation dans ce cas aujourd’hui.
       const premierDevApresGo = etat.acceptation && etat.rangDepart !== undefined;
       return lancer(
         etat.acceptation ? 'acceptation' : 'dev',
