@@ -22,6 +22,7 @@ interface Changement {
 interface Commit {
   sha: string;
   points: string[];
+  trailerAcceptation: boolean;
   changements: Changement[];
 }
 
@@ -55,7 +56,7 @@ export async function lireCommits(
     '--name-status',
     '-z',
     '-M',
-    '--format=%x00%H%x00%(trailers:key=Acceptation,valueonly)',
+    '--format=%x00%H%x00%(trailers:key=Acceptation)',
     shaBase + '..' + head,
     '--',
   ]);
@@ -69,10 +70,12 @@ export async function lireCommits(
     const champ = champs[i++]!;
     if (champ === '') {
       const sha = champs[i++]!;
-      const points = champs[i++]!.split('\n')
-        .map((point) => point.trim())
+      const trailers = champs[i++]!;
+      const points = trailers
+        .split('\n')
+        .map((point) => point.replace(/^Acceptation:[ \t]*/i, '').trim())
         .filter(Boolean);
-      courant = { sha, points, changements: [] };
+      courant = { sha, points, trailerAcceptation: Boolean(trailers), changements: [] };
       commits.push(courant);
       continue;
     }

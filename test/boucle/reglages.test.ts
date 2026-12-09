@@ -83,6 +83,7 @@ boucle:
       arretDecouverte: true,
       redevCap: 2,
       envCap: 3,
+      effortRang: { leger: 1, standard: 1, fort: 2 },
       echelle: [
         { fournisseur: 'claude', modele: 'sonnet' },
         { fournisseur: 'claude', modele: 'opus' },

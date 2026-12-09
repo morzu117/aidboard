@@ -42,7 +42,8 @@ const textePrive = 'Texte agent à exclure des preuves, servi par example.com';
 const refusGh = 'checks requis absents : refus du service';
 const titre = 'Ajouter la note';
 const resume = 'Ajouter une note fictive au dépôt.';
-const plan = `# ${titre}\n\n${resume}\n\n${textePrive}` + blocPlanAid(['note.md']);
+const plan =
+  `# ${titre}\n\n${resume}\n\n${textePrive}` + blocPlanAid(['note.md'], undefined, '71.4');
 const conditions = [
   'livraison',
   'gate',

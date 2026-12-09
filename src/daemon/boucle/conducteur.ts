@@ -179,7 +179,12 @@ export async function executer(
       if (!contexte.sessionId) throw new Error('Session de l’étape introuvable');
       return deps.ecrire(
         contexte.sessionId,
-        'L’artefact attendu manque. Produis-le avant de terminer.',
+        action.constats
+          ? [
+              'Corrige la couverture des pas code dans les trailers « Acceptation: ».',
+              ...action.constats,
+            ].join('\n')
+          : 'L’artefact attendu manque. Produis-le avant de terminer.',
       );
     case 'arreter_etape':
       if (action.etape === 'gate') throw new Error('L’arrêt du gate relève du contrôle du gate');

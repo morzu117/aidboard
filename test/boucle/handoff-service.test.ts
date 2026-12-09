@@ -120,7 +120,7 @@ boucle: { echelle: [{ fournisseur: claude, modele: sonnet }] }
       await page(
         'plan',
         '## 74.3 — Note fictive\nÉcrire la note et vérifier son contenu.' +
-          blocPlanAid(['README.md', 'note.md']),
+          blocPlanAid(['README.md', 'note.md'], undefined, '74.3'),
       );
       await finir();
       expect(lire().phase).toBe('attente_go');

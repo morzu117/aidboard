@@ -157,6 +157,7 @@ export interface EtatBoucle {
   perimetre?: string[];
   formatPlan?: 'aid-plan/1';
   planStructure?: PasPlan[];
+  rangDepart?: number;
   dossiersCrees?: string[];
   erreursPlan?: number;
   gate: ResultatEtape | null;
@@ -172,6 +173,7 @@ export type EvenementBoucle =
   | { type: 'decouverte_a_valider' | 'decouverte_validee' }
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
   | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
+  | { type: 'acceptation_incomplete'; constats: string[] }
   | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
   | { type: 'controle_impossible'; tete: string }
   | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string; issue?: 'fail' }
@@ -192,10 +194,10 @@ export type EvenementBoucle =
 
 export type ActionBoucle =
   | { type: 'lancer_etape'; etape: EtapeAgent; rangMinimal?: number; memeEchelon?: true }
-  | { type: 'relancer_etape'; etape: EtapeAgent }
+  | { type: 'relancer_etape'; etape: EtapeAgent; constats?: string[] }
   | { type: 'arreter_etape'; etape: Etape }
   | { type: 'lancer_gate' }
-  | { type: 'escalader'; raison: string; conditions?: ConditionRefusee[] };
+  | { type: 'escalader'; constats?: string[]; raison: string; conditions?: ConditionRefusee[] };
 
 interface ResultatTransition {
   etat: EtatBoucle;
@@ -251,6 +253,12 @@ export function transition(
 
   function lancer(phase: Etape, etatDepart = etat, reprendreReport = false): ResultatTransition {
     const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+    const nouveauDepart =
+      etatDepart.rangDepart !== undefined &&
+      (evenement.type === 'go' ||
+        (evenement.type === 'etape_terminee' &&
+          evenement.etape === 'acceptation' &&
+          phase === 'dev'));
     const reportAbandonne =
       reprendreReport && precedente?.reportAbsent ? precedente.fournisseurReport : undefined;
     const tentative = (precedente?.tentative ?? 0) + 1;
@@ -278,7 +286,10 @@ export function transition(
             issue: null,
             teteDepart: etatDepart.tete,
             ...(phase !== 'gate' && {
-              echelle: precedente?.echelle ?? null,
+              echelle:
+                nouveauDepart && !(reprendreReport && precedente?.fournisseurReport)
+                  ? null
+                  : (precedente?.echelle ?? null),
               echecsFond: precedente?.echecsFond ?? 0,
               echecsEnvironnement: precedente?.echecsEnvironnement ?? 0,
               ...(reprendreReport &&
@@ -545,6 +556,23 @@ export function transition(
         },
         arreter(),
       );
+    },
+    acceptation_incomplete: () => {
+      if (evenement.type !== 'acceptation_incomplete' || tentative?.type !== 'acceptation')
+        return inchange;
+      const { constats } = evenement;
+      if (tentative.relance) {
+        return {
+          etat: { ...etat, phase: 'escalade', etapes: clore('cannot_evaluate') },
+          actions: [
+            ...arreter(),
+            { type: 'escalader', raison: 'acceptation_incomplete', constats },
+          ],
+        };
+      }
+      return modifier({ etapes: etapes({ relance: true }) }, [
+        { type: 'relancer_etape', etape: 'acceptation', constats },
+      ]);
     },
     artefact_manquant: () => {
       if (tentative?.type === 'triage' || tentative?.type === 'merge') return inchange;

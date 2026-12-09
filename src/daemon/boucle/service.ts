@@ -32,7 +32,7 @@ import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
 import { verifierBarrieres } from '../../acceptation/barrieres.js';
-import { verifierAcceptation } from '../../acceptation/verifier.js';
+import { lireCommits, verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
 import type { ConversationEvent } from '../../shared/conversation.js';
@@ -602,6 +602,7 @@ export class ServiceBoucle {
       }),
       plan: plan === undefined ? null : textePublic(plan),
       ...(etat?.planStructure && { planStructure: etat.planStructure }),
+      ...(etat?.rangDepart !== undefined && { rangDepart: etat.rangDepart }),
       ...(etat?.resultatGate?.echafaudages && {
         resultatGate: {
           issue: etat.resultatGate.issue,
@@ -1208,6 +1209,12 @@ export class ServiceBoucle {
           : undefined;
       if (structure?.problemes)
         throw new AidHttpError(409, 'plan_infaisable', { problemes: structure.problemes });
+      const effort = (['fort', 'standard', 'leger'] as const).find((effort) =>
+        structure?.pas.some((pas) => pas.effort === effort),
+      );
+      const rangDepart = structure
+        ? Math.min(reglages.echelle.length, effort ? reglages.effortRang[effort] : 1)
+        : undefined;
       const empreinteGo = await empreinteDepot(sujet.worktree, tete, structure?.pas);
       const perimetre = structure
         ? { ok: true as const, motifs: structure.motifs }
@@ -1248,6 +1255,7 @@ export class ServiceBoucle {
             .digest('hex'),
         }),
         perimetre: perimetre.ok ? perimetre.motifs : undefined,
+        rangDepart,
         ...(structure && { planStructure: structure.pas, dossiersCrees: structure.dossiersCrees }),
         acceptation: reglages.phases.includes('acceptation'),
         redevCap: reglages.redevCap,
@@ -1487,12 +1495,16 @@ export class ServiceBoucle {
     const etape = etat.etapes.at(-1)!;
     const go = etat.go ?? etat.tete;
     const reglages = etat.reglages ?? (await lireReglagesBoucle(sujet.worktree, go));
+    const pasCode = etat.planStructure?.filter((pas) => pas.type === 'code');
     const revue =
       etape.type === 'revue'
         ? {
             namespace: etat.namespace ?? 'aid',
             tete: etat.tete,
-            points: etat.tests?.points ?? [],
+            points:
+              reglages.phases.includes('acceptation') && pasCode
+                ? pasCode.map(({ id }) => id)
+                : (etat.tests?.points ?? []),
             fichiers: (
               await this.git(
                 sujet,
@@ -1536,6 +1548,7 @@ export class ServiceBoucle {
       revue,
       message: {
         plan: etat.plan ?? '',
+        pasCode,
         brouillon: etat.brouillonInitial,
         empreintePlan: etat.empreintePlan ?? '',
         sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug, titre: sujet.title },
@@ -1661,7 +1674,7 @@ export class ServiceBoucle {
       if (action.type === 'escalader') {
         if (action.raison === 'ambiguity' && ancienAgent)
           await this.deps.agents.arreter(ancienAgent);
-        await this.escalader(boucle, action.raison, undefined, action.conditions);
+        await this.escalader(boucle, action.raison, action.constats, action.conditions);
         return;
       }
       if (action.type === 'lancer_gate') {
@@ -1692,7 +1705,7 @@ export class ServiceBoucle {
               contexte.reglages.echelle ?? [
                 { fournisseur: contexte.reglages.genres[action.etape] },
               ],
-              action.rangMinimal ?? etape.echelle?.rang ?? 1,
+              action.rangMinimal ?? etape.echelle?.rang ?? boucle.etat.rangDepart ?? 1,
               action.memeEchelon,
             );
             if (!choix) {
@@ -2283,7 +2296,21 @@ export class ServiceBoucle {
       etape.type === 'revue'
         ? revue?.ok === true
         : !refus && (await artefactPresent(etape.type, contexte, lectures, handoff));
-    if (artefact && etape.agentId) await this.deps.agents.arreter(etape.agentId);
+    const pasCode = contexte.message.pasCode;
+    const constats = [];
+    if (etape.type === 'acceptation' && handoff?.outcome === 'pass' && pasCode) {
+      const commits = await lireCommits(sujet.worktree, contexte.gate.go, 'HEAD', gitBoucle);
+      if (commits.some(({ trailerAcceptation }) => trailerAcceptation)) {
+        const attendus = new Set(pasCode.map(({ id }) => id));
+        const marques = new Set(commits.flatMap(({ points }) => points));
+        const manquants = [...attendus].filter((id) => !marques.has(id));
+        const inconnus = [...marques].filter((id) => !attendus.has(id));
+        if (manquants.length) constats.push(`Points manquants : ${manquants.join(', ')}`);
+        if (inconnus.length) constats.push(`Points inconnus : ${JSON.stringify(inconnus)}`);
+      }
+    }
+    if (artefact && !constats.length && etape.agentId)
+      await this.deps.agents.arreter(etape.agentId);
     if (await this.planChange(boucle, sujet)) return;
     const tete = await this.git(sujet, 'rev-parse', 'HEAD');
     if (handoff?.outcome === 'pass' && tete === contexte.teteDepart) artefact = false;
@@ -2340,12 +2367,19 @@ export class ServiceBoucle {
       await this.appliquer(boucle, sujet, { type: 'tests_modifies', tete, refus: refusDev });
       return;
     }
-    if (!artefact && !etape.relance) {
-      await this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
+    if (
+      (artefact || constats.length) &&
+      (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))
+    ) {
+      await this.escalader(boucle, 'scope');
       return;
     }
-    if (artefact && (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))) {
-      await this.escalader(boucle, 'scope');
+    if (constats.length) {
+      await this.appliquer(boucle, sujet, { type: 'acceptation_incomplete', constats });
+      return;
+    }
+    if (!artefact && !etape.relance) {
+      await this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
       return;
     }
     if (handoff && etape.acteur) {

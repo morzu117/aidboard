@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import { packageRoot } from '../../cli/version.js';
 import { gitBoucle } from './git.js';
+import type { PasPlan } from './plan-structure.js';
 
 export type GenreAgent = 'claude' | 'codex';
 export interface Echelon {
@@ -17,6 +18,8 @@ export type ModeLivraison = 'humain' | 'preuves';
 type StrategieMerge = 'merge' | 'squash';
 type Delais = Record<'plan' | 'acceptation' | 'dev' | 'gate' | 'revue' | 'merge' | 'ci', number>;
 
+type RangsEffort = Record<PasPlan['effort'], number>;
+
 export interface ReglagesBoucle {
   arretDecouverte: boolean;
   phases: string[];
@@ -24,6 +27,7 @@ export interface ReglagesBoucle {
   redevCap: number;
   envCap: number;
   echelle: Echelon[];
+  effortRang: RangsEffort;
   genres: Record<Exclude<RoleEtape, 'decouverte'>, GenreAgent>;
   livraison: ModeLivraison;
   strategieMerge: StrategieMerge;
@@ -40,6 +44,7 @@ interface Manifeste {
   boucle?: {
     arret_decouverte?: unknown;
     echelle?: unknown;
+    effort_rang?: unknown;
     livraison?: unknown;
     strategie_merge?: unknown;
     checks_attendus?: unknown;
@@ -101,6 +106,28 @@ function lireChecksAttendus(valeur: unknown): string[] {
   return valeur;
 }
 
+function lireRangsEffort(valeur: unknown, defauts: RangsEffort): RangsEffort {
+  if (valeur === undefined) return defauts;
+  if (
+    !valeur ||
+    typeof valeur !== 'object' ||
+    Array.isArray(valeur) ||
+    Object.entries(valeur).some(
+      ([cle, rang]) =>
+        !Object.hasOwn(defauts, cle) ||
+        typeof rang !== 'number' ||
+        !Number.isInteger(rang) ||
+        rang < 1 ||
+        rang > 6,
+    )
+  ) {
+    throw new Error(
+      'boucle.effort_rang : seuls leger, standard et fort sont admis, avec des entiers de 1 à 6',
+    );
+  }
+  return { ...defauts, ...valeur };
+}
+
 export async function lireReglagesBoucle(
   depot: string,
   commit: string,
@@ -115,6 +142,7 @@ export async function lireReglagesBoucle(
     boucle: {
       arret_decouverte: boolean;
       echelle: Record<GenreAgent, Echelon[]>;
+      effort_rang: RangsEffort;
       livraison: ModeLivraison;
       strategie_merge: StrategieMerge;
       checks_attendus?: unknown;
@@ -183,6 +211,7 @@ export async function lireReglagesBoucle(
     redevCap: projet.guardrails?.redev_cap ?? defauts.guardrails.redev_cap,
     envCap,
     echelle,
+    effortRang: lireRangsEffort(projet.boucle?.effort_rang, defauts.boucle.effort_rang),
     genres: {
       plan: dev,
       acceptation: dev,

@@ -135,7 +135,7 @@ boucle: { echelle: ${echelle}, delais: { plan: 1, acceptation: 1, dev: 1, revue:
       await page(
         'plan',
         '## 73.4 — Note fictive\nModifier la note.' +
-          blocPlanAid(['note.md', 'lien.md', 'test/note.test.*']),
+          blocPlanAid(['note.md', 'lien.md', 'test/note.test.*'], undefined, '73.4'),
       );
       await envoyer({ type: 'turn_end' });
       expect(lire()).toMatchObject({ phase: 'attente_go' });
