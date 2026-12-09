@@ -64,6 +64,7 @@ interface DependancesConduite extends LecturesArtefact {
     consignerEmpreinte(empreinte: EmpreinteEnvironnement): Promise<void>;
     lireEmpreinte(): Promise<EmpreinteEnvironnement | undefined>;
     verifierDepot?(): Promise<string[]>;
+    verifierMetadonnees?(): Promise<string[]>;
     consignerResultat(
       resultat: ResultatGate,
       alertes: Awaited<ReturnType<typeof avertissements>>,
@@ -115,6 +116,7 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
       ...(planStructure && { go, planStructure }),
       commande: reglages.gate,
       verifierDepot: deps.gate.verifierDepot,
+      verifierMetadonnees: deps.gate.verifierMetadonnees,
       delaiMs: reglages.delais.gate * 60_000,
       consignerGroupe: contexte.gate.consignerGroupe,
       acceptation: avecAcceptation ? acceptation : undefined,

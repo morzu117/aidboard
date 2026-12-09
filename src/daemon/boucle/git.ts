@@ -46,6 +46,8 @@ export function environnementGate(temporaire?: string): NodeJS.ProcessEnv {
 
 const protectionsGit = [
   '-c',
+  'core.useReplaceRefs=false',
+  '-c',
   'core.hooksPath=/dev/null',
   '-c',
   'core.fsmonitor=false',

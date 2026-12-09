@@ -151,13 +151,15 @@ export function changementRepertoire(commande: string, scriptsRacine: Record<str
     const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
     if (typeof script !== 'string') continue;
     const jeton = jetonsCommande(script).find((jeton) => jeton === 'cd' || jeton === 'pushd');
+    // Ce refus est un plancher lexical : \cd, env -C, env --chdir=, popd et un cd
+    // dans un fichier sourcé passent. Les montages et le contrôle des métadonnées restent nécessaires.
     if (jeton)
       return `script ${nom} : ${jeton} interdit, les chemins relatifs ne seraient pas gelés`;
   }
 }
 
 function fichiersNommes(commande: string, suivis: ReadonlySet<string>): string[] {
-  const jetons = jetonsCommande(commande);
+  const jetons = [...commande.replace(/['"]/g, '').split(/[\s;&|=]+/), ...jetonsCommande(commande)];
   // Les arguments de -f et --file= sont aussi des jetons.
   const fichiers = new Set(
     jetons.map((jeton) => posix.normalize(jeton)).filter((fichier) => suivis.has(fichier)),

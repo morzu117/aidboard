@@ -27,7 +27,7 @@ interface Commit {
 }
 
 export async function git(depot: string, args: string[]): Promise<string> {
-  const { stdout } = await executer('git', args, {
+  const { stdout } = await executer('git', ['-c', 'core.useReplaceRefs=false', ...args], {
     cwd: depot,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,

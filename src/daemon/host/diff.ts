@@ -20,6 +20,8 @@ async function lireDiff(worktree: string, base: string, tete: string, chemin: st
         ...(sujet?.args ?? []),
         '--literal-pathspecs',
         '-c',
+        'core.useReplaceRefs=false',
+        '-c',
         'core.attributesFile=/dev/null',
         '-c',
         'diff.external=',

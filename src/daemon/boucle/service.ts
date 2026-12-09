@@ -1815,6 +1815,7 @@ export class ServiceBoucle {
             return this.deps.isolationGate?.(sujet.id, dev?.agentId ?? boucle.id);
           },
           lireEmpreinte: async () => boucle.etat.empreinte,
+          verifierMetadonnees: async () => (await controlerMetadonnees?.()) ?? [],
           verifierDepot: async () => {
             const changements = await controlerMetadonnees?.();
             if (changements?.length) return changements;

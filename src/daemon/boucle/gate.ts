@@ -27,6 +27,7 @@ interface OptionsGate {
   planStructure?: readonly PasPlan[];
   commande: string;
   verifierDepot?: () => Promise<string[]>;
+  verifierMetadonnees?: () => Promise<string[]>;
   delaiMs: number;
   graceMs?: number;
   listerProcessus?: (depot: string) => Promise<number[]>;
@@ -235,6 +236,7 @@ export async function lancerGate({
   planStructure,
   commande,
   verifierDepot,
+  verifierMetadonnees,
   delaiMs,
   graceMs = 5_000,
   listerProcessus = processusDansWorktree,
@@ -267,11 +269,17 @@ export async function lancerGate({
     journal = tronquerJournal(journal, journalMaxOctets - Buffer.byteLength(ligne)) + ligne;
   }
 
+  async function releverChangementsDepot(verifier = verifierDepot): Promise<string[]> {
+    const ecarts = (await verifier?.()) ?? [];
+    if (ecarts.length) {
+      changementsDepot = ecarts;
+      ajouterLigne(`Changements du dépôt : ${ecarts.join(', ')}`);
+    }
+    return ecarts;
+  }
+
   async function depotModifie(): Promise<boolean> {
-    changementsDepot = await verifierDepot?.();
-    if (!changementsDepot?.length) return false;
-    ajouterLigne(`Changements du dépôt : ${changementsDepot.join(', ')}`);
-    return true;
+    return (await releverChangementsDepot()).length > 0;
   }
 
   async function evaluerEchafaudages(
@@ -387,11 +395,13 @@ export async function lancerGate({
     const produireRapports = (env: NodeJS.ProcessEnv) =>
       (produire ?? produirePreuves)(options, delaiMs, env, signal, gitBoucle, {
         enGroupe: true,
+        verifierDepot: () => releverChangementsDepot(verifierMetadonnees ?? verifierDepot),
         consignerGroupe,
         ...(isolation && { isolation }),
       });
     const preuves = await (env ? produireRapports(env) : avecEnvironnementGate(produireRapports));
     if (
+      changementsDepot?.length ||
       (await lireTete(depot)) !== tete ||
       !preuves.length ||
       preuves.some(({ preuve }) => preuve.head !== tete)
