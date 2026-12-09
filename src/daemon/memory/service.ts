@@ -55,13 +55,20 @@ export interface MemoryWriteContext extends WriteContext {
   scope?: { namespace: string; role: string | null };
 }
 
-export function assertMemoryWriteNamespace(ctx: MemoryWriteContext, namespace: string): void {
+export function assertMemoryWriteNamespace(
+  ctx: MemoryWriteContext,
+  namespace: string,
+  mode: PutMode['kind'] | 'delete' = 'create',
+): void {
   const scope = ctx.scope;
   if (
     !scope ||
     namespace === scope.namespace ||
     (namespace === LESSON_NS && scope.role === 'retro')
   ) {
+    if (scope && namespace === LESSON_NS && mode !== 'create') {
+      throw new AidHttpError(403, 'un jeton de run peut seulement créer une page sous lesson/');
+    }
     return;
   }
   throw new AidHttpError(403, 'forbidden', { namespace, allowed: scope.namespace });
@@ -458,7 +465,7 @@ export class MemoryService {
       const page = store.get(target);
       if (!page) throw new AidHttpError(404, 'page absente', { slug: target });
       if (page.closed) throw new AidHttpError(409, 'deja_close', { slug: target });
-      assertMemoryWriteNamespace(ctx, namespaceOf(target));
+      assertMemoryWriteNamespace(ctx, namespaceOf(target), 'replace');
       return page;
     });
 

@@ -98,7 +98,7 @@ function putMode(body: Static<typeof PutBody>): PutMode {
   }
 }
 
-// Ce qu'un token de run peut écrire : le namespace de son workspace ; `lesson/` si l'agent est en rétro.
+// Un jeton de run peut écrire dans son namespace et créer sous `lesson/` en rétro.
 function principalWriteContext(db: Db, p: Principal): MemoryWriteContext {
   if (p.kind === 'admin') return { author: 'admin' };
   const run = db
@@ -119,9 +119,14 @@ function principalWriteContext(db: Db, p: Principal): MemoryWriteContext {
   };
 }
 
-export function runWriteContext(db: Db, p: Principal, slug: string): MemoryWriteContext {
+export function runWriteContext(
+  db: Db,
+  p: Principal,
+  slug: string,
+  mode?: PutMode['kind'] | 'delete',
+): MemoryWriteContext {
   const ctx = principalWriteContext(db, p);
-  assertMemoryWriteNamespace(ctx, namespaceOf(slug));
+  assertMemoryWriteNamespace(ctx, namespaceOf(slug), mode);
   return ctx;
 }
 
@@ -193,7 +198,7 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: MemoryRouteDeps
   app.put('/api/memory/pages/*', { schema: { body: PutBody } }, async (req, reply) => {
     const slug = slugOf(req);
     const body = req.body as Static<typeof PutBody>;
-    const ctx = runWriteContext(db, req.principal!, slug);
+    const ctx = runWriteContext(db, req.principal!, slug, body.mode);
     try {
       const { erreurs } = deriveMemoryLinks({ slug, ...parseMarkdown(body.text) }, new Date());
       if (erreurs.length > 0) throw new AidHttpError(400, erreurs.join('\n'));
@@ -213,7 +218,7 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: MemoryRouteDeps
 
   app.delete('/api/memory/pages/*', async (req, reply) => {
     const slug = slugOf(req);
-    const ctx = runWriteContext(db, req.principal!, slug);
+    const ctx = runWriteContext(db, req.principal!, slug, 'delete');
     if (!(await memory.remove(slug, ctx))) throw new AidHttpError(404, 'page absente');
     return reply.code(200).send({ slug });
   });
