@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import * as conducteur from '../../src/daemon/boucle/conducteur.js';
 import { transition } from '../../src/daemon/boucle/etat.js';
 import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
 import { lireDerniere } from '../../src/daemon/boucle/depot.js';
@@ -266,6 +267,11 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 }${eche
     service,
     modifierReglageSurDisque(effort: string) {
       writeFileSync(join(depot, 'agent.yml'), manifeste.replace(effortRang!, effort));
+    },
+    modifierRecette(id: string, renommer: boolean) {
+      if (renommer) sh(depot, 'mv', 'test/note.cjs', 'test/note-renommee.cjs');
+      else sh(depot, 'rm', 'test/note.cjs');
+      sh(depot, 'commit', '-qm', 'Modification de la recette', '-m', `Acceptation: ${id}`);
     },
     commitVide(id: string) {
       sh(depot, 'commit', '--allow-empty', '-qm', 'Recette vide', '-m', `Acceptation: ${id}`);
@@ -719,6 +725,22 @@ test.each([
   20_000,
 );
 
+test('76.5f : le contrôle des métadonnées exige un relevé préalable', async () => {
+  const montage = monter();
+  const executer = conducteur.executer;
+  let controle: Promise<unknown> | undefined;
+  vi.spyOn(conducteur, 'executer').mockImplementation(async (action, contexte, deps) => {
+    if (action.type === 'lancer_gate') {
+      controle = deps.gate!.verifierMetadonnees!().catch((erreur: unknown) => erreur);
+    }
+    return executer(action, contexte, deps);
+  });
+  await montage.go();
+  await montage.livrerRecette();
+  await montage.livrerDev();
+  expect(await controle).toEqual(new Error('relevé des métadonnées absent'));
+}, 20_000);
+
 test('74.4 : le gate de code 1 rend fail et le re-dev reçoit son passage', async () => {
   const montage = monter({ gateRouge: true });
   await montage.go();
@@ -1015,6 +1037,25 @@ test.each([false, true])(
         escalade: { raison: 'acceptation_incomplete', constats: [constat] },
       });
     }
+  },
+  20_000,
+);
+
+test.each([false, true])(
+  '76.6c : seul le test encore présent à HEAD couvre le point (renommé : %s)',
+  async (renommer) => {
+    const montage = monter();
+    await montage.go({ texte: textePlan(pasNote) });
+    montage.commitTrailers('note', `Acceptation: ${pasNote.id}`);
+    montage.modifierRecette(pasNote.id, renommer);
+    await montage.rendreHandoff('acceptation', {
+      ...recette,
+      points: [{ point: pasNote.id, etat: 'couvert' }],
+    });
+    await montage.finir();
+
+    expect(montage.lire().phase).toBe(renommer ? 'dev' : 'acceptation');
+    if (!renommer) expect(montage.message()).toContain(`Point ${pasNote.id} sans fichier de test`);
   },
   20_000,
 );
