@@ -489,18 +489,23 @@ test('une proposition ouverte et la leçon écrite par un run sont absentes du d
   } finally {
     db.close();
   }
+  await ecrirePage(acceptee, 'Conseil accepté pour le carnet fictif.');
   const commande = `node -e 'const {AID_URL, AID_TOKEN} = process.env; (async () => {
     const url = AID_URL + "/api/memory/pages/${directe}";
     for (const [body, statut] of [
       [{text: "${texteDirect}"}, 201],
-      [{text: "---\\nstatut: accepte\\n---\\nSuite.", mode: "append"}, 200],
+      [{text: "---\\nstatut: accepte\\n---\\nSuite.", mode: "append"}, 403],
     ]) {
       const reponse = await fetch(url, {method: "PUT", headers: {
         authorization: "Bearer " + AID_TOKEN, "content-type": "application/json"
       }, body: JSON.stringify(body)});
       if (reponse.status !== statut) throw Error("Écriture refusée : " + reponse.status);
     }
-  })();'`.replaceAll('\n', ' ');
+    const suppression = await fetch(AID_URL + "/api/memory/pages/${acceptee}", {
+      method: "DELETE", headers: {authorization: "Bearer " + AID_TOKEN}
+    });
+    if (suppression.status !== 403) throw Error("DELETE : " + suppression.status);
+  })();'; exit $?`.replaceAll('\n', ' ');
   expect(
     (
       await page.request.post(`/api/agents/${agent}/input`, {
@@ -511,11 +516,19 @@ test('une proposition ouverte et la leçon écrite par un run sont absentes du d
   ).toBe(202);
   await expect
     .poll(async () => {
+      const reponse = await page.request.get('/api/state', { headers: entetes });
+      const { agents } = (await reponse.json()) as {
+        agents: { id: string; exitCode: number | null }[];
+      };
+      return agents.find(({ id }) => id === agent)?.exitCode;
+    })
+    .toBe(0);
+  await expect
+    .poll(async () => {
       const reponse = await page.request.get(`/api/memory/pages/${directe}`, { headers: entetes });
       return reponse.ok() ? reponse.json() : null;
     })
-    .toMatchObject({ revision: 2, frontmatter: { statut: 'candidat' } });
-  await ecrirePage(acceptee, 'Conseil accepté pour le carnet fictif.');
+    .toMatchObject({ revision: 1, frontmatter: { statut: 'candidat' } });
 
   const suivant = await creerSujetSuivant();
   await lancer(page);

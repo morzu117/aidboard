@@ -390,7 +390,7 @@ test('76.7 : une leçon écrite par un run de rétro reste candidate hors du dos
   expect((await put(slug, { text: 'Conseil du run.' }, h)).statusCode).toBe(201);
   expect(
     (await put(slug, { text: '---\nstatut: accepte\n---\nSuite.', mode: 'append' }, h)).statusCode,
-  ).toBe(200);
+  ).toBe(403);
   expect((await put(acceptee, { text: 'Conseil accepté.' })).statusCode).toBe(201);
   const { dossier, texte } = await assemblerDossier(
     { titre: 'Conseil', namespace: 'a', racine: '.', tete: 'a'.repeat(40) },
@@ -398,5 +398,41 @@ test('76.7 : une leçon écrite par un run de rétro reste candidate hors du dos
   );
   expect(dossier.leconsPlanification.retenues.map((page) => page.slug)).toEqual([acceptee]);
   expect(texte).not.toContain(slug);
-  expect((await get(slug)).json().frontmatter.statut).toBe('candidat');
+  expect((await get(slug)).json()).toMatchObject({
+    revision: 1,
+    body: 'Conseil du run.',
+    frontmatter: { statut: 'candidat' },
+  });
 });
+
+test.each(['delete', 'append', 'replace', 'force'] as const)(
+  '76.7b : un run de rétro ne peut pas modifier une leçon acceptée (%s)',
+  async (mode) => {
+    t = await startTestDaemon();
+    seedRun('retro');
+    const slug = 'lesson/planification/conseil';
+    const texte = '---\nstatut: accepte\n---\nConseil accepté.';
+    expect((await put(slug, { text: texte })).statusCode).toBe(201);
+    const avant = (await get(slug)).json();
+    expect(avant).toMatchObject({
+      revision: 1,
+      author: 'admin',
+      body: 'Conseil accepté.',
+      frontmatter: { statut: 'accepte' },
+    });
+    const h = runHeaders('run_1');
+    const refus =
+      mode === 'delete'
+        ? await del(slug, h)
+        : await put(slug, { text: 'Conseil du run.', mode, expectedRevision: 1 }, h);
+    expect(refus.statusCode).toBe(403);
+    expect(refus.json().error).toMatch(/seulement créer.*lesson\//);
+    expect((await get(slug)).json()).toEqual(avant);
+
+    const admin =
+      mode === 'delete'
+        ? await del(slug)
+        : await put(slug, { text: 'Conseil humain.', mode, expectedRevision: 1 });
+    expect(admin.statusCode).toBe(200);
+  },
+);
