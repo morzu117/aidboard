@@ -693,8 +693,21 @@ export class AgentManager {
           }
           if (pid) {
             const sortie = new Promise<void>((resoudre) => {
-              enfant.once(o.preparation ? 'close' : 'exit', () => {
-                if (o.preparation) this.groupesBoucle.delete(o.agentId);
+              if (o.preparation) {
+                enfant.once('close', () => {
+                  this.groupesBoucle.delete(o.agentId);
+                  resoudre();
+                });
+                return;
+              }
+              let limite: NodeJS.Timeout | undefined;
+              enfant.once('exit', () => {
+                // Un descendant hors du groupe peut garder un tube ouvert après la sortie.
+                limite = setTimeout(resoudre, 2000);
+              });
+              enfant.once('close', () => {
+                clearTimeout(limite);
+                // Le lanceur nettoie les points de montage pendant ce même événement.
                 resoudre();
               });
             });
