@@ -1,4 +1,4 @@
-import type { MemoryPage } from '../../shared/memory.js';
+import { LESSON_NS, type MemoryPage } from '../../shared/memory.js';
 import { nettoyer } from '../../shared/nettoyage.js';
 import { StructuralUnavailable, type Provenance, type SymbolRef } from '../../shared/structural.js';
 import type { MemoryService } from '../memory/service.js';
@@ -55,7 +55,12 @@ export interface DossierDecouverte {
 }
 
 function acceptation(page: MemoryPage | undefined): page is MemoryPage {
-  return !!page && page.frontmatter.statut !== 'candidat';
+  // Les anciennes écritures directes de runs n'avaient pas le statut candidat.
+  return (
+    !!page &&
+    page.frontmatter.statut !== 'candidat' &&
+    !(page.namespace === LESSON_NS && page.author.startsWith('run:'))
+  );
 }
 
 function comparerSlug(a: { slug: string }, b: { slug: string }): number {

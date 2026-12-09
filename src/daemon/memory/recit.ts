@@ -2,6 +2,10 @@ import type { AidEvent } from '../../shared/events.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { TopicState } from '../../shared/model.js';
 import { nettoyer } from '../../shared/nettoyage.js';
+import { lireDerniere } from '../boucle/depot.js';
+import type { EtatBoucle } from '../boucle/etat.js';
+import { faitsPlanification } from '../boucle/faits-planification.js';
+import { FORMAT_PLAN } from '../boucle/plan-structure.js';
 import type { Db } from '../db.js';
 import type { EventStore } from '../events/store.js';
 import type { MemoryService } from './service.js';
@@ -11,6 +15,7 @@ export interface CycleInput {
   namespace: string;
   pages: MemoryPage[];
   events: AidEvent[];
+  boucle?: EtatBoucle;
 }
 
 export type CycleRecit =
@@ -34,10 +39,11 @@ function couper(texte: string, budget: number): string {
 }
 
 export function assembleCycleRecit(
-  { topic, namespace, pages, events }: CycleInput,
+  { topic, namespace, pages, events, boucle }: CycleInput,
   { maxChars = MAX_CHARS, hotesPrives = [] }: { maxChars?: number; hotesPrives?: string[] } = {},
 ): CycleRecit {
-  if (pages.length === 0) return { ok: false, raison: 'vide' };
+  if (pages.length === 0 && boucle?.formatPlan !== FORMAT_PLAN)
+    return { ok: false, raison: 'vide' };
   const budget = Number.isNaN(maxChars)
     ? MAX_CHARS
     : Math.max(0, Math.min(MAX_CHARS, Math.floor(maxChars)));
@@ -111,9 +117,14 @@ export function assembleCycleRecit(
   const recit = entete + blocPages + blocActions;
   const filtre = nettoyer(recit, { hotesPrives });
   if (!filtre.ok) return { ok: false, raison: 'refus', classe: filtre.classe };
+  const faits = boucle && faitsPlanification(boucle, hotesPrives);
+  const separation = recit ? '\n\n' : '';
+  const extrait = faits ? couper(faits, budget - recit.length - separation.length) : '';
+  // La section prend uniquement les caractères laissés libres par la coupe existante.
+  const avecFaits = extrait.startsWith('## ') ? recit + separation + extrait : recit;
   return {
     ok: true,
-    recit,
+    recit: avecFaits !== recit && nettoyer(avecFaits, { hotesPrives }).ok ? avecFaits : recit,
     sources: { pages: sections.map(({ page }) => page.slug), actions: nombreActions, reprises },
   };
 }
@@ -153,5 +164,12 @@ export function loadCycleInput(
     const page = memory.get(slug);
     if (page) pages.push(page);
   }
-  return { topic: { ...topic, ...(title !== null && { title }) }, namespace: ns, pages, events };
+  const boucle = lireDerniere(db, topicId)?.etat;
+  return {
+    topic: { ...topic, ...(title !== null && { title }) },
+    namespace: ns,
+    pages,
+    events,
+    ...(boucle?.formatPlan === FORMAT_PLAN && { boucle }),
+  };
 }

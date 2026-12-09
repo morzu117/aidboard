@@ -248,13 +248,13 @@ export async function produirePreuves(
     prefixes.some((prefixe) => fichier.startsWith(prefixe));
   const points = new Map<string, { base: string; fichiers: Map<string, string> }>();
   for (const { sha, points: marques, changements } of commits) {
-    const fichiers = changements
-      .filter(({ statut }) => statut !== 'D')
-      .map(({ fichier, destination }) => destination ?? fichier)
-      .filter(estSousChemins);
     for (const point of marques) {
       const detail = points.get(point) ?? { base: sha, fichiers: new Map<string, string>() };
-      for (const fichier of fichiers) detail.fichiers.set(fichier, sha);
+      for (const { statut, fichier, destination } of changements) {
+        if (statut === 'R' || statut === 'D') detail.fichiers.delete(fichier);
+        const chemin = destination ?? fichier;
+        if (statut !== 'D' && estSousChemins(chemin)) detail.fichiers.set(chemin, sha);
+      }
       points.set(point, detail);
     }
   }
@@ -262,15 +262,21 @@ export async function produirePreuves(
   const repo = await nomDepot(depot, lireGit);
   const commandes = Object.entries(lancer).sort(([a], [b]) => b.length - a.length);
   const cheminsHorsRecette = new Map<string, string | undefined>();
-  async function chercherCheminHorsRecette(basePoint: string, commit: string) {
-    const paire = `${basePoint}..${commit}`;
-    if (!cheminsHorsRecette.has(paire)) {
+  const pointsOrdonnes = [...points].sort(([a], [b]) =>
+    a.localeCompare(b, 'fr', { numeric: true }),
+  );
+  const clePaire = (base: string, rejeu: string) => `${base}..${rejeu}`;
+  // Les preuves peuvent invalider le dépôt. Toutes les lectures du rejeu les précèdent.
+  for (const [, detail] of pointsOrdonnes) {
+    for (const commit of detail.fichiers.values()) {
+      const paire = clePaire(detail.base, commit);
+      if (cheminsHorsRecette.has(paire)) continue;
       const diff = await lireGit(depot, [
         'diff',
         '--name-only',
         '-z',
         '--no-renames',
-        basePoint,
+        detail.base,
         commit,
         '--',
       ]);
@@ -279,7 +285,6 @@ export async function produirePreuves(
         diff.split('\0').find((chemin) => chemin !== '' && !estSousChemins(chemin)),
       );
     }
-    return cheminsHorsRecette.get(paire);
   }
   const rapports = [];
   let depotModifie = false;
@@ -301,9 +306,7 @@ export async function produirePreuves(
       if (!depotModifie) throw erreur;
     }
   }
-  for (const [point, detail] of [...points].sort(([a], [b]) =>
-    a.localeCompare(b, 'fr', { numeric: true }),
-  )) {
+  for (const [point, detail] of pointsOrdonnes) {
     const preuve: PreuveD5 = {
       schema_version: 1,
       repo,
@@ -327,7 +330,7 @@ export async function produirePreuves(
         rejeuImpossible = true;
         continue;
       }
-      const cheminHorsRecette = await chercherCheminHorsRecette(detail.base, commit);
+      const cheminHorsRecette = cheminsHorsRecette.get(clePaire(detail.base, commit));
       if (cheminHorsRecette !== undefined) {
         preuve.not_checked.push(`${fichier} (historique entrelacé : ${cheminHorsRecette})`);
         rejeuImpossible = true;

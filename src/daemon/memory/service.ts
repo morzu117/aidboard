@@ -39,7 +39,7 @@ import {
   NAMESPACE_RE,
   namespaceOf,
 } from './slug.js';
-import { MemoryStore, renderMarkdown } from './store.js';
+import { MemoryStore, parseMarkdown, renderMarkdown } from './store.js';
 
 const QUEUE_KEY = 'memory';
 
@@ -388,6 +388,13 @@ export class MemoryService {
   ): Promise<MemoryPage> {
     const { store, mirror, events } = this.deps;
     const before = store.get(slug);
+    if (ctx.runId && namespaceOf(slug) === LESSON_NS) {
+      const page = parseMarkdown(text);
+      text = renderMarkdown({
+        body: page.body,
+        frontmatter: { ...page.frontmatter, statut: 'candidat' },
+      });
+    }
     const page = store.put(
       slug,
       text,

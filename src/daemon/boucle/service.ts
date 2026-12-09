@@ -41,9 +41,10 @@ import type { ReleveQuotaCompte } from '../conversation/driver.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
 import type { StructuralIndex } from '../structural/types.js';
-import { verifierDecouverte, type ReponseDecouverte } from './decouverte.js';
+import { verifierDecouverte } from './decouverte.js';
 import { verifierDemande, verifierReponseAgent } from './demande.js';
 import { assemblerDossier } from './dossier.js';
+import { consignerRefusPlan } from './faits-planification.js';
 import { artefactPresent, executer, lireHandoffEtape } from './conducteur.js';
 import {
   comparerEmpreintes,
@@ -131,29 +132,20 @@ interface Sujet {
 interface EtatService extends EtatBoucle {
   go?: string;
   heureGo?: number;
-  optionsAcceptation?: NonNullable<Parameters<typeof lancerGate>[0]['acceptation']>;
   revisionAttendue?: number;
   empreinteGo?: EmpreinteEnvironnement;
   metadonneesGit?: EmpreinteEnvironnement;
   plan?: string;
-  decouverte?: string;
   empreinteDecouverte?: string;
   teteDecouverte?: string;
   erreursDecouverte?: number;
-  reponsesDecouverte?: ReponseDecouverte[];
   empreinteReponsesDecouverteAuGo?: string;
   brouillonInitial?: { texte: string; baseAncienne: boolean };
   namespace?: string;
   interventions?: number;
-  escalade?: {
-    raison: string;
-    question?: string;
-    conditions?: ConditionRefusee[];
-  };
   phaseSuspendue?: EtatBoucle['phase'];
   empreinte?: EmpreinteEnvironnement;
   resultatGate?: ResultatGate;
-  constats?: string[];
   tests?: { tete: string; commits: string[]; fichiers: string[]; points: string[] };
   findings?: string;
   chronologie?: ChronologieBoucle;
@@ -2254,6 +2246,7 @@ export class ServiceBoucle {
       return this.escalader(boucle, 'manifeste_invalide', [erreur.message]);
     }
     if (resultat.problemes) {
+      consignerRefusPlan(etat, resultat.problemes, this.deps.hotesPrives);
       etat.erreursPlan = (etat.erreursPlan ?? 0) + 1;
       if (etat.erreursPlan >= 3 || !etape.agentId)
         return this.escalader(boucle, 'plan_infaisable', resultat.problemes);
@@ -2311,6 +2304,7 @@ export class ServiceBoucle {
         : !refus && (await artefactPresent(etape.type, contexte, lectures, handoff));
     const pasCode = contexte.message.pasCode;
     const constats = [];
+    const pasSansTest: string[] = [];
     if (etape.type === 'acceptation' && handoff?.outcome === 'pass' && pasCode) {
       const { base, chemins } = contexte.gate.acceptation!;
       const { points } = await verifierAcceptation({
@@ -2325,7 +2319,10 @@ export class ServiceBoucle {
       const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
       const manquants = [...attendus].filter((id) => !marques.has(id));
       const inconnus = [...marques.keys()].filter((id) => !attendus.has(id));
-      if (manquants.length) constats.push(`Points manquants : ${manquants.join(', ')}`);
+      if (manquants.length) {
+        pasSansTest.push(...manquants);
+        constats.push(`Points manquants : ${manquants.join(', ')}`);
+      }
       for (const id of attendus) {
         const point = marques.get(id);
         if (
@@ -2334,8 +2331,10 @@ export class ServiceBoucle {
             (fichier) =>
               fichiersHead.has(fichier) && prefixes.some((prefixe) => fichier.startsWith(prefixe)),
           )
-        )
+        ) {
+          pasSansTest.push(id);
           constats.push(`Point ${id} sans fichier de test`);
+        }
       }
       if (inconnus.length) constats.push(`Points inconnus : ${JSON.stringify(inconnus)}`);
     }
@@ -2405,6 +2404,10 @@ export class ServiceBoucle {
       return;
     }
     if (constats.length) {
+      if (pasSansTest.length)
+        boucle.etat.acceptationIncomplete = [
+          ...new Set([...(boucle.etat.acceptationIncomplete ?? []), ...pasSansTest]),
+        ];
       await this.appliquer(boucle, sujet, { type: 'acceptation_incomplete', constats });
       return;
     }
@@ -2714,6 +2717,8 @@ export class ServiceBoucle {
         diff !== null && etat.perimetre
           ? couvrirDiff(diff, etat.perimetre, optionsAcceptation?.chemins ?? [])
           : null;
+      if (etat.formatPlan === FORMAT_PLAN && horsPerimetre !== null)
+        etat.horsPerimetre = horsPerimetre;
       const faits: FaitsMerge = {
         tete,
         livraison:
