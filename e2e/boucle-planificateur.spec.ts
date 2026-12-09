@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { commitFile, makeOriginAndClone, sh } from '../test/helpers/git.js';
 import { nomsConditions } from '../test/helpers/preuves-boucle.js';
@@ -158,7 +158,11 @@ const test = base.extend<{
 }>({
   mode: ['nominal', { option: true }],
   scenario: async ({ browser, mode }, utiliser) => {
-    const dossier = realpathSync(mkdtempSync(join(tmpdir(), 'aid-e2e-boucle-planificateur-')));
+    const systeme = realpathSync(tmpdir());
+    const masque = join(sep, 'tmp');
+    // Le vrai bwrap remplace /tmp par un tmpfs : les lanceurs doivent rester visibles dans le bac.
+    const parent = systeme === masque || systeme.startsWith(masque + sep) ? process.cwd() : systeme;
+    const dossier = realpathSync(mkdtempSync(join(parent, 'aid-e2e-boucle-planificateur-')));
     const aidHome = join(dossier, 'daemon');
     const home = join(dossier, 'home');
     const cache = join(home, '.cache');

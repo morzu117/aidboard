@@ -139,6 +139,8 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
   }
   const contexte = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   let daemon: ReturnType<typeof spawn> | undefined;
+  let depotSuivi: string | undefined;
+  let termine = false;
   try {
     const codex = join(home, '.codex');
     for (const chemin of [home, aidHome, tmp, cache, bin, codex]) mkdirSync(chemin);
@@ -155,6 +157,7 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     );
     installerFauxAgent(dossier, bin);
     const { clone: depot, origin } = makeOriginAndClone(dossier, { name: 'source-fictive' });
+    depotSuivi = depot;
     sh(depot, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
     commitFile(
       depot,
@@ -287,10 +290,28 @@ test('préparer B pendant les attentes de A, préempter au GO et reprendre le br
     await expect(ecart).toContainText('+ ' + ligneFinale);
     await expect(go).toBeEnabled();
     await capturerBoutons(page, 'boucle-go-ecart-brouillon', ecart);
+    termine = true;
   } finally {
     try {
       await contexte.close();
     } finally {
+      // Sur échec, l'état git des worktrees du sujet rejoint les artefacts de la CI.
+      if (!termine && depotSuivi) {
+        try {
+          const lignes: string[] = [];
+          for (const ligne of sh(depotSuivi, 'worktree', 'list', '--porcelain').split('\n')) {
+            if (!ligne.startsWith('worktree ')) continue;
+            const chemin = ligne.slice('worktree '.length);
+            lignes.push(
+              '== ' + chemin,
+              sh(chemin, 'status', '--porcelain', '--untracked-files=all'),
+            );
+          }
+          writeFileSync(test.info().outputPath('etat-git.txt'), lignes.join('\n') + '\n');
+        } catch (erreur) {
+          console.error('Relevé git impossible :', erreur);
+        }
+      }
       if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
         const sortie = once(daemon, 'exit');
         daemon.kill('SIGTERM');
