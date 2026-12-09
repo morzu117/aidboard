@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { parse } from 'yaml';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { lireReglagesBoucle } from '../../src/daemon/boucle/reglages.js';
 
@@ -79,8 +80,10 @@ boucle:
     expect(await lireReglagesBoucle(depot, go)).toEqual({
       phases: ['plan', 'dev', 'review', 'triage', 'retro'],
       gate: undefined,
+      arretDecouverte: true,
       redevCap: 2,
       envCap: 3,
+      effortRang: { leger: 1, standard: 1, fort: 2 },
       echelle: [
         { fournisseur: 'claude', modele: 'sonnet' },
         { fournisseur: 'claude', modele: 'opus' },
@@ -94,6 +97,31 @@ boucle:
       preparation: { quotaMax: 80, quotaAgeMax: 60 },
     });
   });
+
+  it('active l’arrêt de découverte par défaut dans le noyau et les réglages résolus', async () => {
+    const defauts = parse(
+      readFileSync(new URL('../../kernel/defaults.yml', import.meta.url), 'utf8'),
+    );
+    expect.soft(defauts).toHaveProperty('boucle.arret_decouverte', true);
+    const tete = enregistrerManifeste('{}\n');
+    expect(await lireReglagesBoucle(depot, tete)).toHaveProperty('arretDecouverte', true);
+  });
+
+  it('lit arret_decouverte au commit demandé même si HEAD et le worktree diffèrent', async () => {
+    const tete = enregistrerManifeste('boucle: { arret_decouverte: false }\n');
+    enregistrerManifeste('boucle: { arret_decouverte: true }\n');
+    writeFileSync(join(depot, 'agent.yml'), '{}\n');
+
+    expect(await lireReglagesBoucle(depot, tete)).toHaveProperty('arretDecouverte', false);
+  });
+
+  it.each(['"false"', '0', 'null', '[]', '{}'])(
+    'refuse arret_decouverte non booléen (%s)',
+    async (valeur) => {
+      const tete = enregistrerManifeste(`boucle: { arret_decouverte: ${valeur} }\n`);
+      await expect(lireReglagesBoucle(depot, tete)).rejects.toThrow(/boucle\.arret_decouverte/i);
+    },
+  );
 
   it('applique les redéclarations partielles et déduit le genre de revue du préfixe codex', async () => {
     const go = enregistrerManifeste(`

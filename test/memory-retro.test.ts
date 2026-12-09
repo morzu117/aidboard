@@ -336,7 +336,7 @@ test('038 conserve les lignes de 037, y compris les dates, le délai et le vocab
     const rows = () => tables.map((name) => db.prepare(`SELECT * FROM ${name}`).all());
     const before = rows();
     migrate(db, migrations);
-    expect(db.pragma('user_version', { simple: true })).toBe(42);
+    expect(db.pragma('user_version', { simple: true })).toBe(44);
     expect(rows()).toEqual(before);
     expect(
       db
@@ -538,4 +538,29 @@ test('la santé compte les rétros manquantes, ouvertes et à écrire à la main
   }
   // Le sujet au plafond d'échecs passe de « manquante » à « à écrire à la main ».
   expect(await retros()).toEqual({ manquantes: 0, proposees: 1, abandonnees: 2 });
+});
+
+test('76.7 : garde les deux premières leçons de planification et journalise la troisième', async () => {
+  const logs = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const { chat, proposals } = await setup(
+    ['c', 'a', 'b'].map((slug) => ({ ...lecon(slug), domaine: 'planification' })),
+  );
+  await put(planSlug);
+  await runJob();
+  expect
+    .soft(chat.mock.calls[0])
+    .toEqual([
+      expect.stringMatching(/faits de planification.*domaine.*planification/i),
+      expect.any(String),
+    ]);
+  const { lecons } = proposals.list()[0]!.payload as RetroPayload;
+  expect
+    .soft(lecons.map(({ slug }) => slug))
+    .toEqual(['lesson/planification/c', 'lesson/planification/a']);
+  expect(
+    logs.mock.calls
+      .flat()
+      .filter((ligne) => String(ligne).includes('leçon de planification écartée')),
+  ).toHaveLength(1);
+  expect(t.d.memory.list('lesson/planification/')).toEqual([]);
 });

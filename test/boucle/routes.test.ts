@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -9,6 +10,7 @@ import { passageDev, passageEscalade, passagePlan } from '../helpers/passages-bo
 import { creerReglage } from '../../src/daemon/confirmations/reglage.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
 import { seedTopic, startTestDaemon, type TestDaemon } from '../helpers/daemon.js';
+import { poserOrigineBoucle, poserTemoinGitBoucle } from './temoin-git.js';
 
 const route = '/api/topics/tp_1/boucle';
 let dossier: string;
@@ -25,6 +27,9 @@ beforeEach(async () => {
   sh(clone, 'switch', '-qc', 'feat/s');
   const bin = join(import.meta.dirname, '../fixtures/bin-stream');
   vi.stubEnv('PATH', [bin, process.env.PATH].filter(Boolean).join(delimiter));
+  // Le contrôle de la base distante attend un transport HTTPS.
+  poserOrigineBoucle(clone);
+  vi.stubEnv('PATH', poserTemoinGitBoucle(dossier, clone).chemin);
   daemon = await startTestDaemon(join(dossier, 'aid-home'));
   seedTopic(daemon.db);
   daemon.db.prepare('DELETE FROM agents').run();
@@ -143,4 +148,60 @@ test('GET boucle rend une liste vide pour une boucle persistée sans enveloppe',
   const vue = await lireBoucle();
   expect(vue).toMatchObject({ phase: 'livraison_prete', historique: [{ type: 'plan' }] });
   expect(vue.passages).toEqual([]);
+}, 20_000);
+
+function lancerBoucle(corps?: Record<string, unknown>) {
+  return daemon.d.app.inject({
+    method: 'POST',
+    url: route,
+    headers: daemon.headers,
+    ...(corps === undefined ? {} : { payload: corps }),
+  });
+}
+
+test.each([
+  ['sans corps', undefined],
+  ['sans demande', {}],
+  ['avec une clé inconnue', { exemple: true }],
+] as const)('POST boucle conserve le lancement %s', async (_, corps) => {
+  expect((await lancerBoucle(corps)).statusCode).toBe(200);
+  const vue = await lireBoucle();
+  expect(vue.phase).not.toBeNull();
+  expect(vue.demande ?? null).toBeNull();
+  expect(vue.empreinteDemande ?? null).toBeNull();
+});
+
+test.each([
+  ['vide après trim', ' \t\n '],
+  ['trop longue après trim', 'x'.repeat(4001)],
+  ['numérique', 42],
+  ['nulle', null],
+  ['objet', { texte: 'Une note' }],
+])('POST boucle refuse une demande %s sans créer de boucle', async (_, demande) => {
+  const resultat = await lancerBoucle({ demande });
+  expect.soft(resultat.statusCode).toBe(400);
+  expect.soft(resultat.json()).toMatchObject({ erreur: 'demande_invalide' });
+  expect(daemon.db.prepare('SELECT count(*) AS nombre FROM boucles').get()).toEqual({
+    nombre: 0,
+  });
+});
+
+test.each([1, 4000])('POST boucle accepte %i caractères après trim', async (longueur) => {
+  const demande = 'é'.repeat(longueur);
+  expect((await lancerBoucle({ demande: ` \n${demande}\t ` })).statusCode).toBe(200);
+  expect((await lireBoucle()).demande).toBe(demande);
+});
+
+test('la demande et son SHA-256 restent lisibles après une tentative de remplacement et un redémarrage', async () => {
+  const demande = 'Préciser le format de la note.';
+  const empreinteDemande = createHash('sha256').update(demande).digest('hex');
+  expect((await lancerBoucle({ demande })).statusCode).toBe(200);
+  expect.soft(await lireBoucle()).toMatchObject({ demande, empreinteDemande });
+
+  expect((await lancerBoucle({ demande: 'Une autre demande.' })).statusCode).toBe(409);
+  expect.soft(await lireBoucle()).toMatchObject({ demande, empreinteDemande });
+
+  await daemon.d.stop();
+  daemon = await startTestDaemon(join(dossier, 'aid-home'));
+  expect(await lireBoucle()).toMatchObject({ demande, empreinteDemande });
 }, 20_000);

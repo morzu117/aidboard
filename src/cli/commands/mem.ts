@@ -27,6 +27,7 @@ export const MEM_HELP = `aid mem : la mémoire des agents (pages markdown, reche
   aid mem purge [--dry-run] [--orphelines]              pages cycliques closes ; orphelines = liste seule
   aid mem export --dir <dir> [--scope <ns>|all]
   aid mem import --dir <dir> [--namespace <ns>]
+  aid mem health                                      état de la mémoire en JSON
   aid mem reindex                                     reconstruit l'index depuis ~/.aid/memory
 
 Codes : 0 ok · 1 usage · 2 revision_conflict · 3 absente · 4 daemon injoignable · 5 interdit · 6 déjà close
@@ -165,6 +166,12 @@ export async function runMem(
         return await exportPages(call, values, io);
       case 'import':
         return await importPages(call, values, io);
+      case 'health': {
+        const { status, json } = await call('GET', '/api/memory/health');
+        if (status !== 200) return fail(status, json, io);
+        io.out(JSON.stringify(json, null, 2));
+        return 0;
+      }
       case 'reindex': {
         const { status, json } = await call('POST', '/api/memory/reindex');
         if (status !== 200) return fail(status, json, io);

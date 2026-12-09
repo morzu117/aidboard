@@ -1,3 +1,4 @@
+import { blocPlanAid, retirerFormatPlan } from './plan-aid.js';
 import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
@@ -6,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -27,7 +29,7 @@ export const suivant = 'tp_2';
 export const autre = 'tp_3';
 export const minute = 60_000;
 export const brouillon = '# Ébauche\n\nPréparer une note fictive.';
-const plan = '# Plan\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```';
+const plan = '# Plan\n\nAjouter une note.' + blocPlanAid(['note.md']);
 const masques = ['.config/swarph', 'swarph_state'];
 export function authCodex(expirationMs: number) {
   const encoder = (valeur: object) => Buffer.from(JSON.stringify(valeur)).toString('base64url');
@@ -93,6 +95,7 @@ type Trace =
 interface Options {
   isolation?: 'bwrap' | 'off';
   vraiBwrap?: string;
+  planHistorique?: boolean;
   dm98?: { sansIdentifiantsClaude?: boolean; masqueImpossible?: boolean; monorepo?: boolean };
   quotaClaude?: 'allowed' | 'allowed_warning' | 'rejected';
   quota?: number | number[] | null;
@@ -100,6 +103,7 @@ interface Options {
   quotaAgeMax?: number;
   delaiPlan?: number | string;
   preuves?: boolean;
+  consommerReponses?: boolean;
   depotDistinct?: boolean;
   environnementFictif?: string[];
 }
@@ -373,18 +377,22 @@ const verifierBac = async () => {
   });
 };
 entree.on('line', (ligne) => {
-  const { id, method, params, type } = JSON.parse(ligne);
+  const { id, method, params, type, message } = JSON.parse(ligne);
   if (genre === 'claude' && type === 'user') {
     envoyer({ type: 'rate_limit_event', rate_limit_info: {
       status: ${JSON.stringify(options.quotaClaude ?? 'allowed')}, rateLimitType: 'five_hour',
     } });
     noter('tour', { pid });
+    const estPlanFinal = !JSON.stringify(message?.content ?? '').includes('Prépare un brouillon de plan');
     const attente = setInterval(async () => {
       if (preparationDm98) clearInterval(attente);
       const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (lire(${JSON.stringify(join(home, '.config/swarph/temoin.peer_token'))}) ? '# Jeton lisible' : '# Jeton masqué') : lire(join(${JSON.stringify(racine)}, 'reponse-' + pid));
       if (texte === null) return;
       clearInterval(attente);
-      envoyer({ type: 'result', subtype: 'success', result: texte });
+      if (${Boolean(options.consommerReponses)} && !vraiBwrap) fs.rmSync(join(${JSON.stringify(racine)}, 'reponse-' + pid));
+      const bloc = estPlanFinal && !${Boolean(options.planHistorique)} &&
+        (vraiBwrap || texte === ${JSON.stringify(brouillon)}) ? ${JSON.stringify(blocPlanAid(['note.md']))} : '';
+      envoyer({ type: 'result', subtype: 'success', result: texte + bloc });
     }, 10);
     attente.unref();
     return;
@@ -401,17 +409,21 @@ entree.on('line', (ligne) => {
     repondre(id, { turn: { id: turnId } });
     noter('tour', { pid });
     const commande = join(${JSON.stringify(racine)}, 'reponse-' + pid);
+    const estPlanFinal = !JSON.stringify(params.input).includes('Prépare un brouillon de plan');
     const attente = setInterval(async () => {
       const jetonLisible = vraiBwrap && Boolean(lire(${JSON.stringify(join(home, '.config/swarph/temoin.peer_token'))}));
       if (preparationDm98) clearInterval(attente);
       const texte = preparationDm98 ? await verifierBac() : vraiBwrap ? (jetonLisible ? '# Jeton lisible' : '# Jeton masqué') : lire(commande);
       if (texte === null) return;
       clearInterval(attente);
+      if (${Boolean(options.consommerReponses)} && !vraiBwrap) fs.rmSync(commande);
+      const bloc = estPlanFinal && !${Boolean(options.planHistorique)} &&
+        (vraiBwrap || texte === ${JSON.stringify(brouillon)}) ? ${JSON.stringify(blocPlanAid(['note.md']))} : '';
       envoyer({ method: 'item/completed', params: {
         threadId, turnId, item: { id: 'commentaire', type: 'agentMessage', phase: 'commentary', text: 'Texte intermédiaire' },
       } });
       envoyer({ method: 'item/completed', params: {
-        threadId, turnId, item: { id: 'final', type: 'agentMessage', phase: 'final_answer', text: texte },
+        threadId, turnId, item: { id: 'final', type: 'agentMessage', phase: 'final_answer', text: texte + bloc },
       } });
       envoyer({ method: 'thread/tokenUsage/updated', params: {
         threadId, turnId, tokenUsage: { total: { inputTokens: 13, outputTokens: 5, cachedInputTokens: 2 } },
@@ -475,6 +487,11 @@ exec "$@"
         signal: evenement.signal,
         instant: performance.timeOrigin + performance.now(),
       });
+    }
+    if (options.planHistorique && evenement.type === 'turn_end') {
+      const etat = depot.lireDerniere(db, courant)?.etat;
+      if (etat?.phase === 'plan' && etat.etapes.at(-1)?.agentId === id)
+        retirerFormatPlan(db, courant);
     }
     return traiter.call(this, id, evenement, reponse);
   });
@@ -577,11 +594,17 @@ exec "$@"
         message: 'Le faux agent doit recevoir un tour',
       })
       .toBe(true);
+  function terminer(pid: number, texte = brouillon) {
+    const reponse = join(racine, 'reponse-' + pid);
+    const temporaire = reponse + '.' + randomUUID();
+    writeFileSync(temporaire, texte);
+    renameSync(temporaire, reponse);
+  }
   async function finirPlan() {
     if (!options.vraiBwrap) {
       const agent = await attendreLancement(0);
       await attendreTour(agent.pid);
-      writeFileSync(join(racine, 'reponse-' + agent.pid), plan);
+      terminer(agent.pid, plan);
     }
     await expect
       .poll(() => service.lire(courant).phase, {
@@ -625,6 +648,28 @@ exec "$@"
     identifiantsClaude,
     service,
     designer,
+    lancerAvecDemande: (sujetId: string, demande: string) =>
+      d.app.inject({
+        method: 'POST',
+        url: `/api/topics/${sujetId}/boucle`,
+        headers,
+        payload: { demande },
+      }),
+    commanderBoucle: (sujetId: string, commande: string) =>
+      d.app.inject({ method: 'POST', url: `/api/topics/${sujetId}/boucle/${commande}`, headers }),
+    repondreBoucle: (sujetId: string, reponse: unknown) =>
+      d.app.inject({
+        method: 'POST',
+        url: `/api/topics/${sujetId}/boucle/reponse`,
+        headers,
+        payload: { reponse },
+      }),
+    lireBoucle: (sujetId: string) =>
+      d.app.inject({
+        method: 'GET',
+        url: `/api/topics/${sujetId}/boucle`,
+        headers,
+      }),
     tic,
     lire,
     mesures,
@@ -646,8 +691,7 @@ exec "$@"
     memory: d.memory,
     resister: () => writeFileSync(resistance, ''),
     nePlusResister: () => rmSync(resistance, { force: true }),
-    terminer: (pid: number, texte = brouillon) =>
-      writeFileSync(join(racine, 'reponse-' + pid), texte),
+    terminer,
     sorties,
     idAgent: (pid: number) => {
       const ligne = db.prepare('SELECT id FROM agents WHERE session_id = ?').get(`fil-${pid}`) as

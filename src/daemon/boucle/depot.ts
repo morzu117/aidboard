@@ -121,7 +121,7 @@ export function reprendre(db: Db, maintenant: number): (Boucle & { actions: Acti
     .transaction(() => {
       const lignes = db
         .prepare(
-          "SELECT * FROM boucles WHERE phase IN ('plan', 'acceptation', 'dev', 'gate', 'revue')",
+          "SELECT * FROM boucles WHERE phase IN ('decouverte', 'plan', 'acceptation', 'dev', 'gate', 'revue')",
         )
         .all() as LigneBoucle[];
       const reprises = [];

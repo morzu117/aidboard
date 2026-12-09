@@ -20,6 +20,7 @@ import {
   type ParametresActions,
   type ParamsAction,
 } from '../../shared/confirmations.js';
+import { verifierDemande, verifierReponseAgent } from '../boucle/demande.js';
 import { fraicheurRevueBoucle, lirePr } from '../../shared/livraison.js';
 import { startAction, scriptEnv, type ActionContext, type ActionSpec } from '../actions/service.js';
 import { findAssetDir } from '../assets.js';
@@ -190,21 +191,28 @@ export function creerActionsConfirmation(
   return {
     ...creerActionsHost(deps),
     boucle: {
-      async preparer({ topicId, commande, reponse }) {
+      async preparer({ topicId, commande, reponse, demande }) {
         if (!topicId || !commande) throw new AidHttpError(400, 'Commande de boucle invalide');
-        if (
-          commande === 'reponse' &&
-          (typeof reponse !== 'string' || !reponse.trim() || reponse.length > 4096)
-        )
-          throw new AidHttpError(400, 'Réponse invalide');
-        return { topicId, commande, reponse: commande === 'reponse' ? reponse! : null };
+        const texteDemande =
+          commande === 'lancer' && demande !== undefined ? verifierDemande(demande) : undefined;
+        return {
+          topicId,
+          commande,
+          reponse:
+            commande === 'reponse'
+              ? (deps.boucle?.preparerReponse(topicId, reponse) ?? verifierReponseAgent(reponse))
+              : null,
+          ...(texteDemande && { demande: texteDemande }),
+        };
       },
-      async executer({ topicId, commande, reponse }) {
+      async executer({ topicId, commande, reponse, demande }) {
         const boucle = deps.boucle;
         if (!boucle) throw new AidHttpError(404, 'Service de boucle indisponible');
         switch (commande) {
           case 'lancer':
-            return boucle.lancer(topicId);
+            return boucle.lancer(topicId, demande);
+          case 'valider_decouverte':
+            return boucle.validerDecouverte(topicId);
           case 'go':
             return boucle.go(topicId);
           case 'reponse':

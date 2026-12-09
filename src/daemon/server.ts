@@ -203,7 +203,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     app.log.error(err);
     return reply.code(500).send({ error: 'erreur interne' });
   });
-  const structural = deps.structural ?? new StructuralService({ engine: 'codegraph' });
+  const structural = deps.structural ?? new StructuralService({ engine: 'codegraph', db: deps.db });
   registerStateRoutes(
     app,
     deps.db,
@@ -289,6 +289,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
   if (deps.boucle) {
     const boucle = deps.boucle;
     boucle.brancherPorte(porte, deps.store);
+    boucle.brancherIndex(structural);
     app.get('/api/boucle/preparation', async () => boucle.lirePreparation());
     app.post<{ Body: { sujetId?: unknown } }>('/api/boucle/suivant', async (req) => {
       if (req.principal?.kind !== 'admin') throw new AidHttpError(403, 'admin seulement');
@@ -310,13 +311,19 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     for (const [suffixe, commande] of [
       ['', 'lancer'],
       ['/go', 'go'],
+      ['/valider-decouverte', 'valider_decouverte'],
       ['/reponse', 'reponse'],
       ['/arreter', 'arreter'],
     ] as const) {
-      app.post<{ Params: { id: string }; Body: { reponse?: string } }>(
+      app.post<{ Params: { id: string }; Body: { reponse?: string; demande?: unknown } }>(
         chemin + suffixe,
         async (req, reply) => {
-          const entree = { topicId: req.params.id, commande, reponse: req.body?.reponse };
+          const entree = {
+            topicId: req.params.id,
+            commande,
+            reponse: req.body?.reponse,
+            demande: req.body?.demande,
+          };
           const demande = await porte.demander('boucle', entree, req);
           if ('confirmation' in demande)
             return reply.code(202).send({ confirmation: demande.confirmation });

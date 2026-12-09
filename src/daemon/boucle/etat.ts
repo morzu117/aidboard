@@ -2,7 +2,11 @@ import type { AidPassage } from '../../shared/aid-passage.js';
 import type { AidHandoff } from '../../shared/aid-handoff.js';
 import type { RefusAcceptation } from '../../shared/refus-acceptation.js';
 import type { ConditionMerge } from './conditions-merge.js';
+import type { ReponseDecouverte } from './decouverte.js';
+import type { DossierDecouverte } from './dossier.js';
+import type { lancerGate } from './gate.js';
 import type { GroupeBoucle } from './groupes.js';
+import type { PasPlan } from './plan-structure.js';
 import type { MesuresEtape } from './mesures.js';
 import type { GenreAgent, ModeLivraison, ReglagesBoucle } from './reglages.js';
 
@@ -17,7 +21,7 @@ const suiteMerge = {
 type SousEtatMerge = keyof typeof suiteMerge;
 export type ConditionRefusee = { nom: string; vraie: false; valeur: unknown; raison?: string };
 
-type Etape = 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
+type Etape = 'decouverte' | 'plan' | 'acceptation' | 'dev' | 'gate' | 'revue';
 type EtapeAgent = Exclude<Etape, 'gate'>;
 export type Issue = 'pass' | 'fail' | 'cannot_evaluate' | 'skipped' | 'delai_depasse';
 
@@ -129,6 +133,7 @@ export interface EtatBoucle {
   chronologie?: import('./mesures.js').ChronologieBoucle;
   phase:
     | Etape
+    | 'attente_decouverte'
     | 'attente_go'
     | 'triage'
     | 'livraison_prete'
@@ -147,7 +152,25 @@ export interface EtatBoucle {
   redevs: number;
   tete: string;
   empreintePlan: string | null;
+  demande?: string;
+  dossier?: DossierDecouverte;
+  empreinteDemande?: string;
+  empreinteDemandeAuGo?: string;
   perimetre?: string[];
+  formatPlan?: 'aid-plan/1';
+  planStructure?: PasPlan[];
+  rangDepart?: number;
+  premierDevApresGo?: true;
+  dossiersCrees?: string[];
+  erreursPlan?: number;
+  refusPlan?: { total: number; derniers: { problemes: string[]; autres: number }[] };
+  decouverte?: string;
+  reponsesDecouverte?: ReponseDecouverte[];
+  escalade?: { raison: string; question?: string; conditions?: ConditionRefusee[] };
+  constats?: string[];
+  horsPerimetre?: string[];
+  optionsAcceptation?: NonNullable<Parameters<typeof lancerGate>[0]['acceptation']>;
+  acceptationIncomplete?: string[];
   gate: ResultatEtape | null;
   revue: ResultatEtape | null;
   etapes: Tentative[];
@@ -157,8 +180,11 @@ export interface EtatBoucle {
 }
 
 export type EvenementBoucle =
+  | { type: 'decouverte_terminee' | 'decouverte_repondue' }
+  | { type: 'decouverte_a_valider' | 'decouverte_validee' }
   | { type: 'plan_termine' | 'plan_modifie'; empreinte: string }
   | { type: 'go' | 'tic' | 'artefact_manquant' | 'arreter' | 'etape_perdue' }
+  | { type: 'acceptation_incomplete'; constats: string[] }
   | { type: 'tests_modifies'; tete?: string; refus?: RefusAcceptation }
   | { type: 'controle_impossible'; tete: string }
   | { type: 'etape_terminee'; etape: 'acceptation' | 'dev'; tete: string; issue?: 'fail' }
@@ -179,10 +205,10 @@ export type EvenementBoucle =
 
 export type ActionBoucle =
   | { type: 'lancer_etape'; etape: EtapeAgent; rangMinimal?: number; memeEchelon?: true }
-  | { type: 'relancer_etape'; etape: EtapeAgent }
+  | { type: 'relancer_etape'; etape: EtapeAgent; constats?: string[] }
   | { type: 'arreter_etape'; etape: Etape }
   | { type: 'lancer_gate' }
-  | { type: 'escalader'; raison: string; conditions?: ConditionRefusee[] };
+  | { type: 'escalader'; constats?: string[]; raison: string; conditions?: ConditionRefusee[] };
 
 interface ResultatTransition {
   etat: EtatBoucle;
@@ -238,6 +264,13 @@ export function transition(
 
   function lancer(phase: Etape, etatDepart = etat, reprendreReport = false): ResultatTransition {
     const precedente = etatDepart.etapes.findLast((etape) => etape.type === phase);
+    const nouveauDepart =
+      etatDepart.rangDepart !== undefined &&
+      (evenement.type === 'go' ||
+        (evenement.type === 'etape_terminee' &&
+          evenement.etape === 'acceptation' &&
+          phase === 'dev' &&
+          etatDepart.premierDevApresGo));
     const reportAbandonne =
       reprendreReport && precedente?.reportAbsent ? precedente.fournisseurReport : undefined;
     const tentative = (precedente?.tentative ?? 0) + 1;
@@ -246,6 +279,7 @@ export function transition(
     return {
       etat: {
         ...etatDepart,
+        ...(phase === 'dev' && etatDepart.premierDevApresGo && { premierDevApresGo: undefined }),
         phase,
         ...(phase !== 'gate' &&
           reportAbandonne && {
@@ -265,7 +299,10 @@ export function transition(
             issue: null,
             teteDepart: etatDepart.tete,
             ...(phase !== 'gate' && {
-              echelle: precedente?.echelle ?? null,
+              echelle:
+                nouveauDepart && !(reprendreReport && precedente?.fournisseurReport)
+                  ? null
+                  : (precedente?.echelle ?? null),
               echecsFond: precedente?.echecsFond ?? 0,
               echecsEnvironnement: precedente?.echecsEnvironnement ?? 0,
               ...(reprendreReport &&
@@ -311,6 +348,14 @@ export function transition(
   }
 
   const transitions: { [T in EvenementBoucle['type']]: () => ResultatTransition } = {
+    decouverte_a_valider: () =>
+      etat.phase === 'decouverte'
+        ? modifier({ phase: 'attente_decouverte', etapes: clore('pass') })
+        : inchange,
+    decouverte_validee: () => (etat.phase === 'attente_decouverte' ? lancer('plan') : inchange),
+    decouverte_terminee: () =>
+      etat.phase === 'decouverte' ? lancer('plan', { ...etat, etapes: clore('pass') }) : inchange,
+    decouverte_repondue: () => (etat.phase === 'escalade' ? lancer('decouverte') : inchange),
     plan_termine: () => {
       if (evenement.type !== 'plan_termine' || etat.phase !== 'plan') return inchange;
       return modifier({
@@ -321,7 +366,14 @@ export function transition(
     },
     go: () => {
       if (etat.phase !== 'attente_go') return inchange;
-      return lancer(etat.acceptation ? 'acceptation' : 'dev', etat, true);
+      // Ce garde couvre une reprise de l’acceptation après un dev dans le même GO.
+      // Le pilote ne relance pas l’acceptation dans ce cas aujourd’hui.
+      const premierDevApresGo = etat.acceptation && etat.rangDepart !== undefined;
+      return lancer(
+        etat.acceptation ? 'acceptation' : 'dev',
+        { ...etat, ...(premierDevApresGo && { premierDevApresGo: true }) },
+        true,
+      );
     },
     plan_modifie: () => {
       if (
@@ -524,6 +576,23 @@ export function transition(
         },
         arreter(),
       );
+    },
+    acceptation_incomplete: () => {
+      if (evenement.type !== 'acceptation_incomplete' || tentative?.type !== 'acceptation')
+        return inchange;
+      const { constats } = evenement;
+      if (tentative.relance) {
+        return {
+          etat: { ...etat, phase: 'escalade', etapes: clore('cannot_evaluate') },
+          actions: [
+            ...arreter(),
+            { type: 'escalader', raison: 'acceptation_incomplete', constats },
+          ],
+        };
+      }
+      return modifier({ etapes: etapes({ relance: true }) }, [
+        { type: 'relancer_etape', etape: 'acceptation', constats },
+      ]);
     },
     artefact_manquant: () => {
       if (tentative?.type === 'triage' || tentative?.type === 'merge') return inchange;

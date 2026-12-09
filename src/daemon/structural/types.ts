@@ -19,7 +19,7 @@ export interface StructuralIndex {
   /** rattrape les changements depuis la dernière indexation (08.8) ; même cycle de vie que `init` */
   sync(root: string, log: number): ChildProcess;
 
-  status(root: string): Promise<IndexStatus>;
+  status(root: string, options?: { frais?: boolean }): Promise<IndexStatus>;
   explore(root: string, query: string, opts?: { maxFiles?: number }): Promise<{ text: string }>;
   symbols(root: string, q: string, opts?: { kind?: string; limit?: number }): Promise<SymbolRef[]>;
   callers(root: string, symbol: string, limit?: number): Promise<Relation[]>;

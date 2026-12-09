@@ -1,3 +1,4 @@
+import { contientCaractereInvisible } from './demande-boucle.js';
 import { texteCommandantValide } from './commandant-texte.js';
 import type { ConfirmationAvisMesh, ConfirmationMotionAvis } from './avis-mesh-api.js';
 import { RAISON_BASELINE_ABSENT } from './avis-mesh-api.js';
@@ -8,11 +9,13 @@ import {
   type ActionEcriture,
 } from './ecritures.js';
 import { lireParamsEtat, resumeEtat, type ActionEtat, type Etat } from './etats.js';
+import { sha256Hex } from './sha256.js';
 export interface ParametresActions {
   boucle: {
     topicId: string;
-    commande: 'lancer' | 'go' | 'reponse' | 'arreter';
+    commande: 'lancer' | 'go' | 'reponse' | 'arreter' | 'valider_decouverte';
     reponse: string | null;
+    demande?: string;
   };
   'mesh.commandant.repondre': {
     mesh: string;
@@ -246,7 +249,7 @@ const schemas: Record<ActionConfirmee, Record<string, Validation>> = {
   desarmement: {},
   boucle: {
     topicId: identifiant,
-    commande: choix('lancer', 'go', 'reponse', 'arreter'),
+    commande: choix('lancer', 'go', 'reponse', 'arreter', 'valider_decouverte'),
     reponse: nullable(texte(4096)),
   },
   essai: {},
@@ -255,7 +258,20 @@ const schemas: Record<ActionConfirmee, Record<string, Validation>> = {
 export function validerParamsAction(action: ActionConfirmee, params: unknown): boolean {
   if (!params || typeof params !== 'object' || Array.isArray(params)) return false;
   const schema = schemas[action];
-  const p = params as Record<string, unknown>;
+  let p = params as Record<string, unknown>;
+  if (action === 'boucle' && Object.hasOwn(p, 'demande')) {
+    const { demande, ...base } = p;
+    if (
+      base.commande !== 'lancer' ||
+      typeof demande !== 'string' ||
+      !demande ||
+      contientCaractereInvisible(demande) ||
+      demande.trim() !== demande ||
+      [...demande].length > 4000
+    )
+      return false;
+    p = base;
+  }
   if (action === 'merge' && Object.hasOwn(p, 'daemon')) {
     const { daemon, ...humain } = p;
     const d = daemon as Record<string, unknown> | null;
@@ -351,6 +367,17 @@ export function resumeAction(
       break;
     case 'boucle':
       resume = `Boucle du sujet ${p.params.topicId} : ${p.params.commande}`;
+      if (p.params.demande !== undefined) {
+        const empreinte = sha256Hex(p.params.demande).slice(0, 8);
+        const prefixe = `${resume} — demande ${empreinte} « `;
+        const suffixe = ' »';
+        const place = 160 - [...prefixe].length - suffixe.length;
+        const extrait = [...p.params.demande.replace(/\r\n|[\r\n\u2028\u2029]/gu, ' ')];
+        resume =
+          prefixe +
+          (extrait.length > place ? extrait.slice(0, place - 1).join('') + '…' : extrait.join('')) +
+          suffixe;
+      }
       break;
     case 'desarmement':
       resume = 'Désarmer les confirmations';

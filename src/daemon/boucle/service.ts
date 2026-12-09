@@ -32,7 +32,7 @@ import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
 import { verifierBarrieres } from '../../acceptation/barrieres.js';
-import { verifierAcceptation } from '../../acceptation/verifier.js';
+import { lireFichiersArbre, verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
 import type { ConversationEvent } from '../../shared/conversation.js';
@@ -40,16 +40,23 @@ import { estFenetreQuotaClaude } from '../conversation/claude.js';
 import type { ReleveQuotaCompte } from '../conversation/driver.js';
 import type { MemoryPage } from '../../shared/memory.js';
 import type { MemoryService } from '../memory/service.js';
+import type { StructuralIndex } from '../structural/types.js';
+import { verifierDecouverte } from './decouverte.js';
+import { verifierDemande, verifierReponseAgent } from './demande.js';
+import { assemblerDossier } from './dossier.js';
+import { consignerRefusPlan } from './faits-planification.js';
 import { artefactPresent, executer, lireHandoffEtape } from './conducteur.js';
 import {
   comparerEmpreintes,
   constatsEmpreinteHome,
   empreinteEnvironnement,
   entreesGelees,
+  ManifesteGelInvalide,
   releverDiff,
   gitSujet,
   empreinteDepot,
   empreinteMetadonnees,
+  preparerControleMetadonnees,
   type EmpreinteEnvironnement,
 } from './controles.js';
 import * as depotBoucle from './depot.js';
@@ -62,6 +69,7 @@ import {
   type TraceLivraison,
 } from './etat.js';
 import { lancerGate, type ResultatGate } from './gate.js';
+import { FORMAT_PLAN, verifierPlan, type ResultatPlan } from './plan-structure.js';
 import { lirePerimetre } from './perimetre.js';
 import {
   bornerDelaiPreparation,
@@ -114,6 +122,7 @@ type EvenementAgent =
 interface Sujet {
   id: string;
   slug: string;
+  title: string;
   worktree: string;
   state: string;
   base: string;
@@ -123,23 +132,20 @@ interface Sujet {
 interface EtatService extends EtatBoucle {
   go?: string;
   heureGo?: number;
-  optionsAcceptation?: NonNullable<Parameters<typeof lancerGate>[0]['acceptation']>;
   revisionAttendue?: number;
   empreinteGo?: EmpreinteEnvironnement;
   metadonneesGit?: EmpreinteEnvironnement;
   plan?: string;
+  empreinteDecouverte?: string;
+  teteDecouverte?: string;
+  erreursDecouverte?: number;
+  empreinteReponsesDecouverteAuGo?: string;
   brouillonInitial?: { texte: string; baseAncienne: boolean };
   namespace?: string;
   interventions?: number;
-  escalade?: {
-    raison: string;
-    question?: string;
-    conditions?: ConditionRefusee[];
-  };
   phaseSuspendue?: EtatBoucle['phase'];
   empreinte?: EmpreinteEnvironnement;
   resultatGate?: ResultatGate;
-  constats?: string[];
   tests?: { tete: string; commits: string[]; fichiers: string[]; points: string[] };
   findings?: string;
   chronologie?: ChronologieBoucle;
@@ -221,6 +227,7 @@ const executerFichier = promisify(execFile);
 function attendPreparation(etat: EtatBoucle) {
   const sousEtat = etat.etapes.at(-1)?.sousEtat;
   return (
+    etat.phase === 'attente_decouverte' ||
     etat.phase === 'attente_go' ||
     etat.phase === 'escalade' ||
     (etat.phase === 'merge_en_cours' && (sousEtat === 'ci' || sousEtat === 'attente'))
@@ -264,6 +271,7 @@ function passageValide(donnees: Omit<AidPassage, 'id' | 'schema' | 'aid'> & { ai
 }
 
 const ACTIONS_ETAPE = {
+  decouverte: 'aid.decouverte.rendre',
   plan: 'aid.plan.rendre',
   acceptation: 'aid.acceptation.livrer',
   dev: 'aid.dev.livrer',
@@ -315,6 +323,8 @@ export class ServiceBoucle {
     private readonly deps: {
       db: Db;
       memory: MemoryService;
+      index?: StructuralIndex;
+      hotesPrives?: string[];
       porte?: Porte;
       evenements?: EventStore;
       agents: Agents;
@@ -345,6 +355,10 @@ export class ServiceBoucle {
     this.deps.evenements = evenements;
   }
 
+  brancherIndex(index: StructuralIndex) {
+    this.deps.index = index;
+  }
+
   private avecVerrou<T>(sujetId: string, action: () => Promise<T>): Promise<T> {
     const suite = (this.verrous.get(sujetId) ?? Promise.resolve())
       .catch(() => {})
@@ -357,7 +371,9 @@ export class ServiceBoucle {
 
   private sujet(id: string): Sujet {
     const sujet = this.deps.db
-      .prepare('SELECT id, slug, worktree, state, base, branch, pr_number FROM topics WHERE id = ?')
+      .prepare(
+        'SELECT id, slug, title, worktree, state, base, branch, pr_number FROM topics WHERE id = ?',
+      )
       .get(id) as Sujet | undefined;
     if (!sujet) throw new AidHttpError(404, 'Sujet inconnu');
     return sujet;
@@ -386,7 +402,11 @@ export class ServiceBoucle {
   private actualiserChronologie(boucle: Boucle, maintenant: number, monotone: number) {
     const { etat } = boucle;
     const chronologie = (etat.chronologie ??= { attentes: [] });
-    if (etat.phase === 'attente_go' || etat.phase === 'escalade') {
+    if (
+      etat.phase === 'attente_decouverte' ||
+      etat.phase === 'attente_go' ||
+      etat.phase === 'escalade'
+    ) {
       chronologie.attenteDepuis ??= maintenant;
     } else if (chronologie.attenteDepuis !== undefined) {
       chronologie.attentes.push([chronologie.attenteDepuis, maintenant]);
@@ -475,6 +495,14 @@ export class ServiceBoucle {
     return resultat.stdout;
   }
 
+  // Les fichiers modifiés ou non suivis du worktree, nommés dans les constats d'une escalade.
+  private async fichiersNonPropres(sujet: Sujet): Promise<string[]> {
+    const statut = await this.git(sujet, 'status', '--porcelain', '--untracked-files=all');
+    const lignes = statut.split('\n').filter((ligne) => ligne.trim());
+    const premiers = lignes.slice(0, 10).map((ligne) => `Worktree non propre : ${ligne.trim()}`);
+    return lignes.length > 10 ? [...premiers, `(+${lignes.length - 10} autres)`] : premiers;
+  }
+
   private async manifeste(sujet: Sujet, tete: string) {
     return (parse(await this.git(sujet, 'show', '--end-of-options', `${tete}:agent.yml`)) ??
       {}) as {
@@ -541,6 +569,10 @@ export class ServiceBoucle {
     }
     const courante = etat?.etapes.at(-1);
     const plan = etat?.phase === 'attente_go' ? this.page(etat, sujet, 'plan') : etat?.plan;
+    const decouverte =
+      etat?.phase === 'attente_decouverte'
+        ? this.page(etat, sujet, 'decouverte')
+        : etat?.decouverte;
     const escalade = etat?.escalade;
     const typeCourant = etat?.phase === 'merge_en_cours' ? 'merge' : etat?.phase;
     // Les projections antérieures au merge sur preuves peuvent omettre le mode.
@@ -559,7 +591,26 @@ export class ServiceBoucle {
       ...(courante?.type === 'merge' && { conditions: conditionsPubliques(courante) }),
       ...(etat?.ecart && { ecart: etat.ecart }),
       ...(etat?.shaMerge && { shaMerge: etat.shaMerge }),
+      ...(etat?.dossier && { dossier: etat.dossier }),
+      ...(etat?.demande && {
+        demande: etat.demande,
+        empreinteDemande: etat.empreinteDemande,
+      }),
+      ...(decouverte !== undefined && { decouverte: textePublic(decouverte) }),
+      ...(etat?.empreinteDemandeAuGo && { empreinteDemandeAuGo: etat.empreinteDemandeAuGo }),
+      ...(etat?.empreinteReponsesDecouverteAuGo && {
+        empreinteReponsesDecouverteAuGo: etat.empreinteReponsesDecouverteAuGo,
+      }),
       plan: plan === undefined ? null : textePublic(plan),
+      ...(etat?.planStructure && { planStructure: etat.planStructure }),
+      ...(etat?.rangDepart !== undefined && { rangDepart: etat.rangDepart }),
+      ...(etat?.resultatGate?.echafaudages && {
+        resultatGate: {
+          issue: etat.resultatGate.issue,
+          echafaudages: etat.resultatGate.echafaudages,
+        },
+      }),
+      ...(etat?.dossiersCrees && { dossiersCrees: etat.dossiersCrees }),
       ...(etat?.brouillonInitial && { brouillonInitial: textePublic(etat.brouillonInitial.texte) }),
       escalade: escalade
         ? {
@@ -971,7 +1022,7 @@ export class ServiceBoucle {
     });
   }
 
-  lancer(sujetId: string) {
+  lancer(sujetId: string, demande?: string) {
     const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
       const sujet = this.sujet(sujetId);
@@ -1011,12 +1062,28 @@ export class ServiceBoucle {
       }
       const { reglages, livraisonRepli } = await this.reglages(sujet, tete);
       const manifeste = await this.manifeste(sujet, tete);
+      const { dossier } = await assemblerDossier(
+        {
+          titre: sujet.title,
+          demande,
+          namespace: manifeste.project?.namespace ?? 'aid',
+          racine: sujet.worktree,
+          tete,
+        },
+        {
+          memoire: this.deps.memory,
+          index: this.deps.index,
+          maintenant: this.maintenant,
+          hotesPrives: this.deps.hotesPrives,
+        },
+      );
       const debut = this.maintenant();
+      const phase = demande ? 'decouverte' : 'plan';
       const boucle: Boucle = {
         id: randomUUID(),
         sujetId,
         etat: {
-          phase: 'plan',
+          phase,
           changements: [],
           revueFournisseurUnique: false,
           reglages,
@@ -1027,13 +1094,19 @@ export class ServiceBoucle {
           redevs: 0,
           tete,
           empreintePlan: null,
+          formatPlan: FORMAT_PLAN,
+          dossier,
+          ...(demande && {
+            demande,
+            empreinteDemande: createHash('sha256').update(demande).digest('hex'),
+          }),
           metadonneesGit,
           gate: null,
           revue: null,
           namespace: manifeste.project?.namespace ?? 'aid',
           etapes: [
             {
-              type: 'plan',
+              type: phase,
               echelle: null,
               echecsFond: 0,
               echecsEnvironnement: 0,
@@ -1043,7 +1116,7 @@ export class ServiceBoucle {
               echeance: debut + reglages.delais.plan * 60_000,
               issue: null,
               teteDepart: tete,
-              mesures: collecter(() => mesuresVides('plan')),
+              mesures: collecter(() => mesuresVides(phase)),
             },
           ],
         },
@@ -1073,7 +1146,33 @@ export class ServiceBoucle {
         };
       }
       depotBoucle.creer(this.deps.db, boucle);
-      await this.conduire(boucle, sujet, { type: 'lancer_etape', etape: 'plan' });
+      await this.conduire(boucle, sujet, { type: 'lancer_etape', etape: phase });
+    });
+  }
+
+  validerDecouverte(sujetId: string) {
+    return this.avecVerrou(sujetId, async () => {
+      const boucle = this.exiger(sujetId, 'attente_decouverte');
+      const sujet = this.sujet(sujetId);
+      const { etat } = boucle;
+      const teteDecouverte = etat.etapes.at(-1)?.teteDepart ?? etat.tete;
+      if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== teteDecouverte)
+        throw new AidHttpError(409, 'tete_changee');
+
+      const texte = this.page(etat, sujet, 'decouverte') ?? '';
+      const resultat = await this.verifierPageDecouverte(etat, sujet, teteDecouverte, texte);
+      const changements = await this.verifierDepot(boucle, sujet);
+      if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== teteDecouverte)
+        throw new AidHttpError(409, 'tete_changee');
+      if (changements.length) throw new AidHttpError(409, 'scope', { problemes: changements });
+      if (resultat.problemes)
+        throw new AidHttpError(409, 'decouverte_invalide', { problemes: resultat.problemes });
+      if (resultat.questions.length)
+        throw new AidHttpError(409, 'questions_ouvertes', { problemes: resultat.questions });
+
+      this.gelerDecouverte(etat, teteDecouverte, texte);
+      etat.interventions = (etat.interventions ?? 0) + 1;
+      await this.appliquer(boucle, sujet, { type: 'decouverte_validee' });
     });
   }
 
@@ -1091,18 +1190,36 @@ export class ServiceBoucle {
         throw new AidHttpError(409, 'Les réglages git ont changé avant le GO');
       }
       const tete = await this.git(sujet, 'rev-parse', 'HEAD');
-      if (tete !== (boucle.etat.go ?? boucle.etat.etapes[0]?.teteDepart ?? boucle.etat.tete)) {
+      const { teteDecouverte } = boucle.etat;
+      if (
+        (teteDecouverte !== undefined && tete !== teteDecouverte) ||
+        tete !== (boucle.etat.go ?? boucle.etat.etapes[0]?.teteDepart ?? boucle.etat.tete)
+      ) {
         await this.escalader(boucle, 'scope', ['La tête a changé avant le GO']);
         throw new AidHttpError(409, 'La tête a changé avant le GO');
       }
       const metadonneesGit =
         boucle.etat.metadonneesGit ?? (await empreinteMetadonnees(sujet.worktree));
-      const empreinteGo = await empreinteDepot(sujet.worktree, tete);
       const { reglages, livraisonRepli } = await this.reglages(sujet, tete);
       const manifeste = reglages.phases.includes('acceptation')
         ? await this.manifeste(sujet, tete)
         : undefined;
-      const perimetre = lirePerimetre(page.body);
+      const structure =
+        boucle.etat.formatPlan === FORMAT_PLAN
+          ? await this.verifierPagePlan(sujet, tete, page.body)
+          : undefined;
+      if (structure?.problemes)
+        throw new AidHttpError(409, 'plan_infaisable', { problemes: structure.problemes });
+      const effort = (['fort', 'standard', 'leger'] as const).find((effort) =>
+        structure?.pas.some((pas) => pas.effort === effort),
+      );
+      const rangDepart = structure
+        ? Math.min(reglages.echelle.length, effort ? reglages.effortRang[effort] : 1)
+        : undefined;
+      const empreinteGo = await empreinteDepot(sujet.worktree, tete, structure?.pas);
+      const perimetre = structure
+        ? { ok: true as const, motifs: structure.motifs }
+        : lirePerimetre(page.body);
       if (reglages.livraison === 'preuves' && !perimetre.ok) {
         Object.assign(boucle.etat, { livraison: reglages.livraison, livraisonRepli });
         boucle.etat.plan = page.body;
@@ -1130,7 +1247,17 @@ export class ServiceBoucle {
         tete,
         plan: page.body,
         empreintePlan: empreintePlan(page),
+        ...(boucle.etat.empreinteDemande && {
+          empreinteDemandeAuGo: boucle.etat.empreinteDemande,
+        }),
+        ...(boucle.etat.reponsesDecouverte?.length && {
+          empreinteReponsesDecouverteAuGo: createHash('sha256')
+            .update(JSON.stringify(boucle.etat.reponsesDecouverte))
+            .digest('hex'),
+        }),
         perimetre: perimetre.ok ? perimetre.motifs : undefined,
+        rangDepart,
+        ...(structure && { planStructure: structure.pas, dossiersCrees: structure.dossiersCrees }),
         acceptation: reglages.phases.includes('acceptation'),
         redevCap: reglages.redevCap,
         interventions: (boucle.etat.interventions ?? 0) + 1,
@@ -1140,15 +1267,36 @@ export class ServiceBoucle {
     });
   }
 
-  repondre(sujetId: string, reponse: string) {
+  preparerReponse(sujetId: string, reponse: unknown): string {
+    const raison = this.chercher(sujetId)?.etat.escalade?.raison;
+    return raison === 'questions_decouverte'
+      ? verifierDemande(reponse)
+      : verifierReponseAgent(reponse);
+  }
+
+  repondre(sujetId: string, reponse: unknown) {
     const reception = performance.now();
     return this.avecVerrou(sujetId, async () => {
       const boucle = this.exiger(sujetId, 'escalade');
+      if (boucle.etat.escalade?.raison === 'questions_decouverte') {
+        const texte = verifierDemande(reponse);
+        await this.preempterPreparation(reception);
+        (boucle.etat.reponsesDecouverte ??= []).push({
+          questions: boucle.etat.constats ?? [],
+          reponse: texte,
+        });
+        delete boucle.etat.escalade;
+        delete boucle.etat.constats;
+        boucle.etat.interventions = (boucle.etat.interventions ?? 0) + 1;
+        await this.appliquer(boucle, this.sujet(sujetId), { type: 'decouverte_repondue' });
+        return;
+      }
+      const texte = verifierReponseAgent(reponse);
       const etape = boucle.etat.etapes.at(-1);
-      if (!reponse.trim() || !etape?.agentId || !boucle.etat.phaseSuspendue)
+      if (!etape?.agentId || !boucle.etat.phaseSuspendue)
         throw new AidHttpError(409, 'Aucune question en attente');
       await this.preempterPreparation(reception);
-      await this.deps.agents.ecrire(etape.agentId, reponse);
+      await this.deps.agents.ecrire(etape.agentId, texte);
       boucle.etat.phase = boucle.etat.phaseSuspendue;
       delete boucle.etat.phaseSuspendue;
       delete boucle.etat.escalade;
@@ -1202,7 +1350,7 @@ export class ServiceBoucle {
       ? `${type}-handoff`
       : type === 'revue'
         ? 'review'
-        : type === 'plan'
+        : type === 'plan' || type === 'decouverte'
           ? type
           : undefined;
     const page =
@@ -1348,12 +1496,16 @@ export class ServiceBoucle {
     const etape = etat.etapes.at(-1)!;
     const go = etat.go ?? etat.tete;
     const reglages = etat.reglages ?? (await lireReglagesBoucle(sujet.worktree, go));
+    const pasCode = etat.planStructure?.filter((pas) => pas.type === 'code');
     const revue =
       etape.type === 'revue'
         ? {
             namespace: etat.namespace ?? 'aid',
             tete: etat.tete,
-            points: etat.tests?.points ?? [],
+            points:
+              reglages.phases.includes('acceptation') && pasCode
+                ? pasCode.map(({ id }) => id)
+                : (etat.tests?.points ?? []),
             fichiers: (
               await this.git(
                 sujet,
@@ -1386,6 +1538,7 @@ export class ServiceBoucle {
           : etape.type === 'triage'
             ? [passage('revue')]
             : [];
+    const cadrage = etape.type === 'plan' || etape.type === 'decouverte';
     return {
       depot: sujet.worktree,
       slug: sujet.slug,
@@ -1396,9 +1549,14 @@ export class ServiceBoucle {
       revue,
       message: {
         plan: etat.plan ?? '',
+        pasCode,
         brouillon: etat.brouillonInitial,
         empreintePlan: etat.empreintePlan ?? '',
-        sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug },
+        sujet: { namespace: etat.namespace ?? 'aid', slug: sujet.slug, titre: sujet.title },
+        demande: cadrage ? etat.demande : undefined,
+        decouverte: etape.type === 'plan' ? etat.decouverte : undefined,
+        reponsesDecouverte: etape.type === 'decouverte' ? etat.reponsesDecouverte : undefined,
+        dossier: cadrage && etat.dossier ? JSON.stringify(etat.dossier) : undefined,
         commitTests: etat.tests?.commits.join(', '),
         findings: etat.findings,
         passages: passages.filter((passage) => passage !== undefined),
@@ -1410,6 +1568,7 @@ export class ServiceBoucle {
       gate: {
         go,
         tete: etat.tete,
+        planStructure: etat.planStructure,
         reglagesGeles: true,
         signal: this.gates.get(sujet.id)?.controle.signal,
         acceptation: etat.optionsAcceptation,
@@ -1516,7 +1675,7 @@ export class ServiceBoucle {
       if (action.type === 'escalader') {
         if (action.raison === 'ambiguity' && ancienAgent)
           await this.deps.agents.arreter(ancienAgent);
-        await this.escalader(boucle, action.raison, undefined, action.conditions);
+        await this.escalader(boucle, action.raison, action.constats, action.conditions);
         return;
       }
       if (action.type === 'lancer_gate') {
@@ -1527,8 +1686,10 @@ export class ServiceBoucle {
       let fournisseur: GenreAgent | undefined;
       if (action.type === 'lancer_etape' || action.type === 'lancer_gate') {
         const type = action.type === 'lancer_gate' ? 'gate' : action.etape;
-        etape.echeance = etape.debut + contexte.reglages.delais[type] * 60_000;
+        etape.echeance =
+          etape.debut + contexte.reglages.delais[type === 'decouverte' ? 'plan' : type] * 60_000;
         if (action.type === 'lancer_etape') {
+          if (action.etape === 'plan') boucle.etat.erreursPlan = 0;
           if (boucle.etat.fournisseursAuGo?.some((genre) => !this.agentDisponible(genre)))
             return await this.escalader(boucle, 'fournisseur_absent');
           if (etape.fournisseurReport) {
@@ -1545,7 +1706,7 @@ export class ServiceBoucle {
               contexte.reglages.echelle ?? [
                 { fournisseur: contexte.reglages.genres[action.etape] },
               ],
-              action.rangMinimal ?? etape.echelle?.rang ?? 1,
+              action.rangMinimal ?? etape.echelle?.rang ?? boucle.etat.rangDepart ?? 1,
               action.memeEchelon,
             );
             if (!choix) {
@@ -1564,9 +1725,13 @@ export class ServiceBoucle {
             action.etape === 'dev' || action.etape === 'acceptation'
               ? `${action.etape}-handoff`
               : 'plan';
-          if (action.etape !== 'revue')
+          if (action.etape !== 'revue' && action.etape !== 'decouverte')
             boucle.etat.revisionAttendue = this.pageMemoire(boucle.etat, sujet, page)?.revision;
-          if (action.etape === 'plan' || action.etape === 'acceptation') {
+          if (
+            action.etape === 'plan' ||
+            action.etape === 'acceptation' ||
+            action.etape === 'decouverte'
+          ) {
             const empreinte = await empreinteEnvironnement(homedir(), undefined, {
               worktree: sujet.worktree,
             });
@@ -1578,6 +1743,7 @@ export class ServiceBoucle {
         this.sauver(boucle);
       }
 
+      let controlerMetadonnees: Awaited<ReturnType<typeof preparerControleMetadonnees>> | undefined;
       await executer(action, contexte, {
         ...this.lectures(boucle, sujet),
         lancer: (options) => {
@@ -1649,7 +1815,18 @@ export class ServiceBoucle {
             return this.deps.isolationGate?.(sujet.id, dev?.agentId ?? boucle.id);
           },
           lireEmpreinte: async () => boucle.etat.empreinte,
-          verifierDepot: () => this.verifierDepot(boucle, sujet),
+          verifierMetadonnees: async () => {
+            if (!controlerMetadonnees) throw new Error('relevé des métadonnées absent');
+            return controlerMetadonnees();
+          },
+          verifierDepot: async () => {
+            const changements = await controlerMetadonnees?.();
+            if (changements?.length) return changements;
+            const ecarts = await this.verifierDepot(boucle, sujet);
+            if (!ecarts.length)
+              controlerMetadonnees ??= await preparerControleMetadonnees(sujet.worktree);
+            return ecarts;
+          },
           consignerEmpreinte: async (empreinte) => {
             boucle.etat.empreinte = empreinte;
             this.sauver(boucle);
@@ -1720,7 +1897,10 @@ export class ServiceBoucle {
     const changements = await this.verifierMetadonnees(boucle, sujet);
     const { go, empreinteGo } = boucle.etat;
     if (changements.length || !go || !empreinteGo) return changements;
-    return comparerEmpreintes(empreinteGo, await empreinteDepot(sujet.worktree, go));
+    return comparerEmpreintes(
+      empreinteGo,
+      await empreinteDepot(sujet.worktree, go, boucle.etat.planStructure),
+    );
   }
 
   private async planChange(boucle: Boucle, sujet: Sujet) {
@@ -1886,6 +2066,12 @@ export class ServiceBoucle {
             sortieTardive,
           });
         } else if (evenement.type === 'needs_input') {
+          if (etape.type === 'decouverte') {
+            await this.escalader(boucle, 'decouverte_invalide', [
+              'Les questions doivent figurer dans le bloc aid-decouverte de la réponse finale.',
+            ]);
+            return;
+          }
           if (boucle.etat.phase === 'escalade') return;
           boucle.etat.phaseSuspendue = boucle.etat.phase;
           boucle.etat.phase = 'escalade';
@@ -1903,6 +2089,12 @@ export class ServiceBoucle {
           });
           this.sauver(boucle);
         } else if (boucle.etat.phase !== 'escalade') {
+          if (
+            etape.type === 'plan' &&
+            boucle.etat.formatPlan === FORMAT_PLAN &&
+            evenement.ok === false
+          )
+            return this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
           await this.terminer(
             boucle,
             sujet,
@@ -1920,10 +2112,10 @@ export class ServiceBoucle {
   private async enregistrerReponse(
     boucle: Boucle,
     sujet: Sujet,
-    type: 'plan' | 'revue',
+    type: 'plan' | 'revue' | 'decouverte',
     texte: string,
   ) {
-    const role = type === 'plan' ? 'plan' : 'review';
+    const role = type === 'revue' ? 'review' : type;
     const precedente = this.pageMemoire(boucle.etat, sujet, role);
     return this.deps.memory.put(
       `${boucle.etat.namespace ?? 'aid'}/${role}/${sujet.slug}`,
@@ -1933,12 +2125,169 @@ export class ServiceBoucle {
     );
   }
 
+  private async verifierPageDecouverte(
+    etat: EtatService,
+    sujet: Sujet,
+    tete: string,
+    texte: string,
+  ) {
+    const index = etat.dossier?.sources.index.etat === 'pret' ? this.deps.index : undefined;
+    const resultat =
+      Buffer.byteLength(texte) > TAILLE_MAX_REPONSE_BOUCLE
+        ? { problemes: ['Page de découverte trop longue.'] }
+        : await verifierDecouverte(
+            texte,
+            {
+              chemin: async (ref) => {
+                const entrees = await this.git(
+                  sujet,
+                  '--literal-pathspecs',
+                  'ls-tree',
+                  '-z',
+                  '--full-tree',
+                  tete,
+                  '--',
+                  ref,
+                );
+                return entrees
+                  .split('\0')
+                  .some((entree) => entree.slice(entree.indexOf('\t') + 1) === ref);
+              },
+              page: (ref) => {
+                const page = this.deps.memory.get(ref);
+                if (!page || page.closed) return 'absente';
+                return page.frontmatter.statut === 'candidat' ? 'candidate' : 'presente';
+              },
+              symbole: async (ref) =>
+                !index ||
+                (await index.symbols(sujet.worktree, ref)).some(({ name }) => name === ref),
+            },
+            this.deps.hotesPrives,
+          );
+    return resultat;
+  }
+
+  private gelerDecouverte(etat: EtatService, tete: string, texte: string) {
+    etat.decouverte = texte;
+    etat.empreinteDecouverte = createHash('sha256').update(texte).digest('hex');
+    etat.teteDecouverte = tete;
+  }
+
+  private async terminerDecouverte(boucle: Boucle, sujet: Sujet, etape: Tentative, texte: string) {
+    const { etat } = boucle;
+    const tete = etape.teteDepart ?? etat.tete;
+    const resultat = await this.verifierPageDecouverte(etat, sujet, tete, texte);
+    const changements = await this.verifierDepot(boucle, sujet);
+    if ((await this.git(sujet, 'rev-parse', 'HEAD')) !== tete)
+      changements.push('La tête a changé pendant la découverte');
+    if (changements.length) return this.escalader(boucle, 'scope', changements);
+    if (resultat.problemes) {
+      etat.erreursDecouverte = (etat.erreursDecouverte ?? 0) + 1;
+      if (etat.erreursDecouverte >= 3 || !etape.agentId)
+        return this.escalader(boucle, 'decouverte_invalide', resultat.problemes);
+      this.sauver(boucle);
+      await this.deps.agents.ecrire(
+        etape.agentId,
+        ['Ta page de découverte est refusée :', ...resultat.problemes].join('\n'),
+      );
+      return;
+    }
+    await this.enregistrerReponse(boucle, sujet, 'decouverte', texte);
+    etat.decouverte = texte;
+    if (resultat.questions.length) {
+      const raison =
+        (etat.reponsesDecouverte?.length ?? 0) >= 3
+          ? 'decouverte_sans_issue'
+          : 'questions_decouverte';
+      return this.escalader(boucle, raison, resultat.questions);
+    }
+    if (etape.agentId) await this.deps.agents.arreter(etape.agentId);
+    if (etat.reglages?.arretDecouverte !== false) {
+      await this.appliquer(boucle, sujet, { type: 'decouverte_a_valider' });
+      return;
+    }
+    this.gelerDecouverte(etat, tete, texte);
+    await this.appliquer(boucle, sujet, { type: 'decouverte_terminee' });
+  }
+
+  private async verifierPagePlan(sujet: Sujet, tete: string, texte: string): Promise<ResultatPlan> {
+    return Buffer.byteLength(texte) > TAILLE_MAX_REPONSE_BOUCLE
+      ? { problemes: ['Page de plan trop longue.'] }
+      : verifierPlan(texte, sujet.worktree, tete, this.deps.hotesPrives);
+  }
+
+  private async terminerPlanStructure(
+    boucle: Boucle,
+    sujet: Sujet,
+    etape: Tentative,
+    texteFinal?: string | null,
+  ) {
+    const { etat } = boucle;
+    const tete = await this.git(sujet, 'rev-parse', 'HEAD');
+    const changements = await this.verifierDepot(boucle, sujet);
+    if (tete !== (etape.teteDepart ?? etat.tete))
+      changements.push('La tête a changé pendant le plan');
+    if (etat.empreinte)
+      changements.push(
+        ...comparerEmpreintes(
+          etat.empreinte,
+          await empreinteEnvironnement(homedir(), undefined, { worktree: sujet.worktree }),
+        ),
+      );
+    if (changements.length) return this.escalader(boucle, 'scope', changements);
+    if (texteFinal === null || Buffer.byteLength(texteFinal ?? '') > TAILLE_MAX_REPONSE_BOUCLE)
+      return this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
+
+    const precedente = this.pageMemoire(etat, sujet, 'plan');
+    if (texteFinal === undefined && (!precedente?.body.trim() || precedente.closed))
+      return this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
+    const texte = texteFinal?.trim()
+      ? texteFinal
+      : texteFinal === undefined && !precedente?.closed
+        ? (precedente?.body ?? '')
+        : '';
+    let resultat: ResultatPlan;
+    try {
+      resultat = await this.verifierPagePlan(sujet, tete, texte);
+    } catch (erreur) {
+      if (!(erreur instanceof ManifesteGelInvalide)) throw erreur;
+      return this.escalader(boucle, 'manifeste_invalide', [erreur.message]);
+    }
+    if (resultat.problemes) {
+      consignerRefusPlan(etat, resultat.problemes, this.deps.hotesPrives);
+      etat.erreursPlan = (etat.erreursPlan ?? 0) + 1;
+      if (etat.erreursPlan >= 3 || !etape.agentId)
+        return this.escalader(boucle, 'plan_infaisable', resultat.problemes);
+      this.sauver(boucle);
+      await this.deps.agents.ecrire(
+        etape.agentId,
+        ['Ton plan est refusé :', ...resultat.problemes].join('\n'),
+      );
+      return;
+    }
+    if (etape.agentId) await this.deps.agents.arreter(etape.agentId);
+    const sale = await this.fichiersNonPropres(sujet);
+    if (sale.length) return this.escalader(boucle, 'scope', sale);
+    if (texteFinal?.trim()) await this.enregistrerReponse(boucle, sujet, 'plan', texte);
+    etat.plan = texte;
+    etat.planStructure = resultat.pas;
+    etat.dossiersCrees = resultat.dossiersCrees;
+    await this.appliquer(boucle, sujet, {
+      type: 'plan_termine',
+      empreinte: empreintePlan(this.pageMemoire(etat, sujet, 'plan')),
+    });
+  }
+
   private async terminer(
     boucle: Boucle,
     sujet: Sujet,
     etape: EtatBoucle['etapes'][number],
     texteFinal?: string | null,
   ) {
+    if (etape.type === 'decouverte')
+      return this.terminerDecouverte(boucle, sujet, etape, texteFinal ?? '');
+    if (etape.type === 'plan' && boucle.etat.formatPlan === FORMAT_PLAN)
+      return this.terminerPlanStructure(boucle, sujet, etape, texteFinal);
     const lectureSeule = etape.type === 'plan' || etape.type === 'revue';
     const refus =
       lectureSeule &&
@@ -1961,7 +2310,44 @@ export class ServiceBoucle {
       etape.type === 'revue'
         ? revue?.ok === true
         : !refus && (await artefactPresent(etape.type, contexte, lectures, handoff));
-    if (artefact && etape.agentId) await this.deps.agents.arreter(etape.agentId);
+    const pasCode = contexte.message.pasCode;
+    const constats = [];
+    const pasSansTest: string[] = [];
+    if (etape.type === 'acceptation' && handoff?.outcome === 'pass' && pasCode) {
+      const { base, chemins } = contexte.gate.acceptation!;
+      const { points } = await verifierAcceptation({
+        depot: sujet.worktree,
+        base,
+        chemins,
+        lireGit: gitBoucle,
+      });
+      const fichiersHead = await lireFichiersArbre(sujet.worktree, 'HEAD', gitBoucle);
+      const attendus = new Set(pasCode.map(({ id }) => id));
+      const marques = new Map(Object.entries(points));
+      const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
+      const manquants = [...attendus].filter((id) => !marques.has(id));
+      const inconnus = [...marques.keys()].filter((id) => !attendus.has(id));
+      if (manquants.length) {
+        pasSansTest.push(...manquants);
+        constats.push(`Points manquants : ${manquants.join(', ')}`);
+      }
+      for (const id of attendus) {
+        const point = marques.get(id);
+        if (
+          point &&
+          !point.fichiers.some(
+            (fichier) =>
+              fichiersHead.has(fichier) && prefixes.some((prefixe) => fichier.startsWith(prefixe)),
+          )
+        ) {
+          pasSansTest.push(id);
+          constats.push(`Point ${id} sans fichier de test`);
+        }
+      }
+      if (inconnus.length) constats.push(`Points inconnus : ${JSON.stringify(inconnus)}`);
+    }
+    if (artefact && !constats.length && etape.agentId)
+      await this.deps.agents.arreter(etape.agentId);
     if (await this.planChange(boucle, sujet)) return;
     const tete = await this.git(sujet, 'rev-parse', 'HEAD');
     if (handoff?.outcome === 'pass' && tete === contexte.teteDepart) artefact = false;
@@ -1996,7 +2382,12 @@ export class ServiceBoucle {
             await empreinteEnvironnement(homedir(), undefined, { worktree: sujet.worktree }),
           )
         : [];
-      const interdits = await entreesGelees(sujet.worktree, go ?? contexte.teteDepart, tete);
+      const interdits = await entreesGelees(
+        sujet.worktree,
+        go ?? contexte.teteDepart,
+        tete,
+        boucle.etat.planStructure,
+      );
       if (changements.length || interdits.length) {
         await this.escalader(boucle, 'scope', [
           ...changements,
@@ -2013,12 +2404,23 @@ export class ServiceBoucle {
       await this.appliquer(boucle, sujet, { type: 'tests_modifies', tete, refus: refusDev });
       return;
     }
-    if (!artefact && !etape.relance) {
-      await this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
+    if (artefact || constats.length) {
+      const sale = await this.fichiersNonPropres(sujet);
+      if (sale.length) {
+        await this.escalader(boucle, 'scope', sale);
+        return;
+      }
+    }
+    if (constats.length) {
+      if (pasSansTest.length)
+        boucle.etat.acceptationIncomplete = [
+          ...new Set([...(boucle.etat.acceptationIncomplete ?? []), ...pasSansTest]),
+        ];
+      await this.appliquer(boucle, sujet, { type: 'acceptation_incomplete', constats });
       return;
     }
-    if (artefact && (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))) {
-      await this.escalader(boucle, 'scope');
+    if (!artefact && !etape.relance) {
+      await this.appliquer(boucle, sujet, { type: 'artefact_manquant' });
       return;
     }
     if (handoff && etape.acteur) {
@@ -2296,7 +2698,7 @@ export class ServiceBoucle {
             )
           : null,
         lire(async () => ({
-          fichiersBloquants: (await releverDiff(depot, go, tete)).entrees.map(
+          fichiersBloquants: (await releverDiff(depot, go, tete, etat.planStructure)).entrees.map(
             ({ fichier }) => fichier,
           ),
           environnementIntact:
@@ -2323,6 +2725,8 @@ export class ServiceBoucle {
         diff !== null && etat.perimetre
           ? couvrirDiff(diff, etat.perimetre, optionsAcceptation?.chemins ?? [])
           : null;
+      if (etat.formatPlan === FORMAT_PLAN && horsPerimetre !== null)
+        etat.horsPerimetre = horsPerimetre;
       const faits: FaitsMerge = {
         tete,
         livraison:
@@ -2522,7 +2926,12 @@ export class ServiceBoucle {
               await this.piloterMerge(boucle, this.sujet(id));
               return;
             }
-            if (!boucle || terminal(boucle.etat.phase) || boucle.etat.phase === 'attente_go')
+            if (
+              !boucle ||
+              terminal(boucle.etat.phase) ||
+              boucle.etat.phase === 'attente_go' ||
+              boucle.etat.phase === 'attente_decouverte'
+            )
               return;
             const sujet = this.sujet(id);
             if (await this.planChange(boucle, sujet)) return;

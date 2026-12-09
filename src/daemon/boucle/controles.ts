@@ -16,6 +16,7 @@ import {
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { configGitGlobale, gitBoucle } from './git.js';
+import type { PasPlan } from './plan-structure.js';
 
 export function gitSujet(depot: string, args: string[]) {
   return gitBoucle(depot, args).then(
@@ -30,10 +31,12 @@ async function lireGit(depot: string, args: string[]): Promise<string> {
   return resultat.stdout;
 }
 
-async function lireBlob(depot: string, commit: string, fichier: string) {
+async function lireBlob(depot: string, commit: string, fichier: string, brut = false) {
   const objet = `${commit}:${fichier}`;
   const existe = await gitSujet(depot, ['cat-file', '-e', '--end-of-options', objet]);
-  return existe.ok ? lireGit(depot, ['show', '--end-of-options', objet]) : undefined;
+  return existe.ok
+    ? (brut ? gitBoucle : lireGit)(depot, ['cat-file', 'blob', '--end-of-options', objet])
+    : undefined;
 }
 
 type Scripts = Record<string, string | undefined>;
@@ -41,10 +44,10 @@ type Scripts = Record<string, string | undefined>;
 function scripts(contenu: string | undefined): Scripts {
   return contenu === undefined
     ? {}
-    : ((JSON.parse(contenu) as { scripts?: Scripts }).scripts ?? {});
+    : ((JSON.parse(contenu) as { scripts?: Scripts } | null)?.scripts ?? {});
 }
 
-function scriptsDuGate(commande: string, avant: Scripts): Set<string> {
+function scriptsDuGate(commande: string, avant: Record<string, unknown>): Set<string> {
   const noms = new Set<string>();
   function relever(texte: string) {
     const appels = texte.matchAll(
@@ -59,7 +62,8 @@ function scriptsDuGate(commande: string, avant: Scripts): Set<string> {
       for (const cle of [nom, `pre${nom}`, `post${nom}`]) {
         if (noms.has(cle)) continue;
         noms.add(cle);
-        if (Object.hasOwn(avant, cle) && avant[cle]) relever(avant[cle]);
+        const texte = Object.getOwnPropertyDescriptor(avant, cle)?.value as unknown;
+        if (typeof texte === 'string') relever(texte);
       }
     }
   }
@@ -67,26 +71,102 @@ function scriptsDuGate(commande: string, avant: Scripts): Set<string> {
   return noms;
 }
 
-function fichiersNommes(commande: string): string[] {
+export const commandeNpm = /^npm[ \t]+run[ \t]+([\w:][\w:.-]*)$/;
+
+export function cleNpmrcInterdite(contenu: string | undefined) {
+  return contenu?.match(
+    /^\s*['"]?(?:npm_config_)?(script[-_]shell|node[-_]options|workspaces?)['"]?\s*(?:\[\s*\])?\s*(?==|[;#]|$)/im,
+  )?.[1];
+}
+
+export function installeDependances(commande: string, scriptsRacine: Record<string, unknown>) {
+  return [...scriptsDuGate(commande, scriptsRacine)].some((nom) => {
+    const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
+    return (
+      typeof script === 'string' &&
+      /\bnpm\s+(?:--?\S+\s+)*(?:ci|install|i|clean-install)\b/.test(script)
+    );
+  });
+}
+
+async function lireFichierRegulier(depot: string, chemin: string) {
+  const fichier = join(depot, chemin);
+  const ouvert = await fs
+    .open(fichier, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    .catch((erreur: NodeJS.ErrnoException) => {
+      if (erreur.code !== 'ENOENT') throw erreur;
+    });
+  if (!ouvert) return undefined;
+  try {
+    if (!(await ouvert.stat()).isFile()) throw new Error(`${chemin} doit être un fichier régulier`);
+    return await ouvert.readFile('utf8');
+  } finally {
+    await ouvert.close();
+  }
+}
+
+export async function verifierEchafaudage(
+  depot: string,
+  go: string,
+  tete: string,
+  commande: string,
+  nom: string,
+) {
+  const [paquetGo, paquetTete, paquetLocal, npmrcGo, npmrcTete, npmrcLocal] = await Promise.all([
+    lireBlob(depot, go, 'package.json'),
+    lireBlob(depot, tete, 'package.json'),
+    lireFichierRegulier(depot, 'package.json'),
+    lireBlob(depot, go, '.npmrc', true),
+    lireBlob(depot, tete, '.npmrc', true),
+    lireFichierRegulier(depot, '.npmrc'),
+  ]);
+  if (npmrcTete !== npmrcGo || npmrcLocal !== npmrcTete) return '.npmrc a changé depuis le GO';
+  const cle = cleNpmrcInterdite(npmrcTete);
+  if (cle) return `.npmrc : clé ${cle} interdite`;
+
+  const avant = scripts(paquetGo);
+  const apres = scripts(paquetTete);
+  const local = scripts(paquetLocal);
+  const script = Object.getOwnPropertyDescriptor(avant, nom)?.value as unknown;
+  if (typeof script !== 'string' || !script.trim()) return `script ${nom} absent du GO`;
+  for (const cle of scriptsDuGate(commande, avant)) {
+    const valeur = Object.getOwnPropertyDescriptor(avant, cle)?.value;
+    if (
+      valeur !== Object.getOwnPropertyDescriptor(apres, cle)?.value ||
+      valeur !== Object.getOwnPropertyDescriptor(local, cle)?.value
+    ) {
+      return `script ${cle} modifié depuis le GO`;
+    }
+  }
+  if (installeDependances(commande, avant)) return 'installation de dépendances interdite';
+  return changementRepertoire(commande, avant);
+}
+
+function jetonsCommande(commande: string): string[] {
+  return commande.replace(/['"]/g, '').split(/[\s;&|=<>()`,]+/);
+}
+
+export function changementRepertoire(commande: string, scriptsRacine: Record<string, unknown>) {
+  for (const nom of scriptsDuGate(commande, scriptsRacine)) {
+    const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
+    if (typeof script !== 'string') continue;
+    const jeton = jetonsCommande(script).find((jeton) => jeton === 'cd' || jeton === 'pushd');
+    // Ce refus est un plancher lexical : \cd, env -C, env --chdir=, popd et un cd
+    // dans un fichier sourcé passent. Les montages et le contrôle des métadonnées restent nécessaires.
+    if (jeton)
+      return `script ${nom} : ${jeton} interdit, les chemins relatifs ne seraient pas gelés`;
+  }
+}
+
+function fichiersNommes(commande: string, suivis: ReadonlySet<string>): string[] {
+  const jetons = [...commande.replace(/['"]/g, '').split(/[\s;&|=]+/), ...jetonsCommande(commande)];
+  // Les arguments de -f et --file= sont aussi des jetons.
   const fichiers = new Set(
-    [...commande.matchAll(/(?:^|[\s"';&|])\.\/([^\s"';&|]+)/g)].map(([, chemin]) =>
-      posix.normalize(chemin!),
-    ),
+    jetons.map((jeton) => posix.normalize(jeton)).filter((fichier) => suivis.has(fichier)),
   );
   if (/(?:^|[\s;&|])(?:g?make)(?=\s|$)/.test(commande))
     for (const fichier of ['GNUmakefile', 'makefile', 'Makefile']) fichiers.add(fichier);
-  for (const [, chemin] of commande.matchAll(
-    /(?:^|[\s;&|])(?:(?:ba|z|da)?sh|node|python3?|ruby|perl)\s+['"]?([\w./-]+\.[\w.-]+)/g,
-  ))
-    fichiers.add(posix.normalize(chemin!));
-  for (const [, chemin] of commande.matchAll(/(?:^|\s)(?:-f\s+|--file=)([^\s;&|]+)/g))
-    fichiers.add(posix.normalize(chemin!));
   return [...fichiers];
-}
-
-async function commandeGate(depot: string, go: string): Promise<string> {
-  const manifeste = await lireBlob(depot, go, 'agent.yml');
-  return (parse(manifeste ?? '') as { gates?: { gate?: string } } | null)?.gates?.gate ?? '';
 }
 
 function configurationAgent(fichier: string): boolean {
@@ -117,19 +197,36 @@ function configurationCi(fichier: string): boolean {
   );
 }
 
-async function fichiersGeles(depot: string, go: string, commande: string): Promise<Set<string>> {
-  const scriptsRacine = scripts(await lireBlob(depot, go, 'package.json'));
-  const commandes = [commande];
-  for (const nom of scriptsDuGate(commande, scriptsRacine)) {
-    const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
-    if (typeof script === 'string') commandes.push(script);
+async function fichiersGeles(
+  depot: string,
+  go: string,
+  commande: string,
+  inventaire?: readonly string[],
+  planStructure?: readonly PasPlan[],
+): Promise<Set<string>> {
+  const paquet =
+    !inventaire || inventaire.includes('package.json')
+      ? await lireBlob(depot, go, 'package.json')
+      : undefined;
+  const scriptsRacine = scripts(paquet);
+  const commandes = [
+    commande,
+    ...(planStructure ?? []).flatMap((pas) => (pas.type === 'echafaudage' ? [pas.commande] : [])),
+  ];
+  for (const racine of [...commandes]) {
+    for (const nom of scriptsDuGate(racine, scriptsRacine)) {
+      const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
+      if (typeof script === 'string') commandes.push(script);
+    }
   }
-  const fichiers = new Set(commandes.flatMap(fichiersNommes));
-  const configs = (
-    await lireGit(depot, ['ls-tree', '-r', '--name-only', '-z', '--end-of-options', go])
-  )
-    .split('\0')
-    .filter(configTest);
+  const fichiersSuivis =
+    inventaire ??
+    (await lireGit(depot, ['ls-tree', '-r', '--name-only', '-z', '--end-of-options', go])).split(
+      '\0',
+    );
+  const suivis = new Set(fichiersSuivis);
+  const fichiers = new Set(commandes.flatMap((texte) => fichiersNommes(texte, suivis)));
+  const configs = fichiersSuivis.filter(configTest);
   for (const config of configs) {
     const source = (await lireBlob(depot, go, config)) ?? '';
     for (const [, valeur] of source.matchAll(
@@ -144,12 +241,69 @@ async function fichiersGeles(depot: string, go: string, commande: string): Promi
   return fichiers;
 }
 
+export class ManifesteGelInvalide extends Error {}
+
+export async function lireGelManifeste(depot: string, go: string) {
+  const contenu = await lireBlob(depot, go, 'agent.yml');
+  let manifeste: {
+    gates?: { gate?: string };
+    boucle?: { geles?: unknown };
+  } | null;
+  try {
+    manifeste = parse(contenu ?? '') as typeof manifeste;
+  } catch {
+    throw new ManifesteGelInvalide('agent.yml : YAML invalide');
+  }
+  const commande = manifeste?.gates?.gate ?? '';
+  const motifs: unknown = manifeste?.boucle?.geles === undefined ? [] : manifeste.boucle.geles;
+  if (!Array.isArray(motifs) || !motifs.every((motif) => typeof motif === 'string' && motif.trim()))
+    throw new ManifesteGelInvalide('boucle.geles : liste de globs attendue');
+  return { commande, motifs: motifs as string[] };
+}
+
+export async function contexteGel(
+  depot: string,
+  go: string,
+  inventaire?: readonly string[],
+  planStructure?: readonly PasPlan[],
+  manifeste?: Awaited<ReturnType<typeof lireGelManifeste>>,
+) {
+  const { commande, motifs } = manifeste ?? (await lireGelManifeste(depot, go));
+  return {
+    commande,
+    nommes: await fichiersGeles(depot, go, commande, inventaire, planStructure),
+    motifs,
+  };
+}
+
+export function estGele(
+  fichier: string,
+  { nommes, motifs }: Pick<Awaited<ReturnType<typeof contexteGel>>, 'nommes' | 'motifs'>,
+): boolean {
+  return (
+    configurationAgent(fichier) ||
+    configurationCi(fichier) ||
+    configTest(fichier) ||
+    nommes.has(fichier) ||
+    fichier.startsWith('node_modules/.bin/') ||
+    /^(?:agent\.yml|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.npmrc)$/.test(
+      basename(fichier),
+    ) ||
+    motifs.some((motif) => posix.matchesGlob(fichier, motif))
+  );
+}
+
 interface Constat {
   fichier: string;
   raison: string;
 }
 
-export async function releverDiff(depot: string, go: string, tete: string) {
+export async function releverDiff(
+  depot: string,
+  go: string,
+  tete: string,
+  planStructure?: readonly PasPlan[],
+) {
   if (go === tete && /^[a-f0-9]{40}$/.test(go)) return { entrees: [], alertes: [] };
   const [base, arrivee] = await Promise.all(
     [go, tete].map((revision) =>
@@ -177,25 +331,17 @@ export async function releverDiff(depot: string, go: string, tete: string) {
   const alertes: Constat[] = [];
   if (!fichiers.length) return { entrees, alertes };
 
-  const commande = await commandeGate(depot, base!);
-  const nommes = await fichiersGeles(depot, base!, commande);
+  const contexte = await contexteGel(depot, base!, undefined, planStructure);
   for (const fichier of fichiers) {
     const nom = basename(fichier);
     const segments = fichier.split('/');
-    if (configurationAgent(fichier)) {
-      entrees.push({ fichier, raison: 'Configuration de projet des agents' });
-    } else if (configurationCi(fichier)) {
-      entrees.push({ fichier, raison: 'Configuration de CI' });
-    } else if (
-      nom === 'agent.yml' ||
-      configTest(fichier) ||
-      nommes.has(fichier) ||
-      fichier.startsWith('node_modules/.bin/') ||
-      /^(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.npmrc)$/.test(
-        nom,
-      )
-    ) {
-      entrees.push({ fichier, raison: 'Entrée gelée du gate' });
+    if (estGele(fichier, contexte)) {
+      const raison = configurationAgent(fichier)
+        ? 'Configuration de projet des agents'
+        : configurationCi(fichier)
+          ? 'Configuration de CI'
+          : 'Entrée gelée du gate';
+      entrees.push({ fichier, raison });
     } else if (segments.includes('.vscode') || ['.envrc', '.gitmodules'].includes(nom)) {
       alertes.push({ fichier, raison: 'Configuration chargée par l’outillage local' });
     } else if (nom === 'package.json') {
@@ -205,7 +351,7 @@ export async function releverDiff(depot: string, go: string, tete: string) {
       ]);
       const avant = scripts(contenuAvant);
       const apres = scripts(contenuApres);
-      const geles = scriptsDuGate(commande, avant);
+      const geles = scriptsDuGate(contexte.commande, avant);
       const changes = [...new Set([...Object.keys(avant), ...Object.keys(apres)])].filter(
         (cle) =>
           Object.getOwnPropertyDescriptor(avant, cle)?.value !==
@@ -222,8 +368,13 @@ export async function releverDiff(depot: string, go: string, tete: string) {
   return { entrees, alertes };
 }
 
-export async function entreesGelees(depot: string, go: string, tete: string): Promise<Constat[]> {
-  return (await releverDiff(depot, go, tete)).entrees;
+export async function entreesGelees(
+  depot: string,
+  go: string,
+  tete: string,
+  planStructure?: readonly PasPlan[],
+): Promise<Constat[]> {
+  return (await releverDiff(depot, go, tete, planStructure)).entrees;
 }
 
 export async function avertissements(depot: string, go: string, tete: string): Promise<Constat[]> {
@@ -690,6 +841,27 @@ async function projeterConfigGit(depot: string, contenu: string): Promise<string
 }
 
 export async function empreinteMetadonnees(depot: string): Promise<EmpreinteEnvironnement> {
+  return releverMetadonnees(depot, undefined, (contenu) => projeterConfigGit(depot, contenu));
+}
+
+export async function preparerControleMetadonnees(depot: string) {
+  // Résoudre les gitdirs avant le bac pour que le contrôle au retour soit purement fichier.
+  const dossiers = await localiserMetadonnees(depot);
+  const avant = await releverMetadonnees(depot, dossiers);
+  return async () => comparerEmpreintes(avant, await releverMetadonnees(depot, dossiers));
+}
+
+async function localiserMetadonnees(depot: string) {
+  const commun = await lireGit(depot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const local = await lireGit(depot, ['rev-parse', '--absolute-git-dir']);
+  return { commun, local };
+}
+
+async function releverMetadonnees(
+  depot: string,
+  dossiers?: Awaited<ReturnType<typeof localiserMetadonnees>>,
+  projeter?: (contenu: string) => Promise<string>,
+): Promise<EmpreinteEnvironnement> {
   const racine = await fs.realpath(depot);
   const { empreinte, relever } = collecteurEmpreinte(racine);
   const dotGit = join(racine, '.git');
@@ -698,29 +870,32 @@ export async function empreinteMetadonnees(depot: string): Promise<EmpreinteEnvi
     await relever(dotGit, '.git', { exclure: (nom) => nom !== '.git' });
     if (!meta.isFile()) return empreinte;
   }
-  const commun = await lireGit(depot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const local = await lireGit(depot, ['rev-parse', '--absolute-git-dir']);
+  const { commun, local } = dossiers ?? (await localiserMetadonnees(depot));
   for (const dossier of new Set([commun, local])) {
     const racineGit = await fs.realpath(dossier);
     const git = collecteurEmpreinte(racineGit);
-    for (const fichier of ['config', 'config.worktree', 'hooks', 'info'])
+    const fichiers = ['config', 'config.worktree', 'hooks', 'info'];
+    if (dossiers) fichiers.push('commondir', 'gitdir');
+    for (const fichier of fichiers)
       await git.relever(
         join(racineGit, fichier),
         join(dossier === commun ? '.git' : '.git/worktree', fichier),
-        fichier.startsWith('config')
-          ? { projeter: (contenu) => projeterConfigGit(depot, contenu) }
-          : {},
+        fichier.startsWith('config') ? { projeter } : {},
       );
     Object.assign(empreinte, git.empreinte);
   }
   return empreinte;
 }
 
-export async function empreinteDepot(depot: string, go: string): Promise<EmpreinteEnvironnement> {
+export async function empreinteDepot(
+  depot: string,
+  go: string,
+  planStructure?: readonly PasPlan[],
+): Promise<EmpreinteEnvironnement> {
   const racine = await fs.realpath(depot);
   const { empreinte, relever } = collecteurEmpreinte(racine);
-  const commande = await commandeGate(depot, go);
-  const candidats = await fichiersGeles(depot, go, commande);
+  const contexte = await contexteGel(depot, go, undefined, planStructure);
+  const candidats = new Set(contexte.nommes);
   candidats.add('node_modules/.bin');
   if ((await fs.lstat(join(racine, '.git'))).isFile()) await relever(join(racine, '.git'), '.git');
   const fichiers = (
@@ -766,14 +941,7 @@ export async function empreinteDepot(depot: string, go: string): Promise<Emprein
     .filter(Boolean);
   for (const entree of fichiers) {
     const fichier = entree.slice(3);
-    if (
-      configurationAgent(fichier) ||
-      configurationCi(fichier) ||
-      configTest(fichier) ||
-      /^(?:agent\.yml|package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.npmrc)$/.test(
-        basename(fichier),
-      )
-    ) {
+    if (basename(fichier) === 'package.json' || estGele(fichier, contexte)) {
       candidats.add(fichier);
       empreinte[fichier] = entree.slice(0, 2);
     }

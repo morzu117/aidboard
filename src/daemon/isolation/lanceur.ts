@@ -340,7 +340,14 @@ export function envelopperCommande(
     file,
     args,
   );
-  return { ...lancement, env: environnementIsole(env) };
+  const environnement = environnementIsole(env);
+  // Seuls les fichiers de configuration npm préparés pour cette commande sont transmis.
+  if (basename(file) === 'npm') {
+    for (const nom of ['npm_config_userconfig', 'npm_config_globalconfig']) {
+      if (env[nom] !== undefined) environnement[nom] = env[nom];
+    }
+  }
+  return { ...lancement, env: environnement };
 }
 
 function interpreteurNode(agent: string): string | undefined {

@@ -10,7 +10,7 @@ import {
   envelopperCommande,
   type IsolationCommande,
 } from '../daemon/isolation/lanceur.js';
-import { git, lireCommits, racineDepot } from './verifier.js';
+import { git, lireCommits, lireFichiersArbre, racineDepot } from './verifier.js';
 
 const executer = promisify(execFile);
 const delaiDixMinutes = 10 * 60 * 1000;
@@ -63,6 +63,7 @@ async function nomDepot(depot: string, lireGit: typeof git): Promise<string> {
 }
 
 interface OptionsProcessusPreuve {
+  verifierDepot?: () => Promise<string[]>;
   isolation?: IsolationCommande;
   enGroupe?: boolean;
   consignerGroupe?: ConsignerGroupe;
@@ -155,6 +156,7 @@ async function lancerDansWorktree(
   signal?.throwIfAborted();
   const dossier = await mkdtemp(join(tmpdir(), 'aid-preuve-worktree-'));
   let ajoute = false;
+  let nettoyageGitAutorise = true;
   try {
     await lireGit(depot, ['worktree', 'add', '--detach', dossier, head]);
     ajoute = true;
@@ -204,15 +206,21 @@ async function lancerDansWorktree(
       if (arret.signal) return { argv, exit: null, head };
       if (erreur instanceof Error) throw new Error(`Impossible de lancer ${programme}`);
       throw erreur;
+    } finally {
+      if (options.verifierDepot) {
+        nettoyageGitAutorise = false;
+        nettoyageGitAutorise = (await options.verifierDepot()).length === 0;
+      }
     }
   } finally {
     try {
-      if (ajoute) await lireGit(depot, ['worktree', 'remove', '--force', dossier]);
+      if (ajoute && nettoyageGitAutorise)
+        await lireGit(depot, ['worktree', 'remove', '--force', dossier]);
     } finally {
       try {
         await rm(dossier, { recursive: true, force: true });
       } finally {
-        await lireGit(depot, ['worktree', 'prune']);
+        if (nettoyageGitAutorise) await lireGit(depot, ['worktree', 'prune']);
       }
     }
   }
@@ -235,30 +243,75 @@ export async function produirePreuves(
   depot = await racineDepot(depot, lireGit);
   const head = (await lireGit(depot, ['rev-parse', 'HEAD'])).trim();
   const commits = await lireCommits(depot, base, head, lireGit);
-  const points = new Map<string, (typeof commits)[number]>();
-  for (const commit of commits) {
-    for (const point of commit.points) {
-      if (!points.has(point)) points.set(point, commit);
+  const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
+  const estSousChemins = (fichier: string) =>
+    prefixes.some((prefixe) => fichier.startsWith(prefixe));
+  const points = new Map<string, { base: string; fichiers: Map<string, string> }>();
+  for (const { sha, points: marques, changements } of commits) {
+    for (const point of marques) {
+      const detail = points.get(point) ?? { base: sha, fichiers: new Map<string, string>() };
+      for (const { statut, fichier, destination } of changements) {
+        if (statut === 'R' || statut === 'D') detail.fichiers.delete(fichier);
+        const chemin = destination ?? fichier;
+        if (statut !== 'D' && estSousChemins(chemin)) detail.fichiers.set(chemin, sha);
+      }
+      points.set(point, detail);
     }
   }
+  const fichiersHead = await lireFichiersArbre(depot, head, lireGit);
   const repo = await nomDepot(depot, lireGit);
-  const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
   const commandes = Object.entries(lancer).sort(([a], [b]) => b.length - a.length);
-  const rapports = [];
-  for (const [point, commit] of [...points].sort(([a], [b]) =>
+  const cheminsHorsRecette = new Map<string, string | undefined>();
+  const pointsOrdonnes = [...points].sort(([a], [b]) =>
     a.localeCompare(b, 'fr', { numeric: true }),
-  )) {
-    const fichiers = new Set(
-      commit.changements
-        .filter(({ statut }) => statut !== 'D')
-        .map(({ fichier, destination }) => destination ?? fichier)
-        .filter((fichier) => prefixes.some((prefixe) => fichier.startsWith(prefixe))),
-    );
+  );
+  const clePaire = (base: string, rejeu: string) => `${base}..${rejeu}`;
+  // Les preuves peuvent invalider le dépôt. Toutes les lectures du rejeu les précèdent.
+  for (const [, detail] of pointsOrdonnes) {
+    for (const commit of detail.fichiers.values()) {
+      const paire = clePaire(detail.base, commit);
+      if (cheminsHorsRecette.has(paire)) continue;
+      const diff = await lireGit(depot, [
+        'diff',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        detail.base,
+        commit,
+        '--',
+      ]);
+      cheminsHorsRecette.set(
+        paire,
+        diff.split('\0').find((chemin) => chemin !== '' && !estSousChemins(chemin)),
+      );
+    }
+  }
+  const rapports = [];
+  let depotModifie = false;
+  const verifierDepot = options.verifierDepot;
+  if (verifierDepot) {
+    options = {
+      ...options,
+      verifierDepot: async () => {
+        const ecarts = await verifierDepot();
+        depotModifie = ecarts.length > 0;
+        return ecarts;
+      },
+    };
+  }
+  async function lancerPreuve(revision: string, argv: string[]) {
+    try {
+      return await lancerDansWorktree(depot, revision, argv, delai, env, signal, lireGit, options);
+    } catch (erreur) {
+      if (!depotModifie) throw erreur;
+    }
+  }
+  for (const [point, detail] of pointsOrdonnes) {
     const preuve: PreuveD5 = {
       schema_version: 1,
       repo,
       head,
-      base: commit.sha,
+      base: detail.base,
       outcome: 'pass',
       commands: [],
       not_checked: [],
@@ -270,9 +323,21 @@ export async function produirePreuves(
       fail_to_pass: [],
     };
     const fautes: string[] = [];
-    for (const fichier of fichiers) {
+    let rejeuImpossible = false;
+    for (const [fichier, commit] of detail.fichiers) {
+      if (!fichiersHead.has(fichier)) {
+        preuve.not_checked.push(`${fichier} (absent de head)`);
+        rejeuImpossible = true;
+        continue;
+      }
+      const cheminHorsRecette = cheminsHorsRecette.get(clePaire(detail.base, commit));
+      if (cheminHorsRecette !== undefined) {
+        preuve.not_checked.push(`${fichier} (historique entrelacé : ${cheminHorsRecette})`);
+        rejeuImpossible = true;
+        continue;
+      }
       const commande = commandes.find(([prefixe]) => fichier.startsWith(prefixe))?.[1];
-      if (!commande) {
+      if (depotModifie || !commande) {
         preuve.not_checked.push(fichier);
         continue;
       }
@@ -280,30 +345,21 @@ export async function produirePreuves(
         .trim()
         .split(/\s+/)
         .map((arg) => (arg === '{fichiers}' ? fichier : arg));
-      const avant = await lancerDansWorktree(
-        depot,
-        commit.sha,
-        argv,
-        delai,
-        env,
-        signal,
-        lireGit,
-        options,
-      );
-      const apres = await lancerDansWorktree(
-        depot,
-        head,
-        argv,
-        delai,
-        env,
-        signal,
-        lireGit,
-        options,
-      );
-      preuve.commands.push(avant, apres);
-      noter(preuve.suites.base, fichier, avant);
-      noter(preuve.suites.head, fichier, apres);
-      if (avant.exit === null || apres.exit === null) {
+      const avant = await lancerPreuve(commit, argv);
+      if (avant) {
+        preuve.commands.push(avant);
+        noter(preuve.suites.base, fichier, avant);
+      }
+      if (depotModifie || !avant) {
+        preuve.not_checked.push(fichier);
+        continue;
+      }
+      const apres = await lancerPreuve(head, argv);
+      if (apres) {
+        preuve.commands.push(apres);
+        noter(preuve.suites.head, fichier, apres);
+      }
+      if (depotModifie || !apres || avant.exit === null || apres.exit === null) {
         preuve.not_checked.push(fichier);
         continue;
       }
@@ -311,9 +367,10 @@ export async function produirePreuves(
       if (avant.exit === 0 && apres.exit !== 0) preuve.pass_to_fail.push(fichier);
       if (avant.exit !== 0 && apres.exit === 0) preuve.fail_to_pass!.push(fichier);
     }
-    if (fautes.length) preuve.outcome = 'fail';
-    else if (preuve.not_checked.length) preuve.outcome = 'cannot_evaluate';
-    rapports.push({ point, preuve, fautes });
+    if (depotModifie || rejeuImpossible) preuve.outcome = 'cannot_evaluate';
+    else if (fautes.length) preuve.outcome = 'fail';
+    else if (!detail.fichiers.size || preuve.not_checked.length) preuve.outcome = 'cannot_evaluate';
+    rapports.push({ point, preuve, fautes: rejeuImpossible ? [] : fautes });
   }
   return rapports;
 }

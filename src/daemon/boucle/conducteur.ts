@@ -27,6 +27,7 @@ interface ContexteConduite {
   revue?: AttenduRevue & { namespace: string };
   gate?: {
     go: string;
+    planStructure?: Parameters<typeof lancerGate>[0]['planStructure'];
     reglagesGeles?: boolean;
     signal?: AbortSignal;
     consignerGroupe?: Parameters<typeof lancerGate>[0]['consignerGroupe'];
@@ -36,7 +37,7 @@ interface ContexteConduite {
 }
 
 interface Acteur {
-  genre: ReglagesBoucle['genres'][RoleEtape];
+  genre: ReglagesBoucle['genres']['plan'];
   modele: string;
   sessionId: string;
 }
@@ -63,6 +64,7 @@ interface DependancesConduite extends LecturesArtefact {
     consignerEmpreinte(empreinte: EmpreinteEnvironnement): Promise<void>;
     lireEmpreinte(): Promise<EmpreinteEnvironnement | undefined>;
     verifierDepot?(): Promise<string[]>;
+    verifierMetadonnees?(): Promise<string[]>;
     consignerResultat(
       resultat: ResultatGate,
       alertes: Awaited<ReturnType<typeof avertissements>>,
@@ -73,13 +75,13 @@ interface DependancesConduite extends LecturesArtefact {
 async function controlerGate(contexte: ContexteConduite, deps: DependancesConduite): Promise<void> {
   if (!contexte.gate || !deps.gate) return deps.escalader('cannot_evaluate');
   const { depot } = contexte;
-  const { go, tete, acceptation } = contexte.gate;
+  const { go, tete, acceptation, planStructure } = contexte.gate;
 
   let constat;
   try {
     const changementsDepot = (await deps.gate.verifierDepot?.()) ?? [];
     if (changementsDepot.length) return deps.escalader('scope', changementsDepot);
-    const { entrees, alertes } = await releverDiff(depot, go, tete);
+    const { entrees, alertes } = await releverDiff(depot, go, tete, planStructure);
     if (entrees.length) {
       return deps.escalader(
         'scope',
@@ -111,7 +113,10 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
       ...(isolation && { isolation }),
       depot,
       tete,
+      ...(planStructure && { go, planStructure }),
       commande: reglages.gate,
+      verifierDepot: deps.gate.verifierDepot,
+      verifierMetadonnees: deps.gate.verifierMetadonnees,
       delaiMs: reglages.delais.gate * 60_000,
       consignerGroupe: contexte.gate.consignerGroupe,
       acceptation: avecAcceptation ? acceptation : undefined,
@@ -120,6 +125,12 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
     if (resultat.erreurIsolation) {
       return deps.escalader('cannot_evaluate', [resultat.erreurIsolation]);
     }
+    const changementsDepotApresGate =
+      resultat.changementsDepot ?? (await deps.gate.verifierDepot?.()) ?? [];
+    if (changementsDepotApresGate.length) {
+      await deps.escalader('scope', changementsDepotApresGate);
+      return deps.gate.consignerResultat({ ...resultat, issue: 'cannot_evaluate' }, alertes);
+    }
     const apresGate = await empreinteEnvironnement(homedir(), undefined, {
       worktree: contexte.depot,
     });
@@ -127,10 +138,7 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
       resultat,
       alertes,
       apresGate,
-      changementsGate: [
-        ...comparerEmpreintes(avantGate, apresGate),
-        ...((await deps.gate.verifierDepot?.()) ?? []),
-      ],
+      changementsGate: comparerEmpreintes(avantGate, apresGate),
     };
   } catch {
     return deps.escalader('cannot_evaluate');
@@ -166,7 +174,7 @@ export async function executer(
       const acteur = await deps.lancer({
         depot: contexte.depot,
         role,
-        genre: contexte.reglages.genres[role],
+        genre: contexte.reglages.genres[role === 'decouverte' ? 'plan' : role],
       });
       await deps.consignerActeur({ ...acteur, role });
       return deps.ecrire(acteur.sessionId, texte);
@@ -177,7 +185,12 @@ export async function executer(
       if (!contexte.sessionId) throw new Error('Session de l’étape introuvable');
       return deps.ecrire(
         contexte.sessionId,
-        'L’artefact attendu manque. Produis-le avant de terminer.',
+        action.constats
+          ? [
+              'Corrige la couverture des pas code dans les trailers « Acceptation: ».',
+              ...action.constats,
+            ].join('\n')
+          : 'L’artefact attendu manque. Produis-le avant de terminer.',
       );
     case 'arreter_etape':
       if (action.etape === 'gate') throw new Error('L’arrêt du gate relève du contrôle du gate');
@@ -229,6 +242,7 @@ export async function artefactPresent(
       }
       return false;
     }
+    case 'decouverte':
     case 'revue':
     case 'gate':
     case 'triage':

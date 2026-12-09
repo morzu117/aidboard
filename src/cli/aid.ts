@@ -22,6 +22,7 @@ const HELP = `aidboard ${readVersion()} : cockpit local des agents de code
   aid kernel install [--check]   matérialise le noyau multi-agents dans ~/.agent-kernel
   aid avis "<question>"   recueille des avis et affiche leur accord
   aid acceptation <verifier|preuve|couverture> --base <ref> [--plan <fichier>] [--json]   contrôle les tests d’acceptation
+  aid boucle lancer <sujet>           lance une boucle avec une demande facultative
   aid boucle preuves <sujet> [--json]   affiche les conditions et les preuves du merge
   aid boucle mesures <sujet> [--json]   affiche les mesures du sujet et de ses étapes
   aid boucle passages <sujet> [--json]  affiche les passages des étapes et des escalades

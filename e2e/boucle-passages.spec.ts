@@ -95,10 +95,6 @@ const test = base.extend<{
         agent,
         script
           .replace('process.env.HOME !== dossier', "process.env.HOME !== join(dossier, 'home')")
-          .replace(
-            'Écrire la note et vérifier son contenu.',
-            'Écrire la note et vérifier son contenu.\\n\\n```perimetre\\n["note.txt"]\\n```',
-          )
           .replace("'processus-agents'", "'home/.cache/processus-agents'")
           .replace("'agents.jsonl'", "'home/.cache/agents.jsonl'")
           .replace("subtype: 'init', cwd:", "subtype: 'init', model: 'claude-sonnet-4-6', cwd:")

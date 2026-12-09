@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
@@ -114,7 +115,10 @@ async function lancer() {
 }
 
 const finirPlan = () =>
-  service.traiterEvenementAgent('plan-1', { type: 'turn_end', texteFinal: 'Ajouter une note.' });
+  service.traiterEvenementAgent('plan-1', {
+    type: 'turn_end',
+    texteFinal: 'Ajouter une note.' + blocPlanAid(['note.md']),
+  });
 
 test.each([
   'remote.origin.uploadpack',

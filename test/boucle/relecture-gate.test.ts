@@ -3,8 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { preparerControleMetadonnees } from '../../src/daemon/boucle/controles.js';
 import { lancerGate } from '../../src/daemon/boucle/gate.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
+import { poserTemoinGitBoucle } from './temoin-git.js';
 
 let dossier: string;
 let depot: string;
@@ -173,4 +175,40 @@ test('le délai d’une commande de preuve tue également son enfant', async () 
   } finally {
     await verifierMort(temoin);
   }
+});
+
+test('une preuve qui change les attributs communs arrête le gate avant tout autre git', async () => {
+  const commun = sh(depot, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  const attributs = join(commun, 'info', 'attributes');
+  const trace = join(dossier, 'worktree-preuve');
+  preparerPreuve(
+    'process.exit(1);',
+    `fs.appendFileSync(${JSON.stringify(trace)}, process.cwd() + "\\n");
+     fs.writeFileSync(${JSON.stringify(attributs)}, '# modification fictive');`,
+  );
+  const tete = sh(depot, 'rev-parse', 'HEAD');
+  const temoin = poserTemoinGitBoucle(dossier, depot, 'commandes');
+  vi.stubEnv('PATH', temoin.chemin);
+  const verifierDepot = await preparerControleMetadonnees(depot);
+
+  const resultat = await lancerGate({
+    depot,
+    tete,
+    commande: 'exit 0',
+    delaiMs: 2_000,
+    verifierDepot,
+    acceptation: { base, chemins: ['test/'], lancer: { 'test/': 'node {fichiers}' } },
+  });
+
+  const lancements = readFileSync(trace, 'utf8').trimEnd().split('\n');
+  expect.soft(lancements).toHaveLength(1);
+  const [worktree] = lancements;
+  expect.soft(existsSync(worktree!)).toBe(false);
+  expect
+    .soft(temoin.lire().at(-1)?.commande.slice(-5, -1))
+    .toEqual(['worktree', 'add', '--detach', worktree]);
+  expect.soft(resultat).toMatchObject({
+    issue: 'cannot_evaluate',
+    changementsDepot: [join('.git', 'info', 'attributes')],
+  });
 });

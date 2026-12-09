@@ -227,3 +227,16 @@ describe('runAcceptation (67.3)', () => {
     });
   });
 });
+
+test('verifierAcceptation hors boucle lit le vrai commit malgré le remplacement de la tête', async () => {
+  const { depot, base } = initialiser();
+  const source = 'src/fixture.ts';
+  ecrire(depot, source);
+  const commit = commettre(depot, 'Acceptation hors chemins', true);
+  git(depot, 'replace', commit, base);
+
+  expect(await verifierAcceptation({ depot, base, chemins })).toMatchObject({
+    ok: false,
+    fautes: [{ commit, fichier: source, raison: 'hors_chemins' }],
+  });
+});

@@ -54,3 +54,14 @@ describe('message de départ', () => {
     expect(message).toContain(COMMIT_TESTS);
   });
 });
+
+it.each(['acceptation', 'dev', 'review'] as const)(
+  'le message %s ne retransmet pas la demande',
+  (role) => {
+    const demande = 'Spécifier le format exact de la note fictive.';
+    const contexte = { ...PLAN_GELE, demande };
+    const message = messageEtape(role, contexte);
+    expect(message).not.toContain(demande);
+    expect(message).not.toContain('demande\n');
+  },
+);

@@ -130,3 +130,85 @@ exec "$@"
     }
   });
 });
+
+it('récolte les points de montage avant la fin de l’arrêt d’un agent de boucle', async () => {
+  const racine = realpathSync(mkdtempSync(join(tmpdir(), 'aid-arret-boucle-')));
+  const home = join(racine, 'home');
+  const worktree = join(racine, 'sujet');
+  const mcp = join(worktree, '.mcp.json');
+  const claude = join(worktree, '.claude');
+  const aidHome = join(racine, 'aid');
+  const pret = join(racine, 'pret');
+  const liberer = join(racine, 'liberer');
+  let t: Awaited<ReturnType<typeof startTestDaemon>> | undefined;
+  try {
+    mkdirSync(home);
+    mkdirSync(worktree);
+    execFileSync('git', ['init', '-q', worktree]);
+    writeFileSync(
+      join(racine, 'bwrap'),
+      `#!/bin/sh
+if [ "$1" = --version ]; then echo 'bubblewrap test'; exit 0; fi
+until [ "$1" = -- ]; do shift; done
+shift
+exec "$@"
+`,
+      { mode: 0o700 },
+    );
+    writeFileSync(
+      join(racine, 'claude'),
+      `#!/usr/bin/env node
+const { spawn } = require('node:child_process');
+const { writeFileSync } = require('node:fs');
+const descendant = spawn(process.execPath, ['-e', \`
+  const { existsSync } = require('node:fs');
+  const delai = setTimeout(() => process.exit(), 6000);
+  const attente = setInterval(() => {
+    if (existsSync(process.argv[1])) {
+      clearInterval(attente);
+      clearTimeout(delai);
+    }
+  }, 10);
+\`, ${JSON.stringify(liberer)}], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] });
+descendant.unref();
+writeFileSync(${JSON.stringify(pret)}, '');
+process.stdin.resume();
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('AID_HOME', aidHome);
+    vi.stubEnv('PATH', [racine, process.env.PATH].join(delimiter));
+    t = await startTestDaemon(aidHome, {
+      config: { agents: { isolation: 'bwrap' } },
+      sondeBwrap: { platform: 'linux' },
+    });
+    seedTopic(t.db);
+    t.db.prepare('UPDATE workspaces SET root = ?').run(worktree);
+    t.db.prepare('UPDATE topics SET worktree = ?').run(worktree);
+    t.db
+      .prepare('INSERT INTO boucles (id, sujet_id, phase, tete, donnees) VALUES (?, ?, ?, ?, ?)')
+      .run('boucle-test', 'tp_1', 'plan', 'a'.repeat(40), '{}');
+    const manager = t.d.agents;
+    const agent = manager.spawn({ topicId: 'tp_1', kind: 'claude', roleBoucle: 'plan' });
+    const stream = manager.getStream(agent.id)!;
+    await waitFor(() => existsSync(pret));
+    expect(existsSync(mcp)).toBe(true);
+    expect(existsSync(claude)).toBe(true);
+
+    // Le descendant hors groupe garde stdout ouvert jusqu’à la sortie de l’agent.
+    const libererTube = waitFor(() => stream.exited).then(() => writeFileSync(liberer, ''));
+    try {
+      await manager.arreterBoucle(agent.id);
+      expect(existsSync(mcp)).toBe(false);
+      expect(existsSync(claude)).toBe(false);
+    } finally {
+      await libererTube;
+      await waitFor(() => !existsSync(mcp) && !existsSync(claude));
+    }
+  } finally {
+    await t?.d.stop();
+    vi.unstubAllEnvs();
+    rmSync(racine, { recursive: true, force: true });
+  }
+});

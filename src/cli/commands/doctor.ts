@@ -71,7 +71,7 @@ export interface Probes {
   artefactsPort(): Promise<{ port: number; state: 'aid' | 'libre' | 'occupe'; raison?: string }>;
   environnement?(): Promise<Environnement | null>;
   claudeHooks(): boolean; // les hooks d'A-I-D sont-ils dans la configuration de Claude Code ?
-  memoryHealth(): Promise<MemoryHealth | null>; // null = daemon arrêté ou injoignable
+  memoryHealth(): Promise<Omit<MemoryHealth, 'dernierReindex'> | null>; // null = daemon arrêté ou injoignable
   mcpRegistration(): boolean; // true si `aid-memory` (06.5) est encore enregistré dans ~/.claude.json (DS10)
   structural(): Promise<IndexStatus | null>; // état du premier workspace ; null = daemon arrêté, aucun workspace, ou index indisponible
   install(): { mode: InstallMode; version: string | null }; // 13.2 : comment cette CLI est installée ; version = celle de ~/.aid/server/current (mode release)

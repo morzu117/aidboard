@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +17,7 @@ import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
 import { poserOrigineBoucle, poserTemoinGitBoucle } from './temoin-git.js';
 
 const sujet = 'tp_1';
-const plan = 'Ajouter une note fictive.';
+const plan = 'Ajouter une note fictive.' + blocPlanAid(['note.md']);
 const jetons = {
   inputTokens: 10,
   outputTokens: 4,

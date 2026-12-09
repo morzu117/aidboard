@@ -1,9 +1,13 @@
+import { blocPlanAid, retirerFormatPlan } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import * as conducteur from '../../src/daemon/boucle/conducteur.js';
+import { transition } from '../../src/daemon/boucle/etat.js';
+import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
 import { lireDerniere } from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
@@ -27,7 +31,7 @@ const sujet = 'tp_1';
 const namespace = 'recette-fictive';
 const slug = 'note-fictive';
 const tache = `${namespace}/${slug}`;
-const plan = '# Note fictive\n\nAjouter une note.\n\n```perimetre\n["note.md"]\n```';
+const plan = '# Note fictive\n\nAjouter une note.' + blocPlanAid(['note.md'], undefined, '74.4');
 const marqueAgent = 'Témoin textuel confié par le pilote fictif.';
 const rapportGate = 'Tests  1 passed (1)';
 const dev = { schema: 'aid-handoff/1', outcome: 'pass', raisonnement: marqueAgent };
@@ -101,7 +105,17 @@ function monter({
   merge,
   gateRouge = false,
   issueGate,
-}: { merge?: 'pass' | 'fail'; gateRouge?: boolean; issueGate?: 'pass' | 'fail' } = {}) {
+  echelle,
+  effortRang,
+  scriptEchafaudage = false,
+}: {
+  merge?: 'pass' | 'fail';
+  gateRouge?: boolean;
+  issueGate?: 'pass' | 'fail';
+  echelle?: string;
+  effortRang?: string;
+  scriptEchafaudage?: boolean;
+} = {}) {
   const dossier = mkdtempSync(join(tmpdir(), 'aid-passage-'));
   nettoyages.push(() => rmSync(dossier, { recursive: true, force: true }));
   const home = join(dossier, 'home');
@@ -114,17 +128,16 @@ function monter({
 
   const { clone, origin } = makeOriginAndClone(dossier, { setHead: false });
   sh(clone, 'remote', 'set-url', 'origin', pathToFileURL(origin).href);
-  commitFile(
-    clone,
-    'agent.yml',
-    `project: { namespace: ${namespace} }
+  const manifeste = `project: { namespace: ${namespace} }
 phases: [plan, acceptation, dev, review]
 capabilities: { dev_agent: claude, review_agent: codex }
 gates: { gate: "exit 0" }
 acceptation: { chemins: ["test/"], lancer: { "test/": "node {fichiers}" } }
-boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 } }
-`,
-  );
+boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 }${echelle ? `, echelle: ${echelle}` : ''}${effortRang ? `, effort_rang: ${effortRang}` : ''} }
+`;
+  commitFile(clone, 'agent.yml', manifeste);
+  if (scriptEchafaudage)
+    commitFile(clone, 'package.json', '{"scripts":{"preparer":"node --version"}}\n');
   sh(clone, 'push', '-q', 'origin', 'main');
   // Le lancement ne consulte que les origines réseau si la ref de suivi existe.
   // Le merge, lui, vérifie la vraie origine locale.
@@ -252,6 +265,26 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 } }
   return {
     db,
     service,
+    modifierReglageSurDisque(effort: string) {
+      writeFileSync(join(depot, 'agent.yml'), manifeste.replace(effortRang!, effort));
+    },
+    modifierRecette(id: string, renommer: boolean) {
+      if (renommer) sh(depot, 'mv', 'test/note.cjs', 'test/note-renommee.cjs');
+      else sh(depot, 'rm', 'test/note.cjs');
+      sh(depot, 'commit', '-qm', 'Modification de la recette', '-m', `Acceptation: ${id}`);
+    },
+    commitVide(id: string) {
+      sh(depot, 'commit', '--allow-empty', '-qm', 'Recette vide', '-m', `Acceptation: ${id}`);
+    },
+    commitTrailers(fichier: string, ...trailers: string[]) {
+      mkdirSync(join(depot, 'test'), { recursive: true });
+      commitFile(
+        depot,
+        `test/${fichier}.cjs`,
+        'require("node:fs").accessSync("note.md");\n',
+        ['Recette fictive', trailers.join('\n')].join('\n\n'),
+      );
+    },
     async lireParApi() {
       const auth = createAuthState();
       const agents = new AgentManager({ store, db, paths, config, auth, port: () => config.port });
@@ -279,6 +312,17 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 } }
     },
     lire,
     finir,
+    async sortirAgent() {
+      const agent = lire().etapeCourante?.agentId;
+      expect(agent).toBeDefined();
+      await service.traiterEvenementAgent(agent!, { type: 'turn_end', ok: true });
+      await service.traiterEvenementAgent(agent!, {
+        type: 'exit',
+        code: 1,
+        signal: null,
+        message: 'Sortie de l’agent fictif',
+      });
+    },
     page,
     modifierPlan: async (texte: string) => {
       const precedente = page('plan')!;
@@ -299,10 +343,16 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 } }
       if (!appel) throw new Error('Message du pilote fictif introuvable');
       return appel[1];
     },
-    async go() {
+    async go({
+      texte = plan,
+      ancien = false,
+      avantGo,
+    }: { texte?: string; ancien?: boolean; avantGo?: () => void } = {}) {
       await service.lancer(sujet);
-      await finir(plan);
+      if (ancien) retirerFormatPlan(db, sujet);
+      await finir(texte);
       expect(lire().phase).toBe('attente_go');
+      avantGo?.();
       await service.go(sujet);
       expect(lire().phase).toBe('acceptation');
     },
@@ -675,6 +725,22 @@ test.each([
   20_000,
 );
 
+test('76.5f : le contrôle des métadonnées exige un relevé préalable', async () => {
+  const montage = monter();
+  const executer = conducteur.executer;
+  let controle: Promise<unknown> | undefined;
+  vi.spyOn(conducteur, 'executer').mockImplementation(async (action, contexte, deps) => {
+    if (action.type === 'lancer_gate') {
+      controle = deps.gate!.verifierMetadonnees!().catch((erreur: unknown) => erreur);
+    }
+    return executer(action, contexte, deps);
+  });
+  await montage.go();
+  await montage.livrerRecette();
+  await montage.livrerDev();
+  expect(await controle).toEqual(new Error('relevé des métadonnées absent'));
+}, 20_000);
+
 test('74.4 : le gate de code 1 rend fail et le re-dev reçoit son passage', async () => {
   const montage = monter({ gateRouge: true });
   await montage.go();
@@ -843,4 +909,396 @@ test('74.4 : la lecture accepte une boucle persistée avant les passages', () =>
   expect(etat.historique).toHaveLength(1);
   expect(etat.historique[0]).toMatchObject({ type: 'plan', issue: 'pass' });
   expect(etat.historique[0]).not.toHaveProperty('passage');
+}, 20_000);
+
+const pasNote = {
+  id: '76.61',
+  titre: 'Préparer le carnet fictif',
+  critere: 'Le carnet comporte une note.',
+  type: 'code',
+  effort: 'standard',
+  apres: [],
+  perimetre: ['note.md'],
+} satisfies PasPlan;
+
+const pasAnnexe = {
+  ...pasNote,
+  id: '76.62',
+  titre: 'Préparer la seconde partie',
+  critere: 'La seconde partie contient le marqueur ``` témoin.',
+  apres: [pasNote.id],
+} satisfies PasPlan;
+
+const pasEchafaudage = {
+  id: '76.63',
+  titre: 'Préparer la commande fictive',
+  type: 'echafaudage',
+  effort: 'leger',
+  commande: 'npm run preparer',
+  apres: [pasAnnexe.id],
+  perimetre: ['note.md'],
+} satisfies PasPlan;
+
+const textePlan = (...pas: PasPlan[]) => '# Carnet fictif' + blocPlanAid([], pas);
+const ancienPlan = '# Carnet fictif\n\n### 76.60 Note\n\n```perimetre\n["note.md"]\n```';
+const echelleTrois = '[{ fournisseur: claude }, { fournisseur: codex }, { fournisseur: claude }]';
+
+function blocsDeDonnees(message: string) {
+  return Array.from(
+    message.matchAll(/^([^\n]*\bdonn[ée]es?\b[^\n]*)\n(`{3,})[\w/-]*\n([\s\S]*?)\n\2[ \t]*$/gim),
+    ([, , bordure, contenu]) => ({ bordure: bordure!, contenu: contenu! }),
+  );
+}
+
+async function livrerTrailers(montage: Montage, ...ids: string[]) {
+  montage.commitTrailers('note', ...ids.map((id) => `Acceptation: ${id}`));
+  await montage.rendreHandoff('acceptation', {
+    ...recette,
+    points: [pasNote, pasAnnexe].map(({ id }) => ({ point: id, etat: 'couvert' })),
+  });
+  await montage.finir();
+}
+
+test.each(['acceptation', 'dev'] as const)(
+  '76.6 : le message %s contient les id, titres et critères code dans un bloc de données ordonné',
+  async (role) => {
+    const montage = monter({ scriptEchafaudage: true });
+    await montage.go({ texte: textePlan(pasEchafaudage, pasAnnexe, pasNote) });
+    expect(montage.lire().planStructure?.map(({ id }) => id)).toEqual([
+      pasNote.id,
+      pasAnnexe.id,
+      pasEchafaudage.id,
+    ]);
+    if (role === 'dev') {
+      montage.commitTrailers('annexe', `Acceptation: ${pasAnnexe.id}`);
+      await livrerTrailers(montage, pasNote.id, pasNote.id);
+    }
+    expect(montage.lire().phase).toBe(role);
+    const blocs = blocsDeDonnees(montage.message());
+    const liste = blocs.find(({ contenu }) =>
+      [pasNote, pasAnnexe].every(({ id, titre, critere }) =>
+        [id, titre, critere].every((texte) => contenu.includes(texte)),
+      ),
+    );
+    expect(
+      liste,
+      'Le message doit contenir la liste des pas code clôturée comme donnée',
+    ).toBeDefined();
+    expect(liste!.contenu.indexOf(pasNote.id)).toBeLessThan(liste!.contenu.indexOf(pasAnnexe.id));
+    expect(liste!.contenu).not.toContain(pasEchafaudage.id);
+    expect(liste!.contenu).not.toContain(pasEchafaudage.titre);
+    expect(liste!.bordure.length).toBeGreaterThan(3);
+  },
+  20_000,
+);
+
+test.each([
+  { cas: 'manquant', ids: [pasNote.id], attendus: [pasAnnexe.id] },
+  { cas: 'inconnu', ids: [pasNote.id, pasAnnexe.id, '76.99'], attendus: ['76.99'] },
+  { cas: 'manquant et inconnu', ids: [pasNote.id, '76.99'], attendus: [pasAnnexe.id, '76.99'] },
+])(
+  '76.6 : un id $cas dans les trailers relance l’acceptation et nomme les écarts',
+  async ({ ids, attendus }) => {
+    const montage = monter();
+    await montage.go({ texte: textePlan(pasNote, pasAnnexe) });
+    await livrerTrailers(montage, ...ids);
+    expect(montage.lire().phase, 'Les trailers doivent couvrir exactement les pas code').toBe(
+      'acceptation',
+    );
+    const message = montage.message();
+    for (const id of attendus) expect(message).toContain(id);
+    if (attendus.includes(pasAnnexe.id)) expect(message).toMatch(/manquant|absent/i);
+    if (attendus.includes('76.99')) expect(message).toMatch(/inconnu|inattendu/i);
+  },
+  20_000,
+);
+
+test.each([false, true])(
+  '76.6b : un commit vide est couvert seulement si un autre commit apporte un test (%s)',
+  async (complement) => {
+    const montage = monter();
+    await montage.go({ texte: textePlan(pasNote) });
+    montage.commitVide(pasNote.id);
+    if (complement) montage.commitTrailers('note', `Acceptation: ${pasNote.id}`);
+    await montage.rendreHandoff('acceptation', {
+      ...recette,
+      points: [{ point: pasNote.id, etat: 'couvert' }],
+    });
+    await montage.finir();
+    if (complement) {
+      expect(montage.lire().phase).toBe('dev');
+    } else {
+      expect(montage.lire().phase).toBe('acceptation');
+      const constat = `Point ${pasNote.id} sans fichier de test`;
+      expect(montage.message()).toContain(constat);
+      await montage.finir();
+      expect(montage.lire()).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'acceptation_incomplete', constats: [constat] },
+      });
+    }
+  },
+  20_000,
+);
+
+test.each([false, true])(
+  '76.6c : seul le test encore présent à HEAD couvre le point (renommé : %s)',
+  async (renommer) => {
+    const montage = monter();
+    await montage.go({ texte: textePlan(pasNote) });
+    montage.commitTrailers('note', `Acceptation: ${pasNote.id}`);
+    montage.modifierRecette(pasNote.id, renommer);
+    await montage.rendreHandoff('acceptation', {
+      ...recette,
+      points: [{ point: pasNote.id, etat: 'couvert' }],
+    });
+    await montage.finir();
+
+    expect(montage.lire().phase).toBe(renommer ? 'dev' : 'acceptation');
+    if (!renommer) expect(montage.message()).toContain(`Point ${pasNote.id} sans fichier de test`);
+  },
+  20_000,
+);
+
+test.each([false, true])(
+  '76.6b : sans trailer, la reprise dépend du plan structuré (%s)',
+  async (structure) => {
+    const montage = monter();
+    await montage.go(
+      structure ? { texte: textePlan(pasNote, pasAnnexe) } : { texte: ancienPlan, ancien: true },
+    );
+    await livrerTrailers(montage);
+    expect(montage.lire().phase).toBe('acceptation');
+    if (structure)
+      expect(montage.message()).toContain(`Points manquants : ${pasNote.id}, ${pasAnnexe.id}`);
+    await montage.finir();
+    expect(montage.lire()).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: structure ? 'acceptation_incomplete' : 'ambiguity' },
+    });
+  },
+  20_000,
+);
+
+test('76.6 : la relance accepte le complément de couverture sur un autre commit', async () => {
+  const montage = monter();
+  await montage.go({ texte: textePlan(pasNote, pasAnnexe) });
+  await livrerTrailers(montage, pasNote.id);
+  expect(montage.lire().phase).toBe('acceptation');
+  montage.commitTrailers('annexe', `Acceptation: ${pasAnnexe.id}`);
+  await montage.rendreHandoff('acceptation', {
+    ...recette,
+    points: [pasNote, pasAnnexe].map(({ id }) => ({ point: id, etat: 'couvert' })),
+  });
+  await montage.finir();
+  expect(montage.lire().phase).toBe('dev');
+}, 20_000);
+
+test('76.6 : après une seule relance, l’acceptation incomplète escalade avec les deux écarts', async () => {
+  const montage = monter();
+  await montage.go({ texte: textePlan(pasNote, pasAnnexe) });
+  await livrerTrailers(montage);
+  expect(montage.lire().phase).toBe('acceptation');
+  montage.commitTrailers('annexe', `Acceptation: ${pasNote.id}`, 'Acceptation: 76.99');
+  await montage.rendreHandoff('acceptation', recette);
+  await montage.finir();
+  const vue = montage.lire();
+  expect(vue).toMatchObject({ phase: 'escalade', escalade: { raison: 'acceptation_incomplete' } });
+  const constats = vue.escalade!.constats.join('\n');
+  expect(constats).toContain(pasAnnexe.id);
+  expect(constats).toContain('76.99');
+}, 20_000);
+
+test('76.6 : la revue prend ses identifiants dans le plan gelé avec une preuve d’acceptation ancienne', async () => {
+  const montage = monter({ scriptEchafaudage: true });
+  await montage.go({ texte: textePlan(pasEchafaudage, pasAnnexe, pasNote) });
+  montage.commitTrailers('annexe', `Acceptation: ${pasAnnexe.id}`);
+  await livrerTrailers(montage, pasNote.id);
+  // Une boucle structurée pouvait déjà conserver des points sans rapport avec le plan.
+  montage.db
+    .prepare(
+      "UPDATE boucles SET donnees = json_set(donnees, '$.tests.points', json(?)) WHERE sujet_id = ?",
+    )
+    .run(JSON.stringify(['74.4']), sujet);
+  await montage.livrerDev();
+  expect(montage.lire().phase).toBe('revue');
+  const points = montage.message().match(/^Identifiants des points d’acceptation\s*:\s*(.+)$/m);
+  expect(points).not.toBeNull();
+  expect((JSON.parse(points![1]!) as string[]).sort()).toEqual([pasNote.id, pasAnnexe.id]);
+}, 20_000);
+
+function pasAvecEffort(effort: PasPlan['effort']): PasPlan {
+  return {
+    ...pasNote,
+    effort,
+    ...(effort === 'fort' && { justification: 'Plusieurs vérifications de la note.' }),
+  };
+}
+
+test.each([
+  { effort: 'leger', rang: 1, echelle: echelleTrois },
+  { effort: 'standard', rang: 1, echelle: echelleTrois },
+  { effort: 'fort', rang: 2, echelle: echelleTrois },
+  { effort: 'fort', rang: 1, echelle: '[{ fournisseur: claude }]' },
+] as const)(
+  '76.6 : effort $effort sur $echelle, rang $rang dans l’API et dans les deux étapes',
+  async ({ effort, rang, echelle }) => {
+    const montage = monter({ echelle });
+    await montage.go({ texte: textePlan(pasAvecEffort(effort)) });
+    expect.soft(await montage.lireParApi()).toMatchObject({ rangDepart: rang });
+    expect.soft(montage.lire().etapeCourante?.echelle?.rang).toBe(rang);
+    await livrerTrailers(montage, pasNote.id);
+    expect(montage.lire().phase).toBe('dev');
+    expect.soft(montage.lire().etapeCourante?.echelle?.rang).toBe(rang);
+    await montage.livrerDev();
+    expect(montage.lire()).toMatchObject({
+      phase: 'revue',
+      etapeCourante: { echelle: null, acteur: { genre: rang === 2 ? 'claude' : 'codex' } },
+    });
+  },
+  20_000,
+);
+
+test('76.6 : l’effort fort de l’échafaudage relève le départ et le dev monte après ses échecs', async () => {
+  const montage = monter({ scriptEchafaudage: true, echelle: echelleTrois, issueGate: 'fail' });
+  const fort = {
+    ...pasEchafaudage,
+    apres: [pasNote.id],
+    effort: 'fort',
+    justification: 'Deux contrôles du générateur.',
+  } satisfies PasPlan;
+  await montage.go({ texte: textePlan(pasNote, fort) });
+  expect.soft(montage.lire().etapeCourante?.echelle?.rang).toBe(2);
+  await livrerTrailers(montage, pasNote.id);
+  const rangs: Array<number | undefined> = [];
+  for (let essai = 1; essai <= 3; essai++) {
+    const vue = montage.lire();
+    expect(vue.phase).toBe('dev');
+    rangs.push(vue.etapeCourante?.echelle?.rang);
+    await montage.livrerDev(`Note fictive, essai ${essai}.\n`);
+  }
+  rangs.push(montage.lire().etapeCourante?.echelle?.rang);
+  expect(rangs).toEqual([2, 2, 2, 3]);
+}, 20_000);
+
+test('76.6b : une acceptation relancée conserve le rang atteint par le dev', async () => {
+  const montage = monter({ echelle: echelleTrois, issueGate: 'fail' });
+  await montage.go({ texte: textePlan(pasNote) });
+  await livrerTrailers(montage, pasNote.id);
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(1);
+  for (let essai = 1; essai <= 3; essai++) {
+    await montage.livrerDev(`Note fictive, essai ${essai}.\n`);
+  }
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(2);
+  const { etat } = lireDerniere(montage.db, sujet)!;
+  expect(etat.rangDepart).toBe(1);
+
+  // Le pilote ne relance pas lui-même l’acceptation sur tests_modifies.
+  const acceptation = etat.etapes.findLast(({ type }) => type === 'acceptation')!;
+  const reprise = {
+    ...etat,
+    phase: 'acceptation' as const,
+    etapes: [...etat.etapes, { ...acceptation, tentative: acceptation.tentative + 1, issue: null }],
+  };
+  const suite = transition(
+    reprise,
+    { type: 'etape_terminee', etape: 'acceptation', tete: etat.tete },
+    2_000,
+  );
+  expect(suite.etat.phase).toBe('dev');
+  expect(suite.etat.etapes.at(-1)?.echelle?.rang).toBe(2);
+}, 20_000);
+
+test('76.6 : les échecs de fond de l’acceptation font monter depuis le rang de départ', async () => {
+  const montage = monter({ echelle: echelleTrois });
+  await montage.go({ texte: textePlan(pasAvecEffort('fort')) });
+  const rangs: Array<number | undefined> = [];
+  for (let essai = 0; essai < 3; essai++) {
+    const vue = montage.lire();
+    expect(vue.phase).toBe('acceptation');
+    rangs.push(vue.etapeCourante?.echelle?.rang);
+    await montage.sortirAgent();
+  }
+  expect(montage.lire().phase).toBe('acceptation');
+  rangs.push(montage.lire().etapeCourante?.echelle?.rang);
+  expect(rangs).toEqual([2, 2, 2, 3]);
+}, 20_000);
+
+test('76.6 : le rang du manifeste au commit du GO prime sur la copie de travail', async () => {
+  const montage = monter({ echelle: echelleTrois, effortRang: '{ standard: 3 }' });
+  await montage.go({
+    texte: textePlan(pasNote),
+    avantGo: () => montage.modifierReglageSurDisque('{ standard: 1 }'),
+  });
+  expect.soft(await montage.lireParApi()).toMatchObject({ rangDepart: 3 });
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(3);
+}, 20_000);
+
+test('76.6 : le re-GO vérifie le nouveau bloc puis regèle les pas, le périmètre et le rang', async () => {
+  const montage = monter({ echelle: echelleTrois });
+  await montage.go({ texte: textePlan(pasNote) });
+  await montage.modifierPlan(textePlan({ ...pasAnnexe, apres: ['76.99'] }));
+  await montage.service.tic();
+  expect(montage.lire().phase).toBe('attente_go');
+  await expect(montage.service.go(sujet)).rejects.toThrow('plan_infaisable');
+  expect(montage.lire().phase).toBe('attente_go');
+
+  const nouveau = { ...pasAvecEffort('fort'), id: pasAnnexe.id, perimetre: ['annexe.md'] };
+  await montage.modifierPlan(textePlan(nouveau));
+  await montage.service.go(sujet);
+  expect(montage.lire()).toMatchObject({ phase: 'acceptation', planStructure: [nouveau] });
+  const enregistrement = montage.db
+    .prepare('SELECT donnees FROM boucles WHERE sujet_id = ?')
+    .get(sujet) as { donnees: string };
+  expect(JSON.parse(enregistrement.donnees)).toMatchObject({ perimetre: ['annexe.md'] });
+  expect.soft(await montage.lireParApi()).toMatchObject({ rangDepart: 2 });
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(2);
+}, 20_000);
+
+test('76.6 compatibilité : ancien plan, messages usuels, trailer libre, rang 1 et revue indépendante', async () => {
+  const montage = monter({ echelle: echelleTrois, effortRang: '{ standard: 3, fort: 3 }' });
+  await montage.go({ texte: ancienPlan, ancien: true });
+  expect(montage.lire().planStructure).toBeUndefined();
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(1);
+  const messageAcceptation = montage.message();
+  expect(messageAcceptation).not.toContain(pasNote.critere);
+  expect(messageAcceptation).not.toContain('Identifiants des points');
+
+  await montage.livrerRecette();
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(1);
+  const messageDev = montage.message();
+  expect(messageDev).toContain('Commit marqué des tests');
+  expect(messageDev).not.toContain(pasNote.critere);
+
+  await montage.livrerDev();
+  expect(montage.lire()).toMatchObject({
+    phase: 'revue',
+    etapeCourante: { echelle: null, acteur: { genre: 'codex' } },
+  });
+  expect(montage.message()).toContain('Identifiants des points d’acceptation : ["74.4"]');
+}, 20_000);
+
+test('76.6 compatibilité : ancien plan, un trailer vide ne valide pas l’acceptation', async () => {
+  const montage = monter();
+  await montage.go({ texte: ancienPlan, ancien: true });
+  montage.commitTrailers('note', 'Acceptation: ');
+  await montage.rendreHandoff('acceptation', recette);
+  await montage.finir();
+  expect(montage.lire().phase).toBe('acceptation');
+  await montage.finir();
+  expect(montage.lire()).toMatchObject({ phase: 'escalade', escalade: { raison: 'ambiguity' } });
+}, 20_000);
+
+test('76.6 compatibilité : ancien plan modifié après GO puis relu au GO suivant', async () => {
+  const montage = monter();
+  await montage.go({ texte: ancienPlan, ancien: true });
+  const modifie = ancienPlan.replace('note.md', 'annexe.md') + '\n\nPréciser le carnet.';
+  await montage.modifierPlan(modifie);
+  await montage.service.tic();
+  expect(montage.lire().phase).toBe('attente_go');
+  await montage.service.go(sujet);
+  const vue = montage.lire();
+  expect(vue).toMatchObject({ phase: 'acceptation', plan: modifie });
+  expect(vue.planStructure).toBeUndefined();
+  expect(vue.etapeCourante?.echelle?.rang).toBe(1);
 }, 20_000);

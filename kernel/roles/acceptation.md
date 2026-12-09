@@ -24,6 +24,7 @@ Fais un seul commit par point, avec le trailer `Acceptation: <point>`. Il
 touche uniquement les chemins d'acceptation du projet. Si un test est
 confirmé faux après un signalement du dev, corrige-le dans un nouveau
 commit marqué avec le même point.
+Écris un trailer `Acceptation:` par pas, avec un seul id.
 
 Pour un point impossible à tester à l'avance, ajoute cette ligne dans le
 plan. La raison est obligatoire.

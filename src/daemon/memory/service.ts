@@ -12,6 +12,7 @@ import {
 } from '../../shared/memory.js';
 
 export interface MemoryHealth {
+  dernierReindex: string | null;
   pages: Record<string, number>;
   closed: number;
   links: { total: number; pendants: number };
@@ -38,7 +39,7 @@ import {
   NAMESPACE_RE,
   namespaceOf,
 } from './slug.js';
-import { MemoryStore, renderMarkdown } from './store.js';
+import { MemoryStore, parseMarkdown, renderMarkdown } from './store.js';
 
 const QUEUE_KEY = 'memory';
 
@@ -54,13 +55,20 @@ export interface MemoryWriteContext extends WriteContext {
   scope?: { namespace: string; role: string | null };
 }
 
-export function assertMemoryWriteNamespace(ctx: MemoryWriteContext, namespace: string): void {
+export function assertMemoryWriteNamespace(
+  ctx: MemoryWriteContext,
+  namespace: string,
+  mode: PutMode['kind'] | 'delete' = 'create',
+): void {
   const scope = ctx.scope;
   if (
     !scope ||
     namespace === scope.namespace ||
     (namespace === LESSON_NS && scope.role === 'retro')
   ) {
+    if (scope && namespace === LESSON_NS && mode !== 'create') {
+      throw new AidHttpError(403, 'un jeton de run peut seulement créer une page sous lesson/');
+    }
     return;
   }
   throw new AidHttpError(403, 'forbidden', { namespace, allowed: scope.namespace });
@@ -196,11 +204,11 @@ export class MemoryService {
     q: string,
     scope: string | 'all',
     limit: number,
-    { closes = false } = {},
+    { closes = false, sansModele = false } = {},
   ): Promise<SearchResult> {
     const { store, hybrid } = this.deps;
     let vectorRanks: Map<string, RankedHit> | undefined;
-    const hybridEnabled = hybrid?.enabled();
+    const hybridEnabled = !sansModele && hybrid?.enabled();
     if (hybridEnabled && hybrid) {
       try {
         const [qv] = await hybrid.embedder.embed([q]);
@@ -345,12 +353,17 @@ export class MemoryService {
     return voisins;
   }
 
-  async health(): Promise<MemoryHealth> {
+  health(mode: 'reindex'): Promise<Pick<MemoryHealth, 'dernierReindex'>>;
+  health(): Promise<MemoryHealth>;
+  async health(mode?: 'reindex'): Promise<MemoryHealth | Pick<MemoryHealth, 'dernierReindex'>> {
+    const dernierReindex = this.deps.store.dernierReindex();
+    if (mode === 'reindex') return { dernierReindex };
     const { capture } = this.deps;
     const midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
     const jobs = this.deps.store.jobCounts();
     return {
+      dernierReindex,
       pages: this.deps.store.countByNamespace(),
       ...this.deps.store.derivedCounts(),
       retros: this.deps.store.retroCounts(),
@@ -382,6 +395,13 @@ export class MemoryService {
   ): Promise<MemoryPage> {
     const { store, mirror, events } = this.deps;
     const before = store.get(slug);
+    if (ctx.runId && namespaceOf(slug) === LESSON_NS) {
+      const page = parseMarkdown(text);
+      text = renderMarkdown({
+        body: page.body,
+        frontmatter: { ...page.frontmatter, statut: 'candidat' },
+      });
+    }
     const page = store.put(
       slug,
       text,
@@ -445,7 +465,7 @@ export class MemoryService {
       const page = store.get(target);
       if (!page) throw new AidHttpError(404, 'page absente', { slug: target });
       if (page.closed) throw new AidHttpError(409, 'deja_close', { slug: target });
-      assertMemoryWriteNamespace(ctx, namespaceOf(target));
+      assertMemoryWriteNamespace(ctx, namespaceOf(target), 'replace');
       return page;
     });
 
@@ -608,6 +628,7 @@ ${texte}`
           this.deps.log?.(`reindex : ${f.slug} ignorée : ${(err as Error).message}`);
         }
       }
+      store.noterReindex(new Date().toISOString());
       return { pages };
     });
   }

@@ -131,15 +131,16 @@ fi
  * Pas de détection des renommages, comme le détail d'un commit local (11.3) ; `--root` : le premier commit aussi.
  * Sections marquées par `/…` : jamais un chemin de `diff-tree`, toujours relatif (review F.2).
  */
-const COMMIT = `c=$(g rev-parse --verify --quiet "$h^{commit}" 2>/dev/null) || { printf 'pascommit\\000'; exit 0; }
+const COMMIT = `objets() { g -c core.useReplaceRefs=false "$@"; }
+c=$(objets rev-parse --verify --quiet "$h^{commit}" 2>/dev/null) || { printf 'pascommit\\000'; exit 0; }
 printf 'fait\\000'
-g show -s --format='format:%H%x01%P%x01%an%x01%aI%x01%s%x01%b%x01%D' "$c" 2>/dev/null
+objets show -s --format='format:%H%x01%P%x01%an%x01%aI%x01%s%x01%b%x01%D' "$c" 2>/dev/null
 printf '\\000/numstat\\000'
-g diff-tree -z --root --no-commit-id -r --numstat --no-renames --no-textconv --no-ext-diff "$c" 2>/dev/null
+objets diff-tree -z --root --no-commit-id -r --numstat --no-renames --no-textconv --no-ext-diff "$c" 2>/dev/null
 printf '/statut\\000'
-g diff-tree -z --root --no-commit-id -r --name-status --no-renames "$c" 2>/dev/null
+objets diff-tree -z --root --no-commit-id -r --name-status --no-renames "$c" 2>/dev/null
 printf '/fin\\000'
-g merge-base --is-ancestor "$c" HEAD 2>/dev/null && printf '/inhead\\000'
+objets merge-base --is-ancestor "$c" HEAD 2>/dev/null && printf '/inhead\\000'
 exit 0
 `;
 
@@ -182,15 +183,15 @@ const PUSH = PUSHABLE + PUSH_STEP;
 const SYNC = `${PUSHABLE}e=$(gn fetch --quiet origin 2>&1 >/dev/null) || { printf 'echec\\000fetch\\000%s\\000' "$e"; exit 0; }
 bh=0
 if g rev-parse --verify --quiet "refs/remotes/origin/$br" >/dev/null 2>&1; then
-  bh=$(g rev-list --count "HEAD..refs/remotes/origin/$br" 2>/dev/null) || bh=0
+  bh=$(g -c core.useReplaceRefs=false rev-list --count "HEAD..refs/remotes/origin/$br" 2>/dev/null) || bh=0
 fi
 if [ "$bh" != 0 ]; then
-  g diff --quiet HEAD -- 2>/dev/null || { printf 'modifie\\000'; exit 0; }
+  g -c core.useReplaceRefs=false diff --quiet HEAD -- 2>/dev/null || { printf 'modifie\\000'; exit 0; }
   # le rebase porte sur la branche courante : elle et son commit sont encore ceux confirmés (review complète)
   [ "$(g rev-parse --verify --quiet HEAD 2>/dev/null)" = "$eh" ] && [ "$(g symbolic-ref --quiet HEAD 2>/dev/null)" = "refs/heads/$br" ] || { printf 'perime\\000'; exit 0; }
   # connexion coupée ou délai dépassé en plein rebase : annulé quand même, jamais laissé à moitié
   trap 'git rebase --abort >/dev/null 2>&1; exit 1' HUP INT TERM PIPE
-  if ! e=$($tn git -c core.fsmonitor=false -c rebase.autoStash=false rebase --quiet "refs/remotes/origin/$br" 2>&1); then
+  if ! e=$($tn git -c core.useReplaceRefs=false -c core.fsmonitor=false -c rebase.autoStash=false rebase --quiet "refs/remotes/origin/$br" 2>&1); then
     u=$(git diff --name-only --diff-filter=U 2>/dev/null | head -n 20)
     git rebase --abort >/dev/null 2>&1
     # annulation elle-même en échec (verrou de l'index…) : le dépôt n'est pas revenu, le dire (review complète)

@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import {
   existsSync,
   mkdirSync,
@@ -259,7 +260,7 @@ test.each([
     await service.lancer(sujet);
     await service.traiterEvenementAgent('plan', {
       type: 'turn_end',
-      texteFinal: 'Ajouter une note.',
+      texteFinal: 'Ajouter une note.' + blocPlanAid(['note.md']),
     });
     await service.go(sujet);
     expect(service.lire(sujet).phase).toBe('dev');
@@ -335,7 +336,7 @@ test.each([
     await service.lancer(sujet);
     await service.traiterEvenementAgent('plan', {
       type: 'turn_end',
-      texteFinal: 'Ajouter une note.',
+      texteFinal: 'Ajouter une note.' + blocPlanAid(['note.md']),
     });
     await service.go(sujet);
     expect(service.lire(sujet).phase).toBe('dev');

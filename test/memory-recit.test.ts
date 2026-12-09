@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
+import { creer } from '../src/daemon/boucle/depot.js';
+import type { EtatBoucle, Tentative } from '../src/daemon/boucle/etat.js';
 import { openDb } from '../src/daemon/db.js';
 import { EventStore } from '../src/daemon/events/store.js';
 import { assembleCycleRecit, loadCycleInput } from '../src/daemon/memory/recit.js';
@@ -208,4 +210,162 @@ test('62.4 : le récit marque les faits candidats et les place après les phases
     '## exemple/fait/cycle.regle (candidat)',
     '## exemple/annexe/cycle',
   ]);
+});
+
+function avecCycle(
+  verifier: (
+    db: ReturnType<typeof openDb>,
+    input: () => NonNullable<ReturnType<typeof loadCycleInput>>,
+  ) => void,
+) {
+  const dossier = mkdtempSync(join(tmpdir(), 'aid-recit-plan-'));
+  const db = openDb(join(dossier, 'state.db'));
+  try {
+    const memory = new MemoryStore(db);
+    const store = new EventStore(db);
+    db.prepare(
+      `INSERT INTO workspaces (id, name, root, base_branch, worktrees_dir, created_at)
+       VALUES ('w', 'exemple', ?, 'main', ?, ?)`,
+    ).run(dossier, dossier, createdAt);
+    db.prepare(
+      `INSERT INTO topics (id, workspace_id, slug, title, type, branch, base, worktree, state,
+         index_state, created_at, updated_at)
+       VALUES ('s', 'w', 'cycle', 'Cycle exemple', 'feat', 'main', 'main', ?, 'merged', 'disabled', ?, ?)`,
+    ).run(dossier, createdAt, createdAt);
+    memory.put('exemple/plan/cycle', 'Contenu de la page', { kind: 'create' }, 'test');
+    verifier(db, () => loadCycleInput({ db, memory, store }, topic.id)!);
+  } finally {
+    db.close();
+    rmSync(dossier, { recursive: true, force: true });
+  }
+}
+
+const tentative = (type: Tentative['type'], numero: number, rang?: number): Tentative => ({
+  type,
+  tentative: numero,
+  agentId: null,
+  debut: 0,
+  echeance: null,
+  issue: 'pass',
+  ...(rang !== undefined && { echelle: { rang, fournisseur: 'codex', modele: null } }),
+});
+
+const etatPlan: EtatBoucle = {
+  phase: 'mergee',
+  tete: 'a'.repeat(40),
+  acceptation: true,
+  redevs: 2,
+  redevCap: 2,
+  empreintePlan: null,
+  gate: null,
+  revue: null,
+  etapes: [
+    tentative('decouverte', 1),
+    tentative('decouverte', 2),
+    tentative('dev', 1, 2),
+    tentative('dev', 2, 3),
+  ],
+};
+
+function texteRecit(input: NonNullable<ReturnType<typeof loadCycleInput>>, maxChars?: number) {
+  const resultat = assembleCycleRecit(input, { maxChars });
+  if (!resultat.ok) throw new Error(`Récit attendu : ${JSON.stringify(resultat)}`);
+  return resultat.recit;
+}
+
+const ancienRecit =
+  '# cycle — Cycle exemple\n\nDurée du cycle : 0 s\n\n0 reprises\n\n## exemple/plan/cycle\n\nContenu de la page';
+
+test('76.7 : compatibilité exacte du récit sans boucle', () => {
+  avecCycle((_db, input) => expect(texteRecit(input())).toBe(ancienRecit));
+});
+
+test('76.7 : compatibilité exacte du récit avec une boucle de plan hérité', () => {
+  avecCycle((db, input) => {
+    const etat = { ...etatPlan, horsPerimetre: ['src/ailleurs.ts'] };
+    creer(db, { id: 'b', sujetId: topic.id, etat });
+    expect(texteRecit(input())).toBe(ancienRecit);
+  });
+});
+
+test('76.7 : lit les faits de planification persistés, sans reprendre les éléments refusés', () => {
+  avecCycle((db, input) => {
+    const pas = {
+      type: 'code',
+      effort: 'fort',
+      critere: 'Critère',
+      apres: [],
+      perimetre: [],
+    } as const;
+    const etat = {
+      ...etatPlan,
+      formatPlan: 'aid-plan/1' as const,
+      rangDepart: 2,
+      refusPlan: {
+        total: 2,
+        derniers: [
+          { problemes: ['Première erreur'], autres: 0 },
+          { problemes: ['Seconde erreur', fauxJeton], autres: 0 },
+        ],
+      },
+      reponsesDecouverte: [
+        { questions: ['Question de découverte ?', fauxJeton], reponse: 'Réponse humaine' },
+      ],
+      horsPerimetre: ['src/ailleurs.ts', fauxJeton],
+      acceptationIncomplete: ['1.2', '1.3', fauxJeton],
+      planStructure: [
+        { ...pas, apres: [], perimetre: [], id: '1.2', titre: 'Test manquant' },
+        { ...pas, apres: [], perimetre: [], id: '1.3', titre: fauxJeton },
+        { ...pas, apres: [], perimetre: [], id: fauxJeton, titre: 'Identifiant refusé' },
+      ],
+    };
+    creer(db, { id: 'b', sujetId: topic.id, etat });
+    const recit = texteRecit(input());
+    for (const motif of [
+      '## Faits de planification',
+      /refus.*2/i,
+      'Première erreur',
+      'Seconde erreur',
+      /découverte.*2.*tours/i,
+      'Question de découverte ?',
+      /dev.*rang 3/i,
+      /redev_cap.*atteint/i,
+      'src/ailleurs.ts',
+      /1\.2.*Test manquant/,
+      /fort.*3/i,
+      /rang de départ.*2/i,
+      /dev a dû monter.*oui/i,
+    ]) {
+      if (typeof motif === 'string') expect.soft(recit).toContain(motif);
+      else expect.soft(recit).toMatch(motif);
+    }
+    expect(recit).not.toContain(fauxJeton);
+    expect(recit).not.toContain('Réponse humaine');
+    expect(recit).not.toContain('Identifiant refusé');
+  });
+});
+
+test('76.7 : borne les listes et les valeurs et conserve le récit antérieur sous la même coupe', () => {
+  avecCycle((db, input) => {
+    const etat = {
+      ...etatPlan,
+      formatPlan: 'aid-plan/1' as const,
+      rangDepart: 3,
+      horsPerimetre: Array.from({ length: 150 }, (_, i) => `src/${i}-${'long'.repeat(500)}-FIN.ts`),
+    };
+    creer(db, { id: 'b', sujetId: topic.id, etat });
+    const recit = texteRecit(input());
+    expect(recit).toMatch(/\(\+\d+ autres\)/);
+    expect(recit).not.toContain('-FIN.ts');
+    expect(recit).toMatch(/dev a dû monter.*non/i);
+    const charge = {
+      ...input(),
+      pages: [page('plan', 'Information du cycle.\n'.repeat(80))],
+      events: [action('topic.test')],
+    };
+    const sansBoucle = { ...charge, boucle: undefined };
+    const complet = texteRecit(charge, 500);
+    expect(complet).toContain(texteRecit(sansBoucle, 500));
+    expect(complet.length).toBeLessThanOrEqual(500);
+  });
 });

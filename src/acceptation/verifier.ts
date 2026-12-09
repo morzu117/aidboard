@@ -22,11 +22,12 @@ interface Changement {
 interface Commit {
   sha: string;
   points: string[];
+  trailerAcceptation: boolean;
   changements: Changement[];
 }
 
 export async function git(depot: string, args: string[]): Promise<string> {
-  const { stdout } = await executer('git', args, {
+  const { stdout } = await executer('git', ['-c', 'core.useReplaceRefs=false', ...args], {
     cwd: depot,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
@@ -36,6 +37,15 @@ export async function git(depot: string, args: string[]): Promise<string> {
 
 export async function racineDepot(depot: string, lireGit = git): Promise<string> {
   return (await lireGit(depot, ['rev-parse', '--show-toplevel'])).replace(/\n$/, '');
+}
+
+export async function lireFichiersArbre(
+  depot: string,
+  revision: string,
+  lireGit = git,
+): Promise<Set<string>> {
+  const liste = await lireGit(depot, ['ls-tree', '-r', '-z', '--name-only', revision, '--']);
+  return new Set(liste.split('\0').slice(0, -1));
 }
 
 export async function lireCommits(
@@ -55,7 +65,7 @@ export async function lireCommits(
     '--name-status',
     '-z',
     '-M',
-    '--format=%x00%H%x00%(trailers:key=Acceptation,valueonly)',
+    '--format=%x00%H%x00%(trailers:key=Acceptation)',
     shaBase + '..' + head,
     '--',
   ]);
@@ -69,10 +79,12 @@ export async function lireCommits(
     const champ = champs[i++]!;
     if (champ === '') {
       const sha = champs[i++]!;
-      const points = champs[i++]!.split('\n')
-        .map((point) => point.trim())
+      const trailers = champs[i++]!;
+      const points = trailers
+        .split('\n')
+        .map((point) => point.replace(/^Acceptation:[ \t]*/i, '').trim())
         .filter(Boolean);
-      courant = { sha, points, changements: [] };
+      courant = { sha, points, trailerAcceptation: Boolean(trailers), changements: [] };
       commits.push(courant);
       continue;
     }

@@ -10,7 +10,7 @@ import { assembleCycleRecit, loadCycleInput } from './recit.js';
 import { isValidMemSlug } from './slug.js';
 import { type MemoryStore, renderMarkdown } from './store.js';
 
-const RETRO_PROMPT = `Écris une rétro de 15 lignes au plus : ce qui a marché, ce qui a coincé et ce qui reste. Propose zéro à trois leçons durables, chacune une seule affirmation en 15 lignes au plus. Aucune leçon est une réponse normale. Les pages marquées « (candidat) » contiennent des faits extraits pendant le cycle, dont seuls ceux qui sont vrais hors de ce projet peuvent être proposés comme leçons. Ne recopie jamais un secret ni un chemin. Réponds uniquement en JSON : {"retro":{"title":"…","body":"…"},"lecons":[{"slug":"…","title":"…","domaine":"…","tags":[],"entites":[],"body":"…"}]}. Slug et domaine sont chacun un seul segment en minuscules.`;
+const RETRO_PROMPT = `Écris une rétro de 15 lignes au plus : ce qui a marché, ce qui a coincé et ce qui reste. Propose zéro à trois leçons durables, chacune une seule affirmation en 15 lignes au plus. Aucune leçon est une réponse normale. Les pages marquées « (candidat) » contiennent des faits extraits pendant le cycle, dont seuls ceux qui sont vrais hors de ce projet peuvent être proposés comme leçons. Les faits de planification peuvent nourrir au plus deux propositions de leçons du domaine planification. Ne recopie jamais un secret ni un chemin. Réponds uniquement en JSON : {"retro":{"title":"…","body":"…"},"lecons":[{"slug":"…","title":"…","domaine":"…","tags":[],"entites":[],"body":"…"}]}. Slug et domaine sont chacun un seul segment en minuscules.`;
 
 const Segment = Type.String({ pattern: '^[a-z0-9][a-z0-9._-]*$' });
 const Body = Type.String({ minLength: 1 });
@@ -30,7 +30,6 @@ const RetroReply = Type.Object(
         },
         { additionalProperties: false },
       ),
-      { maxItems: 3 },
     ),
   },
   { additionalProperties: false },
@@ -103,17 +102,22 @@ export async function runRetroJob(job: MemoryJob, deps: RetroDeps): Promise<void
   }
 
   const reply = parseJson(await deps.model.chat(RETRO_PROMPT, result.recit));
-  if (
-    !Value.Check(RetroReply, reply) ||
-    ![reply.retro, ...reply.lecons].every((p) => validBody(p.body))
-  ) {
+  if (!Value.Check(RetroReply, reply)) throw new Error('proposition retro : forme JSON invalide');
+
+  let nombreLeconsPlanification = 0;
+  const retenues = reply.lecons.filter(({ domaine }) => {
+    if (domaine !== 'planification' || ++nombreLeconsPlanification <= 2) return true;
+    deps.log?.(`rétro de ${slug} : leçon de planification écartée (plafond de 2)`);
+    return false;
+  });
+  if (retenues.length > 3 || ![reply.retro, ...retenues].every((p) => validBody(p.body))) {
     throw new Error('proposition retro : forme JSON invalide');
   }
 
   const cycle = `${namespace}/${topic.slug}`;
   const tags = new Set(existingTags(memory, LESSON_NS));
   const lecons = new Map<string, ProposedPage>();
-  for (const lecon of reply.lecons) {
+  for (const lecon of retenues) {
     const lessonSlug = `${LESSON_NS}/${lecon.domaine}/${lecon.slug}`;
     if (!isValidMemSlug(lessonSlug)) throw new Error('proposition retro : slug de leçon invalide');
     if (lecons.has(lessonSlug) || memory.get(lessonSlug)) continue;

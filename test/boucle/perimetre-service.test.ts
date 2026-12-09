@@ -90,6 +90,9 @@ boucle: { livraison: ${mode} }
   });
 
   await boucle.lancer(sujet);
+  db.prepare(
+    "UPDATE boucles SET donnees = json_remove(donnees, '$.formatPlan') WHERE sujet_id = ?",
+  ).run(sujet);
   await boucle.traiterEvenementAgent('plan', { type: 'turn_end', texteFinal: plan });
 }
 

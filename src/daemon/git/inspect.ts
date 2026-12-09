@@ -326,6 +326,10 @@ export async function hasUncommittedChanges(worktree: string): Promise<boolean> 
   return status.ok && status.stdout.length > 0;
 }
 
+function gitSansRemplacement(worktree: string, args: string[]) {
+  return git(worktree, ['-c', 'core.useReplaceRefs=false', ...args]);
+}
+
 const DETAIL_FORMAT = '%H%x01%P%x01%an%x01%aI%x01%s%x01%b%x01%D%x00';
 
 // 11.3 : panneau de détail d'un commit — corps, parents, refs, et fichiers touchés avec leurs
@@ -336,10 +340,10 @@ export async function gitCommitDetail(
   hash: string,
 ): Promise<GitCommitDetail | null> {
   const [show, numstat, nameStatus, ancestor] = await Promise.all([
-    git(worktree, ['show', '--no-patch', `--format=${DETAIL_FORMAT}`, hash]),
-    git(worktree, ['diff-tree', '--no-commit-id', '-r', '--numstat', hash]),
-    git(worktree, ['diff-tree', '--no-commit-id', '-r', '--name-status', hash]),
-    git(worktree, ['merge-base', '--is-ancestor', hash, 'HEAD']),
+    gitSansRemplacement(worktree, ['show', '--no-patch', `--format=${DETAIL_FORMAT}`, hash]),
+    gitSansRemplacement(worktree, ['diff-tree', '--no-commit-id', '-r', '--numstat', hash]),
+    gitSansRemplacement(worktree, ['diff-tree', '--no-commit-id', '-r', '--name-status', hash]),
+    gitSansRemplacement(worktree, ['merge-base', '--is-ancestor', hash, 'HEAD']),
   ]);
   if (!show.ok) return null;
   const header = show.stdout.split('\x00')[0] ?? '';
@@ -391,8 +395,8 @@ export async function gitLivraison(
   revue?: string,
 ): Promise<LivraisonGit> {
   const [head, mb] = await Promise.all([
-    git(worktree, ['rev-parse', '--verify', '--quiet', 'HEAD']),
-    git(worktree, ['merge-base', `origin/${base}`, 'HEAD']),
+    gitSansRemplacement(worktree, ['rev-parse', '--verify', '--quiet', 'HEAD']),
+    gitSansRemplacement(worktree, ['merge-base', `origin/${base}`, 'HEAD']),
   ]);
   const out: LivraisonGit = {
     head: head.ok && head.stdout ? head.stdout : null,
@@ -405,7 +409,7 @@ export async function gitLivraison(
   };
   if (out.head && out.mergeBase) {
     const [numstat, nameStatus, raw] = await Promise.all([
-      git(worktree, [
+      gitSansRemplacement(worktree, [
         '-c',
         'core.attributesFile=/dev/null',
         '-c',
@@ -419,7 +423,7 @@ export async function gitLivraison(
         out.mergeBase,
         out.head,
       ]),
-      git(worktree, [
+      gitSansRemplacement(worktree, [
         '-c',
         'core.attributesFile=/dev/null',
         '-c',
@@ -433,7 +437,7 @@ export async function gitLivraison(
         out.mergeBase,
         out.head,
       ]),
-      git(worktree, [
+      gitSansRemplacement(worktree, [
         '-c',
         'core.attributesFile=/dev/null',
         '-c',
@@ -467,14 +471,25 @@ export async function gitLivraison(
     if (raw.ok) out.empreinte = createHash('sha1').update(raw.stdout).digest('hex').slice(0, 8);
   }
   if (revue !== undefined) {
-    const r = await git(worktree, ['rev-parse', '--verify', '--quiet', `${revue}^{commit}`]);
+    const r = await gitSansRemplacement(worktree, [
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      `${revue}^{commit}`,
+    ]);
     const commit = r.ok && r.stdout ? r.stdout : null;
     let ancetre = false;
     let retard = 0;
     if (commit && out.head) {
-      ancetre = (await git(worktree, ['merge-base', '--is-ancestor', commit, out.head])).ok;
+      ancetre = (
+        await gitSansRemplacement(worktree, ['merge-base', '--is-ancestor', commit, out.head])
+      ).ok;
       if (ancetre) {
-        const n = await git(worktree, ['rev-list', '--count', `${commit}..${out.head}`]);
+        const n = await gitSansRemplacement(worktree, [
+          'rev-list',
+          '--count',
+          `${commit}..${out.head}`,
+        ]);
         retard = n.ok ? Number(n.stdout) : 0;
       }
     }

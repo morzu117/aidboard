@@ -35,6 +35,7 @@ export interface EntreeAction {
   acteur?: { type: 'daemon'; boucleId: string; tete: string };
   commande?: ParametresActions['boucle']['commande'];
   reponse?: string | null;
+  demande?: unknown;
   mesh?: string;
   params?: unknown;
   topicId?: string;

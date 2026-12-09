@@ -1,3 +1,4 @@
+import { blocPlanAid } from './plan-aid.js';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,7 +117,11 @@ boucle: { echelle: [{ fournisseur: claude, modele: sonnet }] }
     tete: () => sh(depot, 'rev-parse', 'HEAD'),
     async go() {
       await service.lancer(sujet);
-      await page('plan', '## 74.3 — Note fictive\nÉcrire la note et vérifier son contenu.');
+      await page(
+        'plan',
+        '## 74.3 — Note fictive\nÉcrire la note et vérifier son contenu.' +
+          blocPlanAid(['README.md', 'note.md'], undefined, '74.3'),
+      );
       await finir();
       expect(lire().phase).toBe('attente_go');
       await service.go(sujet);
@@ -137,22 +142,28 @@ boucle: { echelle: [{ fournisseur: claude, modele: sonnet }] }
 
 type Boucle = ReturnType<typeof monter>;
 
-function verifierRelance(boucle: Boucle, phase: 'dev' | 'acceptation', session: string) {
+function verifierRelance(
+  boucle: Boucle,
+  phase: 'dev' | 'acceptation',
+  session: string,
+  message = 'artefact attendu manque',
+) {
   expect(boucle.lire()).toMatchObject({
     phase,
     etapeCourante: { agentId: session, relance: true, issue: null },
   });
-  expect(boucle.ecrire).toHaveBeenLastCalledWith(
-    session,
-    expect.stringContaining('artefact attendu manque'),
-  );
+  expect(boucle.ecrire).toHaveBeenLastCalledWith(session, expect.stringContaining(message));
   expect(boucle.lancerGate).not.toHaveBeenCalled();
 }
 
-function verifierEvaluationImpossible(boucle: Boucle, type: 'dev' | 'acceptation') {
+function verifierEvaluationImpossible(
+  boucle: Boucle,
+  type: 'dev' | 'acceptation',
+  raison = 'ambiguity',
+) {
   expect(boucle.lire()).toMatchObject({
     phase: 'escalade',
-    escalade: { raison: 'ambiguity' },
+    escalade: { raison },
     historique: expect.arrayContaining([
       expect.objectContaining({ type, issue: 'cannot_evaluate' }),
     ]),
@@ -282,9 +293,18 @@ test.each(['dev', 'acceptation'] as const)(
       await boucle.page('dev-handoff', bloc(dev));
     }
     await boucle.finir();
-    verifierRelance(boucle, phase, session);
+    verifierRelance(
+      boucle,
+      phase,
+      session,
+      phase === 'acceptation' ? 'Points manquants : 74.3' : undefined,
+    );
     await boucle.finir();
-    verifierEvaluationImpossible(boucle, phase);
+    verifierEvaluationImpossible(
+      boucle,
+      phase,
+      phase === 'acceptation' ? 'acceptation_incomplete' : undefined,
+    );
   },
   20_000,
 );

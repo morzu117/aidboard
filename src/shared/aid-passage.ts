@@ -12,6 +12,7 @@ import {
 
 export const SCHEMA_PASSAGE = 'aid-passage/1';
 export const ACTIONS_PASSAGE = [
+  'aid.decouverte.rendre',
   'aid.plan.rendre',
   'aid.acceptation.livrer',
   'aid.acceptation.arreter',
@@ -24,6 +25,7 @@ export const ACTIONS_PASSAGE = [
   'aid.boucle.escalader',
 ] as const;
 export const ETAPES_PASSAGE = [
+  'decouverte',
   'plan',
   'acceptation',
   'dev',
