@@ -139,10 +139,25 @@ export async function verifierEchafaudage(
     }
   }
   if (installeDependances(commande, avant)) return 'installation de dépendances interdite';
+  return changementRepertoire(commande, avant);
+}
+
+function jetonsCommande(commande: string): string[] {
+  return commande.replace(/['"]/g, '').split(/[\s;&|=<>()`,]+/);
+}
+
+export function changementRepertoire(commande: string, scriptsRacine: Record<string, unknown>) {
+  for (const nom of scriptsDuGate(commande, scriptsRacine)) {
+    const script = Object.getOwnPropertyDescriptor(scriptsRacine, nom)?.value as unknown;
+    if (typeof script !== 'string') continue;
+    const jeton = jetonsCommande(script).find((jeton) => jeton === 'cd' || jeton === 'pushd');
+    if (jeton)
+      return `script ${nom} : ${jeton} interdit, les chemins relatifs ne seraient pas gelés`;
+  }
 }
 
 function fichiersNommes(commande: string, suivis: ReadonlySet<string>): string[] {
-  const jetons = commande.replace(/['"]/g, '').split(/[\s;&|=]+/);
+  const jetons = jetonsCommande(commande);
   // Les arguments de -f et --file= sont aussi des jetons.
   const fichiers = new Set(
     jetons.map((jeton) => posix.normalize(jeton)).filter((fichier) => suivis.has(fichier)),
@@ -824,6 +839,27 @@ async function projeterConfigGit(depot: string, contenu: string): Promise<string
 }
 
 export async function empreinteMetadonnees(depot: string): Promise<EmpreinteEnvironnement> {
+  return releverMetadonnees(depot, undefined, (contenu) => projeterConfigGit(depot, contenu));
+}
+
+export async function preparerControleMetadonnees(depot: string) {
+  // Résoudre les gitdirs avant le bac pour que le contrôle au retour soit purement fichier.
+  const dossiers = await localiserMetadonnees(depot);
+  const avant = await releverMetadonnees(depot, dossiers);
+  return async () => comparerEmpreintes(avant, await releverMetadonnees(depot, dossiers));
+}
+
+async function localiserMetadonnees(depot: string) {
+  const commun = await lireGit(depot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const local = await lireGit(depot, ['rev-parse', '--absolute-git-dir']);
+  return { commun, local };
+}
+
+async function releverMetadonnees(
+  depot: string,
+  dossiers?: Awaited<ReturnType<typeof localiserMetadonnees>>,
+  projeter?: (contenu: string) => Promise<string>,
+): Promise<EmpreinteEnvironnement> {
   const racine = await fs.realpath(depot);
   const { empreinte, relever } = collecteurEmpreinte(racine);
   const dotGit = join(racine, '.git');
@@ -832,18 +868,17 @@ export async function empreinteMetadonnees(depot: string): Promise<EmpreinteEnvi
     await relever(dotGit, '.git', { exclure: (nom) => nom !== '.git' });
     if (!meta.isFile()) return empreinte;
   }
-  const commun = await lireGit(depot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const local = await lireGit(depot, ['rev-parse', '--absolute-git-dir']);
+  const { commun, local } = dossiers ?? (await localiserMetadonnees(depot));
   for (const dossier of new Set([commun, local])) {
     const racineGit = await fs.realpath(dossier);
     const git = collecteurEmpreinte(racineGit);
-    for (const fichier of ['config', 'config.worktree', 'hooks', 'info'])
+    const fichiers = ['config', 'config.worktree', 'hooks', 'info'];
+    if (dossiers) fichiers.push('commondir', 'gitdir');
+    for (const fichier of fichiers)
       await git.relever(
         join(racineGit, fichier),
         join(dossier === commun ? '.git' : '.git/worktree', fichier),
-        fichier.startsWith('config')
-          ? { projeter: (contenu) => projeterConfigGit(depot, contenu) }
-          : {},
+        fichier.startsWith('config') ? { projeter } : {},
       );
     Object.assign(empreinte, git.empreinte);
   }

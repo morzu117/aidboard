@@ -55,6 +55,7 @@ import {
   gitSujet,
   empreinteDepot,
   empreinteMetadonnees,
+  preparerControleMetadonnees,
   type EmpreinteEnvironnement,
 } from './controles.js';
 import * as depotBoucle from './depot.js';
@@ -1742,6 +1743,7 @@ export class ServiceBoucle {
         this.sauver(boucle);
       }
 
+      let controlerMetadonnees: Awaited<ReturnType<typeof preparerControleMetadonnees>> | undefined;
       await executer(action, contexte, {
         ...this.lectures(boucle, sujet),
         lancer: (options) => {
@@ -1813,7 +1815,14 @@ export class ServiceBoucle {
             return this.deps.isolationGate?.(sujet.id, dev?.agentId ?? boucle.id);
           },
           lireEmpreinte: async () => boucle.etat.empreinte,
-          verifierDepot: () => this.verifierDepot(boucle, sujet),
+          verifierDepot: async () => {
+            const changements = await controlerMetadonnees?.();
+            if (changements?.length) return changements;
+            const ecarts = await this.verifierDepot(boucle, sujet);
+            if (!ecarts.length)
+              controlerMetadonnees ??= await preparerControleMetadonnees(sujet.worktree);
+            return ecarts;
+          },
           consignerEmpreinte: async (empreinte) => {
             boucle.etat.empreinte = empreinte;
             this.sauver(boucle);

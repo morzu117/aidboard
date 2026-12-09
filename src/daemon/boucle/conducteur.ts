@@ -114,6 +114,7 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
       tete,
       ...(planStructure && { go, planStructure }),
       commande: reglages.gate,
+      verifierDepot: deps.gate.verifierDepot,
       delaiMs: reglages.delais.gate * 60_000,
       consignerGroupe: contexte.gate.consignerGroupe,
       acceptation: avecAcceptation ? acceptation : undefined,
@@ -122,6 +123,12 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
     if (resultat.erreurIsolation) {
       return deps.escalader('cannot_evaluate', [resultat.erreurIsolation]);
     }
+    const changementsDepotApresGate =
+      resultat.changementsDepot ?? (await deps.gate.verifierDepot?.()) ?? [];
+    if (changementsDepotApresGate.length) {
+      await deps.escalader('scope', changementsDepotApresGate);
+      return deps.gate.consignerResultat({ ...resultat, issue: 'cannot_evaluate' }, alertes);
+    }
     const apresGate = await empreinteEnvironnement(homedir(), undefined, {
       worktree: contexte.depot,
     });
@@ -129,10 +136,7 @@ async function controlerGate(contexte: ContexteConduite, deps: DependancesCondui
       resultat,
       alertes,
       apresGate,
-      changementsGate: [
-        ...comparerEmpreintes(avantGate, apresGate),
-        ...((await deps.gate.verifierDepot?.()) ?? []),
-      ],
+      changementsGate: comparerEmpreintes(avantGate, apresGate),
     };
   } catch {
     return deps.escalader('cannot_evaluate');

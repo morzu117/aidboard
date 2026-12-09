@@ -9,6 +9,7 @@ import {
 import { contientCaractereInvisible } from '../../shared/demande-boucle.js';
 import { nettoyer } from '../../shared/nettoyage.js';
 import {
+  changementRepertoire,
   cleNpmrcInterdite,
   commandeNpm,
   contexteGel,
@@ -252,6 +253,10 @@ async function verifierArbre(
         signaler('commande : npm run <nom> avec un script existant attendu');
       else if (estObjet(scripts) && installeDependances(etape.commande, scripts))
         signaler('commande : installation de dépendances interdite');
+      if (estObjet(scripts)) {
+        const probleme = changementRepertoire(etape.commande, scripts);
+        if (probleme) signaler(`commande : ${probleme}`);
+      }
       if (npmrc && !npmrc.mode?.startsWith('100')) signaler('.npmrc doit être un fichier régulier');
       if (cleInterdite) signaler(`.npmrc : clé ${cleInterdite} interdite`);
     }

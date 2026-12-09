@@ -26,6 +26,7 @@ interface OptionsGate {
   go?: string;
   planStructure?: readonly PasPlan[];
   commande: string;
+  verifierDepot?: () => Promise<string[]>;
   delaiMs: number;
   graceMs?: number;
   listerProcessus?: (depot: string) => Promise<number[]>;
@@ -45,6 +46,7 @@ export interface ResultatGate {
   journal: string;
   fichiersAcceptation?: string[];
   erreurIsolation?: string;
+  changementsDepot?: string[];
   echafaudages?: { id: string; codeSortie: number | null; dureeMs: number }[];
 }
 
@@ -232,6 +234,7 @@ export async function lancerGate({
   go,
   planStructure,
   commande,
+  verifierDepot,
   delaiMs,
   graceMs = 5_000,
   listerProcessus = processusDansWorktree,
@@ -242,6 +245,7 @@ export async function lancerGate({
   const debut = performance.now();
   let codeSortie: number | null = null;
   let journal = '';
+  let changementsDepot: string[] | undefined;
   let fichiersAcceptation: string[] | undefined;
   const pas = (planStructure ?? []).filter((pas) => pas.type === 'echafaudage');
   const echafaudages: NonNullable<ResultatGate['echafaudages']> = [];
@@ -252,9 +256,22 @@ export async function lancerGate({
       codeSortie,
       journal,
       dureeMs: performance.now() - debut,
+      ...(changementsDepot?.length && { changementsDepot }),
       ...(echafaudages.length > 0 && { echafaudages }),
       ...(fichiersAcceptation === undefined ? {} : { fichiersAcceptation }),
     };
+  }
+
+  function ajouterLigne(texte: string) {
+    const ligne = tronquerJournal(`\n${texte}\n`, journalMaxOctets);
+    journal = tronquerJournal(journal, journalMaxOctets - Buffer.byteLength(ligne)) + ligne;
+  }
+
+  async function depotModifie(): Promise<boolean> {
+    changementsDepot = await verifierDepot?.();
+    if (!changementsDepot?.length) return false;
+    ajouterLigne(`Changements du dépôt : ${changementsDepot.join(', ')}`);
+    return true;
   }
 
   async function evaluerEchafaudages(
@@ -265,10 +282,6 @@ export async function lancerGate({
       Object.entries(environnement).filter(([nom]) => !/^(?:npm_config_|node_options$)/i.test(nom)),
     );
     const npm = await trouverNpm(base.PATH ?? '');
-    function ajouterLigne(texte: string) {
-      const ligne = tronquerJournal(`\n${texte}\n`, journalMaxOctets);
-      journal = tronquerJournal(journal, journalMaxOctets - Buffer.byteLength(ligne)) + ligne;
-    }
     for (const etape of pas) {
       const nom = commandeNpm.exec(etape.commande)?.[1];
       let probleme: string | undefined;
@@ -313,6 +326,7 @@ export async function lancerGate({
         );
         echafaudages.push({ id: etape.id, codeSortie, dureeMs: performance.now() - debutPas });
         journal += trace;
+        if (await depotModifie()) return 'cannot_evaluate';
         const statut = await gitSujet(depot, ['status', '--porcelain', '--untracked-files=no']);
         if (!statut.ok) return 'cannot_evaluate';
         if (statut.stdout) {
@@ -321,6 +335,7 @@ export async function lancerGate({
         }
         return codeSortie === 0 ? 'pass' : 'fail';
       });
+      if (execution === 'cannot_evaluate') return execution;
       if ((await lireTete(depot)) !== tete || signal?.aborted) return 'cannot_evaluate';
       if (execution !== 'pass') return execution;
     }
@@ -349,6 +364,7 @@ export async function lancerGate({
     // Le TMPDIR isolé disparaît avant les relectures Git, y compris celles des preuves.
     const execution = await (env ? executer(env) : avecEnvironnementGate(executer));
     ({ codeSortie, journal } = execution);
+    if (await depotModifie()) return resultat('cannot_evaluate');
     if (codeSortie === null || (await lireTete(depot)) !== tete) return resultat('cannot_evaluate');
     if (codeSortie !== 0) return resultat('fail');
     if (pas.length) {
