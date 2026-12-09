@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Accord du lab sur la révision 1 (DM 118432), avec deux reliquats repris en DM144 : `--ignore-scripts` et `.npmrc`.** Révision 1, 8 décembre 2026 : la relecture du lab (DM 118429) reprise dans DM140, DM141, DM143, DM144, DM145 et DM146, avec quatre e2e de plus en 76.8. Le point bloquant, la commande d'échafaudage, est fermé en DM144.** Révision 0, 8 décembre 2026. C'est un sujet de la note d'idéation du 17 novembre (§3 ter, §3 quater, §12.1 et §13). Julien l'a désigné comme suivant après la sortie de GitHub, et il a dit de continuer le 8 décembre. Le lab a été prévenu avant le plan (DM 118426). Deux choix attendent Julien (§5). **Le plan est soumis à Julien et au lab avant tout code.** |
+| État | **Livré sur `feat/76-planificateur`, 9 décembre 2026**, de 76.1 à 76.8 avec leurs suites (76.4b, 76.5a à 76.5f, 76.6b à 76.6e, 76.7b). Chaque point est relu par le lab (DM 118429 à 119049). **Accord du lab sur la révision 1 (DM 118432), avec deux reliquats repris en DM144 : `--ignore-scripts` et `.npmrc`.** Révision 1, 8 décembre 2026 : la relecture du lab (DM 118429) reprise dans DM140, DM141, DM143, DM144, DM145 et DM146, avec quatre e2e de plus en 76.8. Le point bloquant, la commande d'échafaudage, est fermé en DM144.** Révision 0, 8 décembre 2026. C'est un sujet de la note d'idéation du 17 novembre (§3 ter, §3 quater, §12.1 et §13). Julien l'a désigné comme suivant après la sortie de GitHub, et il a dit de continuer le 8 décembre. Le lab a été prévenu avant le plan (DM 118426). Deux choix attendent Julien (§5). **Le plan est soumis à Julien et au lab avant tout code.** |
 | Emplacement final | `docs/chantiers/76-planificateur.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 75. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. |
@@ -195,9 +195,21 @@ Le contrôle porte sur le plan final de la boucle, c'est-à-dire l'étape `plan`
 
 Le périmètre dérivé, la couverture de l'acceptation par pas, le rang de départ, `boucle.effort_rang`.
 
+**Suites livrées.**
+- **76.6b :** un pas n'est couvert que par un commit marqué qui apporte un fichier de test sous `chemins`, présent à HEAD. Sans aucun trailer, tous les pas sont manquants. La preuve d'un point porte sur l'union de ses commits, et un point sans fichier rend `cannot_evaluate`.
+- **76.6c :** la preuve ne rend pas de verdict sur un historique entrelacé. Pour chaque paire (premier commit marqué, commit de rejeu), si `git diff --name-only` sort de `chemins`, le point rend `cannot_evaluate`, ce qui couvre aussi les fusions. Le cache a pour clé la paire. L'option qui rejouait le test sur l'arbre de base est abandonnée : un helper hors de `chemins` y donnait un faux `fail_to_pass`.
+- **76.6d :** ces diffs et le `ls-tree` de head sont calculés avant la première preuve.
+- **76.6e :** un renommage ou une suppression par un commit marqué est retiré de l'union.
+
 ### 76.7 Les leçons de planification (DM146)
 
 Les faits dans le récit de rétro, le domaine `planification`, et la relecture par le dossier.
+
+**Livré.**
+- La section « Faits de planification » est écrite par le daemon, sans modèle, et seulement pour `aid-plan/1`. Elle contient au plus 5 éléments par liste et 160 caractères par élément, et `nettoyer` passe sur chaque valeur venue d'un agent.
+- La rétro garde au plus 2 leçons de planification.
+- Une écriture d'un run sous `lesson/` reçoit le statut `candidat`. Le dossier écarte les pages `lesson/` dont le dernier auteur est un run.
+- **76.7b :** sous `lesson/`, un jeton de run ne peut que créer une page. append, replace, force et DELETE donnent 403 (lab, DM 119019).
 
 ### 76.8 Les e2e de scénario
 
@@ -208,6 +220,8 @@ Avec le faux agent de la boucle :
 - un plan qui ajoute un script npm, puis l'appelle en échafaudage, et qui est refusé ;
 - un dossier tronqué qui dit ce qui a été coupé ;
 - une proposition de leçon non acceptée, absente du dossier suivant (lab, DM 118429).
+
+**Livré** dans `e2e/boucle-planificateur.spec.ts`, avec un septième scénario : un plan infaisable escaladé après deux reprises. Le rang de départ et la rétro sont couverts par Vitest (`passage-service`, `memory-recit` et `memory-retro`).
 
 ## 5. Questions à Julien
 
@@ -223,10 +237,12 @@ Le lab est d'accord avec les deux recommandations (DM 118429). **Julien a choisi
 - La table `boucle_etapes` n'accepte que certaines issues (migration 041). Une nouvelle étape ou une nouvelle issue passe par une migration.
 - Les testeurs Codex écrivent parfois un objet imbriqué dans `expect.objectContaining` comme une égalité exacte : le brief le leur interdit.
 - Aucun vrai nom de cell, de projet ou d'hôte dans les fixtures (gardes 49 et 54).
+- `gate:e2e` exige Node 22 dans le PATH : l'empaquetage de `package-server.sh` refuse les autres versions, à cause de l'ABI des natifs.
+- Sous un TMPDIR qui contient un `.git` protégé, `update-check` et `install` se croient dans un dépôt. Ces échecs viennent de l'environnement, pas du code.
 
 ## 7. Fini quand
 
-- Une boucle lancée avec une demande produit un dossier, une page de découverte vérifiée, puis un plan `aid-plan/1` accepté par la faisabilité, et va jusqu'au merge sur preuves en e2e.
-- Un plan infaisable est repris avec les messages exacts, puis escaladé après deux reprises.
-- Le rang de départ suit l'effort déclaré, et la rétro propose une leçon de planification après une escalade.
-- Le lab a relu le plan et le diff. La CI est verte.
+- [x] Une boucle lancée avec une demande produit un dossier, une page de découverte vérifiée, puis un plan `aid-plan/1` accepté par la faisabilité, et va jusqu'au merge sur preuves en e2e.
+- [x] Un plan infaisable est repris avec les messages exacts, puis escaladé après deux reprises.
+- [x] Le rang de départ suit l'effort déclaré, et la rétro propose une leçon de planification après une escalade.
+- [ ] Le lab a relu le plan et le diff. La CI est verte.
