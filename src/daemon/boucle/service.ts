@@ -495,6 +495,14 @@ export class ServiceBoucle {
     return resultat.stdout;
   }
 
+  // Les fichiers modifiés ou non suivis du worktree, nommés dans les constats d'une escalade.
+  private async fichiersNonPropres(sujet: Sujet): Promise<string[]> {
+    const statut = await this.git(sujet, 'status', '--porcelain', '--untracked-files=all');
+    const lignes = statut.split('\n').filter((ligne) => ligne.trim());
+    const premiers = lignes.slice(0, 10).map((ligne) => `Worktree non propre : ${ligne.trim()}`);
+    return lignes.length > 10 ? [...premiers, `(+${lignes.length - 10} autres)`] : premiers;
+  }
+
   private async manifeste(sujet: Sujet, tete: string) {
     return (parse(await this.git(sujet, 'show', '--end-of-options', `${tete}:agent.yml`)) ??
       {}) as {
@@ -2258,8 +2266,8 @@ export class ServiceBoucle {
       return;
     }
     if (etape.agentId) await this.deps.agents.arreter(etape.agentId);
-    if (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))
-      return this.escalader(boucle, 'scope');
+    const sale = await this.fichiersNonPropres(sujet);
+    if (sale.length) return this.escalader(boucle, 'scope', sale);
     if (texteFinal?.trim()) await this.enregistrerReponse(boucle, sujet, 'plan', texte);
     etat.plan = texte;
     etat.planStructure = resultat.pas;
@@ -2396,12 +2404,12 @@ export class ServiceBoucle {
       await this.appliquer(boucle, sujet, { type: 'tests_modifies', tete, refus: refusDev });
       return;
     }
-    if (
-      (artefact || constats.length) &&
-      (await this.git(sujet, 'status', '--porcelain', '--untracked-files=all'))
-    ) {
-      await this.escalader(boucle, 'scope');
-      return;
+    if (artefact || constats.length) {
+      const sale = await this.fichiersNonPropres(sujet);
+      if (sale.length) {
+        await this.escalader(boucle, 'scope', sale);
+        return;
+      }
     }
     if (constats.length) {
       if (pasSansTest.length)

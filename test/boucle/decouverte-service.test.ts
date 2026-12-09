@@ -810,3 +810,17 @@ test('le GO escalade avec scope si la tête diffère de la découverte validée'
   expect((await t.commanderBoucle(courant, 'go')).statusCode).toBe(409);
   expect(t.etat().etat).toMatchObject({ phase: 'escalade', escalade: { raison: 'scope' } });
 }, 15_000);
+
+test('un worktree non propre après le plan escalade avec scope en nommant les fichiers', async () => {
+  const t = await temoin();
+  await attendreValidation(t);
+  expect((await t.commanderBoucle(courant, 'valider-decouverte')).statusCode).toBe(200);
+  writeFileSync(join(t.worktree, 'brouillon-oublie.md'), 'Un fichier non suivi.');
+  await t.finir(1, '# Plan\n\nPréparer le carnet.' + blocPlanAid(['note.md']));
+  await t.attendrePhase('escalade');
+  expect(t.etat().etat).toMatchObject({
+    phase: 'escalade',
+    escalade: { raison: 'scope' },
+    constats: ['Worktree non propre : ?? brouillon-oublie.md'],
+  });
+}, 15_000);
