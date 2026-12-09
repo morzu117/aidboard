@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -88,7 +88,7 @@ async function lancer(depot: string, base: string, ...options: string[]) {
 }
 
 describe('prouverAcceptation (67.4)', () => {
-  test('rend les preuves dans l’ordre des points et prend les fichiers du premier commit marqué', async () => {
+  test('rend les preuves dans l’ordre des points et prend les fichiers de tous les commits marqués', async () => {
     const { depot, base } = initialiser();
     const fichierSuivant = 'test/suivant.test.ts';
     ecrire(depot, fichierSuivant, 'source\n');
@@ -110,10 +110,56 @@ describe('prouverAcceptation (67.4)', () => {
       },
     });
     expect(preuves).toMatchObject([
-      { base: premier, head, outcome: 'pass', fail_to_pass: [fichier] },
+      {
+        base: premier,
+        head,
+        outcome: 'fail',
+        fail_to_pass: [fichier],
+        suites: { head: { ids: [fichier, 'test/ajout.test.ts'] } },
+      },
       { base: second, head, outcome: 'pass', fail_to_pass: [fichierSuivant] },
     ]);
   });
+});
+
+test.each([false, true])(
+  '76.6b : preuve d’un point marqué par un commit vide avec complément (%s)',
+  async (complement) => {
+    const { depot, base } = initialiser();
+    git(depot, 'commit', '--allow-empty', '-qm', 'Recette vide', '-m', 'Acceptation: 1.2');
+    if (complement) ecrire(depot, fichier, 'source\n');
+    const marque = complement ? commettre(depot, 'Recette du point', '1.2') : undefined;
+    ecrire(depot, source, 'critère satisfait\n');
+    const head = commettre(depot, 'Développement');
+    const { produirePreuves } = await import('../src/acceptation/preuve.js');
+    const rapports = await produirePreuves({
+      depot,
+      base,
+      chemins: ['test/'],
+      lancer: { 'test/': commande },
+    });
+    expect(rapports).toMatchObject([
+      {
+        point: '1.2',
+        preuve: {
+          outcome: complement ? 'pass' : 'cannot_evaluate',
+          commands: complement
+            ? [
+                { head: marque, exit: 1 },
+                { head, exit: 0 },
+              ]
+            : [],
+          fail_to_pass: complement ? [fichier] : [],
+          suites: { head: { ids: complement ? [fichier] : [] } },
+        },
+      },
+    ]);
+  },
+);
+
+test('76.6b : le rôle acceptation prescrit un seul id par trailer', () => {
+  const role = readFileSync(new URL('../kernel/roles/acceptation.md', import.meta.url), 'utf8');
+  expect(role.replace(/\s+/g, ' ')).toContain('un trailer `Acceptation:` par pas, avec un seul id');
 });
 
 describe('runAcceptation preuve (67.4)', () => {

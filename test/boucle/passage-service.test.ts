@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import { transition } from '../../src/daemon/boucle/etat.js';
 import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
 import { lireDerniere } from '../../src/daemon/boucle/depot.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
@@ -265,6 +266,9 @@ boucle: { livraison: ${merge ? 'preuves' : 'humain'}, delais: { merge: 1 }${eche
     service,
     modifierReglageSurDisque(effort: string) {
       writeFileSync(join(depot, 'agent.yml'), manifeste.replace(effortRang!, effort));
+    },
+    commitVide(id: string) {
+      sh(depot, 'commit', '--allow-empty', '-qm', 'Recette vide', '-m', `Acceptation: ${id}`);
     },
     commitTrailers(fichier: string, ...trailers: string[]) {
       mkdirSync(join(depot, 'test'), { recursive: true });
@@ -987,6 +991,54 @@ test.each([
   20_000,
 );
 
+test.each([false, true])(
+  '76.6b : un commit vide est couvert seulement si un autre commit apporte un test (%s)',
+  async (complement) => {
+    const montage = monter();
+    await montage.go({ texte: textePlan(pasNote) });
+    montage.commitVide(pasNote.id);
+    if (complement) montage.commitTrailers('note', `Acceptation: ${pasNote.id}`);
+    await montage.rendreHandoff('acceptation', {
+      ...recette,
+      points: [{ point: pasNote.id, etat: 'couvert' }],
+    });
+    await montage.finir();
+    if (complement) {
+      expect(montage.lire().phase).toBe('dev');
+    } else {
+      expect(montage.lire().phase).toBe('acceptation');
+      const constat = `Point ${pasNote.id} sans fichier de test`;
+      expect(montage.message()).toContain(constat);
+      await montage.finir();
+      expect(montage.lire()).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'acceptation_incomplete', constats: [constat] },
+      });
+    }
+  },
+  20_000,
+);
+
+test.each([false, true])(
+  '76.6b : sans trailer, la reprise dépend du plan structuré (%s)',
+  async (structure) => {
+    const montage = monter();
+    await montage.go(
+      structure ? { texte: textePlan(pasNote, pasAnnexe) } : { texte: ancienPlan, ancien: true },
+    );
+    await livrerTrailers(montage);
+    expect(montage.lire().phase).toBe('acceptation');
+    if (structure)
+      expect(montage.message()).toContain(`Points manquants : ${pasNote.id}, ${pasAnnexe.id}`);
+    await montage.finir();
+    expect(montage.lire()).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: structure ? 'acceptation_incomplete' : 'ambiguity' },
+    });
+  },
+  20_000,
+);
+
 test('76.6 : la relance accepte le complément de couverture sur un autre commit', async () => {
   const montage = monter();
   await montage.go({ texte: textePlan(pasNote, pasAnnexe) });
@@ -1086,6 +1138,34 @@ test('76.6 : l’effort fort de l’échafaudage relève le départ et le dev mo
   }
   rangs.push(montage.lire().etapeCourante?.echelle?.rang);
   expect(rangs).toEqual([2, 2, 2, 3]);
+}, 20_000);
+
+test('76.6b : une acceptation relancée conserve le rang atteint par le dev', async () => {
+  const montage = monter({ echelle: echelleTrois, issueGate: 'fail' });
+  await montage.go({ texte: textePlan(pasNote) });
+  await livrerTrailers(montage, pasNote.id);
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(1);
+  for (let essai = 1; essai <= 3; essai++) {
+    await montage.livrerDev(`Note fictive, essai ${essai}.\n`);
+  }
+  expect(montage.lire().etapeCourante?.echelle?.rang).toBe(2);
+  const { etat } = lireDerniere(montage.db, sujet)!;
+  expect(etat.rangDepart).toBe(1);
+
+  // Le pilote ne relance pas lui-même l’acceptation sur tests_modifies.
+  const acceptation = etat.etapes.findLast(({ type }) => type === 'acceptation')!;
+  const reprise = {
+    ...etat,
+    phase: 'acceptation' as const,
+    etapes: [...etat.etapes, { ...acceptation, tentative: acceptation.tentative + 1, issue: null }],
+  };
+  const suite = transition(
+    reprise,
+    { type: 'etape_terminee', etape: 'acceptation', tete: etat.tete },
+    2_000,
+  );
+  expect(suite.etat.phase).toBe('dev');
+  expect(suite.etat.etapes.at(-1)?.echelle?.rang).toBe(2);
 }, 20_000);
 
 test('76.6 : les échecs de fond de l’acceptation font monter depuis le rang de départ', async () => {
