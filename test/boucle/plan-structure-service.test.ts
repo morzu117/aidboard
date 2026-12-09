@@ -1035,3 +1035,14 @@ describe.each(['gate', 'echafaudage'] as const)(
     });
   },
 );
+
+test('76.7 : garde dans la boucle les problèmes des reprises après validation du plan', async () => {
+  const t = await temoin();
+  const premier = await t.refuser(await t.lancer(), ancienPlan);
+  const second = await t.refuser(premier.pid, plan([code({ lit: ['introuvable.md'] })]));
+  await t.accepter(plan(), [code()], second.pid);
+  expect(t.etat().etat).toHaveProperty('refusPlan', {
+    total: 2,
+    derniers: [premier, second].map(({ problemes }) => ({ problemes, autres: 0 })),
+  });
+});

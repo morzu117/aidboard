@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { afterEach, expect, test, vi } from 'vitest';
+import { assemblerDossier } from '../src/daemon/boucle/dossier.js';
 import { MemoryMirror } from '../src/daemon/memory/mirror.js';
 import { renderMarkdown } from '../src/daemon/memory/store.js';
 import { issueRunToken } from '../src/daemon/security.js';
@@ -378,4 +379,24 @@ test('links rend les deux sens, y compris pour une page absente reliée, sans jo
   });
   expect((await links('projet/plan/inconnue')).statusCode).toBe(404);
   expect(t.db.prepare('SELECT * FROM memory_usage').all()).toEqual([]);
+});
+
+test('76.7 : une leçon écrite par un run de rétro reste candidate hors du dossier', async () => {
+  t = await startTestDaemon();
+  seedRun('retro');
+  const slug = 'lesson/planification/reprise';
+  const acceptee = 'lesson/planification/verification';
+  const h = runHeaders('run_1');
+  expect((await put(slug, { text: 'Conseil du run.' }, h)).statusCode).toBe(201);
+  expect(
+    (await put(slug, { text: '---\nstatut: accepte\n---\nSuite.', mode: 'append' }, h)).statusCode,
+  ).toBe(200);
+  expect((await put(acceptee, { text: 'Conseil accepté.' })).statusCode).toBe(201);
+  const { dossier, texte } = await assemblerDossier(
+    { titre: 'Conseil', namespace: 'a', racine: '.', tete: 'a'.repeat(40) },
+    { memoire: t.d.memory },
+  );
+  expect(dossier.leconsPlanification.retenues.map((page) => page.slug)).toEqual([acceptee]);
+  expect(texte).not.toContain(slug);
+  expect((await get(slug)).json().frontmatter.statut).toBe('candidat');
 });

@@ -333,7 +333,7 @@ test.each([false, true])(
 );
 
 test.each([false, true])(
-  '76.6c : un test supprimé reste non évalué avec lanceur (%s)',
+  '76.6e : une suppression marquée retire le test du point, avec lanceur (%s)',
   async (lanceur) => {
     const { depot, base } = initialiser();
     ecrire(depot, fichier, 'source\n');
@@ -350,7 +350,7 @@ test.each([false, true])(
     });
     expect(preuves[0]).toMatchObject({
       commands: [],
-      not_checked: [`${fichier} (absent de head)`],
+      not_checked: [],
       outcome: 'cannot_evaluate',
     });
   },
@@ -374,10 +374,10 @@ test('76.6c : rejoue un test renommé sous son nom présent à head', async () =
     lancer: { 'test/': commande },
   });
   expect(preuves[0]).toMatchObject({
-    not_checked: [`${fichier} (absent de head)`],
+    not_checked: [],
     fail_to_pass: [renomme],
     suites: { head: { ids: [renomme] } },
-    outcome: 'cannot_evaluate',
+    outcome: 'pass',
   });
 });
 
@@ -523,4 +523,43 @@ describe('runAcceptation preuve (67.4)', () => {
     expect(code).toBe(0);
     expect(JSON.parse(sortie.join('\n'))).toEqual({ preuves: [] });
   });
+});
+
+test('76.6d : prépare les deux diffs avant toute preuve et ne relance aucun git après l’écart', async () => {
+  const { depot, base } = initialiser();
+  const attributs = join(depot, '.git', 'info', 'attributes');
+  ecrire(
+    depot,
+    'lanceur.cjs',
+    "require('node:fs').writeFileSync(process.env.AID_TEMOIN_ATTRIBUTS, '* -text\\n');\n",
+  );
+  commettre(depot, 'Lanceur du témoin');
+  ecrire(depot, fichier, 'source\n');
+  commettre(depot, 'Première recette', '1.2');
+  ecrire(depot, 'test/autre.test.ts', 'source\n');
+  commettre(depot, 'Seconde recette', '1.2');
+
+  const { produirePreuves } = await import('../src/acceptation/preuve.js');
+  const { git: lireGit } = await import('../src/acceptation/verifier.js');
+  const { preparerControleMetadonnees } = await import('../src/daemon/boucle/controles.js');
+  const verifierDepot = await preparerControleMetadonnees(depot);
+  const appels: string[] = [];
+  const [rapport] = await produirePreuves(
+    { depot, base, chemins: ['test/'], lancer: { 'test/': 'node lanceur.cjs' } },
+    undefined,
+    { ...process.env, AID_TEMOIN_ATTRIBUTS: attributs },
+    undefined,
+    (racine, args) => {
+      appels.push(args.slice(0, 2).join(' '));
+      return lireGit(racine, args);
+    },
+    { verifierDepot },
+  );
+  expect(readFileSync(attributs, 'utf8')).toBe('* -text\n');
+  expect(rapport?.preuve.outcome).toBe('cannot_evaluate');
+  const premierWorktree = appels.indexOf('worktree add');
+  expect(
+    appels.slice(0, premierWorktree).filter((appel) => appel.startsWith('diff ')),
+  ).toHaveLength(2);
+  expect(appels.slice(premierWorktree)).toEqual(['worktree add']);
 });
