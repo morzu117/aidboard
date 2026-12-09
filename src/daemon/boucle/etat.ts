@@ -158,6 +158,7 @@ export interface EtatBoucle {
   formatPlan?: 'aid-plan/1';
   planStructure?: PasPlan[];
   rangDepart?: number;
+  premierDevApresGo?: true;
   dossiersCrees?: string[];
   erreursPlan?: number;
   gate: ResultatEtape | null;
@@ -258,7 +259,8 @@ export function transition(
       (evenement.type === 'go' ||
         (evenement.type === 'etape_terminee' &&
           evenement.etape === 'acceptation' &&
-          phase === 'dev'));
+          phase === 'dev' &&
+          etatDepart.premierDevApresGo));
     const reportAbandonne =
       reprendreReport && precedente?.reportAbsent ? precedente.fournisseurReport : undefined;
     const tentative = (precedente?.tentative ?? 0) + 1;
@@ -267,6 +269,7 @@ export function transition(
     return {
       etat: {
         ...etatDepart,
+        ...(phase === 'dev' && etatDepart.premierDevApresGo && { premierDevApresGo: undefined }),
         phase,
         ...(phase !== 'gate' &&
           reportAbandonne && {
@@ -353,7 +356,12 @@ export function transition(
     },
     go: () => {
       if (etat.phase !== 'attente_go') return inchange;
-      return lancer(etat.acceptation ? 'acceptation' : 'dev', etat, true);
+      const premierDevApresGo = etat.acceptation && etat.rangDepart !== undefined;
+      return lancer(
+        etat.acceptation ? 'acceptation' : 'dev',
+        { ...etat, ...(premierDevApresGo && { premierDevApresGo: true }) },
+        true,
+      );
     },
     plan_modifie: () => {
       if (

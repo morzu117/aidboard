@@ -235,30 +235,30 @@ export async function produirePreuves(
   depot = await racineDepot(depot, lireGit);
   const head = (await lireGit(depot, ['rev-parse', 'HEAD'])).trim();
   const commits = await lireCommits(depot, base, head, lireGit);
-  const points = new Map<string, (typeof commits)[number]>();
-  for (const commit of commits) {
-    for (const point of commit.points) {
-      if (!points.has(point)) points.set(point, commit);
+  const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
+  const points = new Map<string, { base: string; fichiers: Map<string, string> }>();
+  for (const { sha, points: marques, changements } of commits) {
+    const fichiers = changements
+      .filter(({ statut }) => statut !== 'D')
+      .map(({ fichier, destination }) => destination ?? fichier)
+      .filter((fichier) => prefixes.some((prefixe) => fichier.startsWith(prefixe)));
+    for (const point of marques) {
+      const detail = points.get(point) ?? { base: sha, fichiers: new Map<string, string>() };
+      for (const fichier of fichiers) detail.fichiers.set(fichier, sha);
+      points.set(point, detail);
     }
   }
   const repo = await nomDepot(depot, lireGit);
-  const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
   const commandes = Object.entries(lancer).sort(([a], [b]) => b.length - a.length);
   const rapports = [];
-  for (const [point, commit] of [...points].sort(([a], [b]) =>
+  for (const [point, detail] of [...points].sort(([a], [b]) =>
     a.localeCompare(b, 'fr', { numeric: true }),
   )) {
-    const fichiers = new Set(
-      commit.changements
-        .filter(({ statut }) => statut !== 'D')
-        .map(({ fichier, destination }) => destination ?? fichier)
-        .filter((fichier) => prefixes.some((prefixe) => fichier.startsWith(prefixe))),
-    );
     const preuve: PreuveD5 = {
       schema_version: 1,
       repo,
       head,
-      base: commit.sha,
+      base: detail.base,
       outcome: 'pass',
       commands: [],
       not_checked: [],
@@ -270,7 +270,7 @@ export async function produirePreuves(
       fail_to_pass: [],
     };
     const fautes: string[] = [];
-    for (const fichier of fichiers) {
+    for (const [fichier, commit] of detail.fichiers) {
       const commande = commandes.find(([prefixe]) => fichier.startsWith(prefixe))?.[1];
       if (!commande) {
         preuve.not_checked.push(fichier);
@@ -282,7 +282,7 @@ export async function produirePreuves(
         .map((arg) => (arg === '{fichiers}' ? fichier : arg));
       const avant = await lancerDansWorktree(
         depot,
-        commit.sha,
+        commit,
         argv,
         delai,
         env,
@@ -312,7 +312,7 @@ export async function produirePreuves(
       if (avant.exit !== 0 && apres.exit === 0) preuve.fail_to_pass!.push(fichier);
     }
     if (fautes.length) preuve.outcome = 'fail';
-    else if (preuve.not_checked.length) preuve.outcome = 'cannot_evaluate';
+    else if (!detail.fichiers.size || preuve.not_checked.length) preuve.outcome = 'cannot_evaluate';
     rapports.push({ point, preuve, fautes });
   }
   return rapports;

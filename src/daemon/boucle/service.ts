@@ -32,7 +32,7 @@ import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { lireChemins, lireLanceurs } from '../../cli/commands/acceptation.js';
 import { verifierBarrieres } from '../../acceptation/barrieres.js';
-import { lireCommits, verifierAcceptation } from '../../acceptation/verifier.js';
+import { verifierAcceptation } from '../../acceptation/verifier.js';
 import type { Db } from '../db.js';
 import { AidHttpError } from '../errors.js';
 import type { ConversationEvent } from '../../shared/conversation.js';
@@ -2308,15 +2308,28 @@ export class ServiceBoucle {
     const pasCode = contexte.message.pasCode;
     const constats = [];
     if (etape.type === 'acceptation' && handoff?.outcome === 'pass' && pasCode) {
-      const commits = await lireCommits(sujet.worktree, contexte.gate.go, 'HEAD', gitBoucle);
-      if (commits.some(({ trailerAcceptation }) => trailerAcceptation)) {
-        const attendus = new Set(pasCode.map(({ id }) => id));
-        const marques = new Set(commits.flatMap(({ points }) => points));
-        const manquants = [...attendus].filter((id) => !marques.has(id));
-        const inconnus = [...marques].filter((id) => !attendus.has(id));
-        if (manquants.length) constats.push(`Points manquants : ${manquants.join(', ')}`);
-        if (inconnus.length) constats.push(`Points inconnus : ${JSON.stringify(inconnus)}`);
+      const { base, chemins } = contexte.gate.acceptation!;
+      const { points } = await verifierAcceptation({
+        depot: sujet.worktree,
+        base,
+        chemins,
+        lireGit: gitBoucle,
+      });
+      const attendus = new Set(pasCode.map(({ id }) => id));
+      const marques = new Map(Object.entries(points));
+      const prefixes = chemins.map((chemin) => chemin.replace(/\/+$/, '') + '/');
+      const manquants = [...attendus].filter((id) => !marques.has(id));
+      const inconnus = [...marques.keys()].filter((id) => !attendus.has(id));
+      if (manquants.length) constats.push(`Points manquants : ${manquants.join(', ')}`);
+      for (const id of attendus) {
+        const point = marques.get(id);
+        if (
+          point &&
+          !point.fichiers.some((fichier) => prefixes.some((prefixe) => fichier.startsWith(prefixe)))
+        )
+          constats.push(`Point ${id} sans fichier de test`);
       }
+      if (inconnus.length) constats.push(`Points inconnus : ${JSON.stringify(inconnus)}`);
     }
     if (artefact && !constats.length && etape.agentId)
       await this.deps.agents.arreter(etape.agentId);
