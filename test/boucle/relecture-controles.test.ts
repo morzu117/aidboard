@@ -8,8 +8,11 @@ import {
   comparerEmpreintes,
   empreinteEnvironnement,
   entreesGelees,
+  preparerControleMetadonnees,
+  releverDiff,
 } from '../../src/daemon/boucle/controles.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
+import { poserTemoinGitBoucle } from './temoin-git.js';
 
 let dossier: string;
 let home: string;
@@ -162,3 +165,55 @@ test('un FIFO dans un dossier relevé ne bloque pas l’empreinte', async () => 
   expect(performance.now() - debut).toBeLessThan(1_000);
   expect(empreinte).toHaveProperty([ordinaire]);
 }, 1_000);
+
+test('releverDiff détecte une modification gelée malgré le remplacement de la tête', async () => {
+  const { clone } = makeOriginAndClone(dossier);
+  commitFile(clone, 'agent.yml', 'gates: { gate: "node recette.js" }\n');
+  commitFile(clone, 'recette.js', '// avant');
+  const go = sh(clone, 'rev-parse', 'HEAD');
+  commitFile(clone, 'recette.js', '// après');
+  const tete = sh(clone, 'rev-parse', 'HEAD');
+  sh(clone, 'replace', tete, go);
+
+  expect((await releverDiff(clone, go, tete)).entrees).toContainEqual(
+    expect.objectContaining({ fichier: 'recette.js' }),
+  );
+});
+
+test.each(['app/(auth)/page.js', 'app/page,recette.js'])(
+  'le gate gèle le chemin suivi %s nommé entre guillemets',
+  async (fichier) => {
+    const { clone } = makeOriginAndClone(dossier);
+    commitFile(clone, 'agent.yml', `gates: { gate: 'node "${fichier}"' }\n`);
+    mkdirSync(dirname(join(clone, fichier)), { recursive: true });
+    commitFile(clone, fichier, '// avant');
+    const go = sh(clone, 'rev-parse', 'HEAD');
+    commitFile(clone, fichier, '// après');
+
+    expect((await releverDiff(clone, go, 'HEAD')).entrees).toContainEqual(
+      expect.objectContaining({ fichier }),
+    );
+  },
+);
+
+test('preparerControleMetadonnees relève les métadonnées communes et locales sans git au retour', async () => {
+  const { clone } = makeOriginAndClone(dossier);
+  const lie = join(dossier, 'lie');
+  sh(clone, 'worktree', 'add', '--detach', lie);
+  const commun = sh(lie, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  const gitDir = sh(lie, 'rev-parse', '--absolute-git-dir');
+  const temoin = poserTemoinGitBoucle(dossier, clone, 'commandes');
+  vi.stubEnv('PATH', temoin.chemin);
+  const verifier = await preparerControleMetadonnees(lie);
+
+  writeFileSync(join(commun, 'info', 'attributes'), '# modification fictive\n');
+  const avant = temoin.lire();
+  expect(avant.length).toBeGreaterThan(0);
+  expect(await verifier()).toEqual([join('.git', 'info', 'attributes')]);
+  writeFileSync(join(gitDir, 'config.worktree'), '[core]\n  bare = false\n');
+  expect(await verifier()).toEqual([
+    join('.git', 'info', 'attributes'),
+    join('.git', 'worktree', 'config.worktree'),
+  ]);
+  expect(temoin.lire()).toEqual(avant);
+});
