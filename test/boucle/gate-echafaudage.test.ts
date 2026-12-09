@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import * as controles from '../../src/daemon/boucle/controles.js';
 import { lancerGate } from '../../src/daemon/boucle/gate.js';
 import { environnementGate } from '../../src/daemon/boucle/git.js';
 import type { PasPlan } from '../../src/daemon/boucle/plan-structure.js';
@@ -364,5 +365,36 @@ test.each([true, false])(
     expect.soft(existsSync(join(depot, 'lance'))).toBe(disponible);
     expect.soft(resultat.issue).toBe(disponible ? 'pass' : 'fail');
     if (!disponible) expect(resultat.journal).toMatch(/pas 76\.3 :.*npm introuvable/i);
+  },
+);
+
+test.each(['gate', 'échafaudage'] as const)(
+  'vérifie les métadonnées avant tout Git après le %s',
+  async (origine) => {
+    const fichier = '.git/info/attributes';
+    const chemin = join(depot, fichier);
+    const commande = `printf '# témoin inerte\\n' > ${fichier}`;
+    const go = scripts({ premier: commande });
+    const gitApresEcriture: string[][] = [];
+    const gitSujet = controles.gitSujet;
+    vi.spyOn(controles, 'gitSujet').mockImplementation((racine, args) => {
+      if (existsSync(chemin)) gitApresEcriture.push(args);
+      return gitSujet(racine, args);
+    });
+    const verifierDepot = vi.fn(async () => (existsSync(chemin) ? [fichier] : []));
+    const options = {
+      ...(origine === 'gate' && { commande }),
+      verifierDepot,
+    };
+
+    const resultat = await lancer(go, origine === 'gate' ? [] : [pas('premier')], options);
+
+    expect(existsSync(chemin)).toBe(true);
+    expect.soft(gitApresEcriture).toEqual([]);
+    expect.soft(verifierDepot).toHaveBeenCalledTimes(origine === 'gate' ? 1 : 2);
+    expect(resultat).toMatchObject({
+      issue: 'cannot_evaluate',
+      journal: expect.stringContaining(fichier),
+    });
   },
 );

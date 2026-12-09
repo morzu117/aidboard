@@ -993,6 +993,34 @@ describe.each(['gate', 'echafaudage'] as const)(
       },
     );
 
+    test.each([
+      ['node scripts/a.js>out.txt', ['scripts/a.js']],
+      ['outil --setup=a.js,b.js', ['a.js', 'b.js']],
+    ] as const)('gèle les fichiers nommés dans %s', async (commande, fichiers) => {
+      const { depot, commettre, tete, annexes } = preparerCommande(commande);
+      for (const fichier of fichiers) commettre(fichier);
+      const go = tete();
+      for (const fichier of fichiers) commettre(fichier, 'contenu modifié');
+
+      const diff = await releverDiff(depot, go, tete(), annexes as PasPlan[]);
+      expect(diff.entrees).toEqual(
+        expect.arrayContaining(fichiers.map((fichier) => expect.objectContaining({ fichier }))),
+      );
+    });
+
+    test.each(['cd', 'pushd'])('contrôle le jeton %s dans un script appelé', async (jeton) => {
+      const { depot, tete, annexes } = preparerCommande(`${jeton} scripts && node a.js`);
+      const pas = [code(), ...annexes];
+      const resultat = await verifierPlan(plan(pas), depot, tete());
+
+      if (origine === 'gate') expect(resultat).toHaveProperty('pas', pas);
+      else
+        expect(resultat).toHaveProperty(
+          'problemes',
+          expect.arrayContaining([expect.stringMatching(new RegExp(`pas 76\\.3.*${jeton}`, 'i'))]),
+        );
+    });
+
     test('ignore un dossier et un fichier absent de l’arbre du GO', async () => {
       const { depot, commettre, tete, annexes } = preparerCommande(
         'node ./scripts; node ./scripts/nouveau.js',
