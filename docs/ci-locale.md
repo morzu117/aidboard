@@ -8,6 +8,8 @@ La CI d'A-I-D tourne sur l'hôte de CI, et non sur GitHub Actions (chantier 75).
 - **`aid-ci-statut`** observe et publie. Le service `aid-ci-statut.service` découvre les têtes de PR, démarre les jobs par l'unité modèle, lit leur issue par systemd et leur journal par journald, écrit les résultats, puis les publie comme check runs, au nom de la GitHub App. Il détient seul la clé de l'App.
 - **root** installe tout. Les fichiers installés appartiennent à root. `aid-ci` et `aid-ci-statut` peuvent les lire, jamais les écrire.
 
+Podman lance chaque conteneur de job avec `--init` pour que son PID 1 récolte les processus orphelins.
+
 ## Les emplacements
 
 | Chemin | Propriétaire | Mode | Contenu |

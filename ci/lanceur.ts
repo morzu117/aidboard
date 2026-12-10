@@ -170,6 +170,8 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
       ...job.env,
     };
     const options = [
+      // Le PID 1 récolte les orphelins, ce qui permet au job de tourner hors PID 1 comme dans Actions.
+      '--init',
       '--pull=never',
       '--http-proxy=false',
       '--image-volume=ignore',

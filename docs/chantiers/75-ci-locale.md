@@ -269,3 +269,9 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 - Une tête cassée a été jugée ROUGE avant la bascule.
 - Le compte des agents n'est plus dans le groupe sudo.
 - Le lab a relu les conditions de confiance.
+
+### 2026-12-10, point 75.6i
+
+Sur `main`, les gates locaux Node 22 et Node 24 échouent à l'arrêt des daemons détachés dans `test/cli.test.ts` et `test/cli-mem.test.ts`, alors qu'Actions est vert.
+Bash exécute sa dernière commande avec `exec` et laisse `npm` en PID 1. Le daemon orphelin reste zombie après son arrêt et `process.kill(pid, 0)` le détecte encore.
+La reproduction sur l'hôte laisse un zombie sans `--init` et aucun avec cette option. Le lanceur l'active pour tous les jobs.
