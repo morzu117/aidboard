@@ -522,6 +522,7 @@ describe('lanceur de CI locale (75.3b)', () => {
       const positionImage = argv.findIndex((argument) => references.includes(argument));
       expect(positionImage).toBeGreaterThan(0);
       const options = argv.slice(1, positionImage);
+      expect(options).toContain('--init');
       expect(
         options.filter(
           (arg) =>
