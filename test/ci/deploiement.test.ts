@@ -187,7 +187,7 @@ describe('déploiement de la CI locale', () => {
     commande(
       'git',
       `printf 'git %s\\n' "$*" >>"$AID_CI_DEPLOIE_RACINE/trace"
-printf '${tete}\\trefs/heads/main\\n'`,
+printf '%s\\trefs/heads/main\\n' "\${TETE:-${tete}}"`,
     );
     commande(
       'systemd-run',
@@ -233,7 +233,32 @@ esac`,
     expect(execution.status).toBe(0);
     expect(execution.stdout).toContain(`${tete} installé`);
     expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
-    expect(lire(`${etat}/historique`)).toBe(execution.stdout);
+    expect(existsSync(chemin(`${etat}/historique`))).toBe(false);
+    expect(lire(`${etat}/dernier`)).toBe(execution.stdout);
+  });
+
+  it('ne consigne qu’un déploiement pour deux passages sur la même tête', () => {
+    const premier = passage();
+    expect(premier.status, premier.stderr).toBe(0);
+
+    commande('date', 'echo 2026-12-11T12:10:00Z');
+    const second = passage();
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).toBe(`2026-12-11T12:10:00Z ${tete} installé\n`);
+    expect(lire(`${etat}/historique`)).toBe(premier.stdout);
+    expect(lire(`${etat}/dernier`)).toBe(second.stdout);
+  });
+
+  it('ajoute une ligne quand une nouvelle tête est déployée', () => {
+    const premier = passage();
+    expect(premier.status, premier.stderr).toBe(0);
+
+    const secondeTete = 'c'.repeat(40);
+    const second = passage({ TETE: secondeTete });
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).toContain(`${secondeTete} installé`);
+    expect(lire(`${etat}/historique`)).toBe(premier.stdout + second.stdout);
+    expect(lire(`${etat}/dernier`)).toBe(second.stdout);
   });
 
   it('déploie la tête déjà inscrite quand le drop-in hôte manque', () => {
@@ -393,7 +418,11 @@ esac`,
     expect(lire('trace')).not.toContain('systemctl');
     ecrire(fichierDepot, valide);
     ecrire('trace', '');
-    expect(passage().stdout).toContain(`${tete} refusé:`);
+    const dejaRefuse = passage();
+    expect(dejaRefuse.status).toBe(1);
+    expect(dejaRefuse.stdout).toContain(`${tete} refusé:`);
+    expect(lire(`${etat}/historique`)).toBe(refus.stdout);
+    expect(lire(`${etat}/dernier`)).toBe(dejaRefuse.stdout);
     expect(lire('trace')).not.toContain('systemd-run');
   });
 

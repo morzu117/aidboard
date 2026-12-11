@@ -119,10 +119,14 @@ vérifie le mappage utilisateur, l'écriture du runtime et l'absence de lecture 
 la clé sous `aid-ci`. En cas d'échec, le paquet et les drop-ins précédents sont
 restaurés. Le superviseur retrouve son état initial et une tête annulée par son
 arrêt est rejugée. Le lanceur reconstruit les images dont les recettes ou leurs
-entrées ont changé. Les passages se lisent avec
-`journalctl -u aid-ci-deploie.service` ou dans
-`/var/lib/aid-ci-deploie/historique`. Une tête refusée par la validation reste
-refusée après un redémarrage.
+entrées ont changé. Tous les passages se lisent avec
+`journalctl -u aid-ci-deploie.service`.
+`/var/lib/aid-ci-deploie/historique` consigne les déploiements réussis, les
+premiers refus, les annulations et leurs restaurations éventuelles. Les passages
+sur une tête déjà installée ou déjà refusée laissent ce fichier intact.
+`/var/lib/aid-ci-deploie/dernier` contient le résultat du dernier passage,
+utilisé par l'installateur. Une tête refusée par la validation reste refusée
+après un redémarrage.
 
 Le déployeur se met à jour en relançant l'installateur depuis un clone vérifié
 par l'administrateur. Pour modifier les unités de base `aid-ci-job@.service`
