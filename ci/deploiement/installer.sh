@@ -47,11 +47,13 @@ install -o root -g root -m 0644 "$installation/$timer" "$unites/"
 superviseur=aid-ci-statut.service
 systemctl daemon-reload
 systemctl stop "$superviseur"
+# Efface le résultat précédent avant de lancer le service.
+install -o root -g root -m 0644 /dev/null "$etat/dernier"
 exec 9>&-
 code=0
 systemctl start aid-ci-deploie.service || code=$?
 echo 'Résultat du premier passage et de la sonde'
-resultat=$(tail -n 1 -- "$etat/historique")
+resultat=$(<"$etat/dernier")
 printf '%s\n' "$resultat"
 if (( code == 0 )) && [[ $resultat == *' installé' ]]; then
     if systemctl is-enabled --quiet "$superviseur"; then

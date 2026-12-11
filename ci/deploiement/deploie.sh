@@ -48,6 +48,7 @@ statut_arrete=0
 statut_relance=0
 version_posee=0
 commis=0
+sans_changement=0
 
 echanger() {
     python3 -I "$outils/echange.py" "$1" "$2"
@@ -104,11 +105,14 @@ terminer() {
     fi
     ligne="$(date -u +%FT%TZ) $sha $resultat"
     printf '%s\n' "$ligne" >&8
-    printf '%s\n' "$ligne" >>"$etat/historique" || code=1
+    if (( ! sans_changement )); then
+        printf '%s\n' "$ligne" >>"$etat/historique" || code=1
+    fi
+    printf '%s\n' "$ligne" >"$etat/dernier" || code=1
     exit "$code"
 }
 trap terminer EXIT
-trap 'resultat=annulé:interruption; exit 1' INT TERM
+trap 'sans_changement=0; resultat=annulé:interruption; exit 1' INT TERM
 
 annuler() {
     resultat="annulé:$1"
@@ -150,10 +154,12 @@ sha=${BASH_REMATCH[1]}
 if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]] &&
     grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf"; then
     resultat=installé
+    sans_changement=1
     exit 0
 fi
 if [[ -f $etat/refus/$sha ]]; then
     resultat="refusé:$(<"$etat/refus/$sha")"
+    sans_changement=1
     exit 1
 fi
 
