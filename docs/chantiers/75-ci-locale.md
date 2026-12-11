@@ -311,3 +311,5 @@ L'installateur démarre le superviseur après un passage `installé` uniquement 
 son unité est activée. Il le laisse arrêté en cas d'échec et affiche son état.
 
 ### 2026-12-11 — 75.6l. L'installateur vérifie le refus explicite de sudo sur Debian trixie.
+
+### 2026-12-11 — 75.6m. Le contrôle exige le code 2 de `getent passwd` pour accepter un compte absent, affiche le diagnostic de sudo en cas de refus et précise son périmètre.
