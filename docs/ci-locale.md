@@ -78,19 +78,28 @@ pose les fichiers sous `/opt/aid-ci-deploie/` et attend le premier passage avant
 d'activer le timer. Il arrête le superviseur avant ce passage. Si le résultat
 est `installé`, il démarre le superviseur seulement si son unité est activée.
 En cas d'échec, il indique que le superviseur reste arrêté. Dans les deux cas,
-il affiche son état. L'hôte utilise Bash, Python 3 et GNU coreutils avec
-`mv --exchange --no-copy` (disponible sur Debian 13). Node est celui de
-`/opt/aid-ci/node/bin`.
+il affiche son état. L'hôte utilise Bash, Python 3, GNU coreutils et glibc 2.28
+ou plus. La bascule atomique utilise `renameat2(RENAME_EXCHANGE)` via
+`python3 -I` sur les systèmes de fichiers qui prennent en charge cet échange.
+Node est celui de `/opt/aid-ci/node/bin`.
 
-Le déployeur construit sous `aid-ci-deploie`, dans une unité transitoire isolée.
+Le déployeur construit sous `aid-ci-deploie`, dans une unité transitoire isolée qui
+masque la clé indiquée par la configuration de root.
 Root copie les six fichiers du paquet et vérifie les directives de durcissement
 avant de remplacer le dossier des drop-ins, y compris ceux du banc. Une tête
 déjà inscrite dans `VERSION-main` déclenche tout de même le déploiement si
-`aid-ci-job@.service.d/60-hote.conf` manque. Les chemins d'écriture et de montage issus de
+`aid-ci-job@.service.d/60-hote.conf` manque ou date d'avant le socle root.
+Dans ce fichier, root impose `ProtectSystem=strict`, `ProtectHome=tmpfs`,
+`PrivateTmp=yes` et `ReadWritePaths=/var/lib/aid-ci`. Les trois réglages de
+protection du 60 priment sur ceux du 50.
+Les chemins d'écriture et de montage issus de
 `main` sont confinés à `/var/lib/aid-ci` et doivent avoir des répertoires parents
 contrôlés par root. Le relevé de l'hôte protège séparément le domicile du
-superviseur, masque les exécutables setuid/setgid qui appartiennent à root et
-rend le runtime de Podman accessible. Un chemin à masquer qui ne peut pas être
+superviseur et rend le runtime de Podman accessible. Il masque les exécutables
+setuid/setgid de root sur les montages relevés dans `/proc/self/mountinfo`.
+L'inventaire écarte les montages `nosuid`, les arbres `/proc`, `/sys`, `/dev`,
+`/run` et les types `proc`, `sysfs`, `devtmpfs`, `cgroup2`, `tmpfs` et
+`overlay`. Un chemin à masquer qui ne peut pas être
 représenté dans un drop-in annule le déploiement.
 
 La bascule attend jusqu'à 90 minutes que les jobs se terminent. La sonde

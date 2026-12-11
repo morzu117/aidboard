@@ -43,7 +43,7 @@ chmod 0644 "$etat/historique"
 for fichier in deploie.sh installer.sh; do
     install -o root -g root -m 0755 "$source_deploiement/$fichier" "$installation/$fichier"
 done
-for fichier in artefacts.py aid-ci-deploie.service aid-ci-deploie.timer; do
+for fichier in artefacts.py echange.py montages.py aid-ci-deploie.service aid-ci-deploie.timer; do
     install -o root -g root -m 0644 "$source_deploiement/$fichier" "$installation/$fichier"
 done
 install -o root -g root -m 0644 "$installation/aid-ci-deploie.service" "$unites/"

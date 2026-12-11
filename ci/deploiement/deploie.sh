@@ -50,7 +50,7 @@ version_posee=0
 commis=0
 
 echanger() {
-    mv -T --exchange --no-copy -- "$1" "$2"
+    python3 -I "$outils/echange.py" "$1" "$2"
 }
 
 terminer() {
@@ -147,7 +147,8 @@ tete=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     ls-remote --exit-code --refs -- "$url" refs/heads/main)
 [[ $tete =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]] || annuler référence-invalide
 sha=${BASH_REMATCH[1]}
-if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]]; then
+if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]] &&
+    grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf"; then
     resultat=installé
     exit 0
 fi
@@ -157,10 +158,13 @@ if [[ -f $etat/refus/$sha ]]; then
 fi
 
 resultat=annulé:construction
+cle_systemd=${cle//\\/\\\\}
+cle_systemd=${cle_systemd//\"/\\\"}
 systemd-run --quiet --wait --pipe --collect --unit=aid-ci-deploie-construction.service \
     -p User=aid-ci-deploie -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
     -p ReadWritePaths="$etat" -p NoNewPrivileges=yes \
     -p 'InaccessiblePaths=/etc/aid-ci /var/lib/aid-ci-statut' \
+    -p "InaccessiblePaths=\"-$cle_systemd\"" \
     -p MemoryMax=4G -p RuntimeMaxSec=20min \
     --setenv=PATH=/opt/aid-ci/node/bin:/usr/bin:/bin --setenv=GIT_TERMINAL_PROMPT=0 \
     /bin/bash -euo pipefail -c '
@@ -194,13 +198,11 @@ chemin_sur() {
     [[ $1 =~ ^/[a-zA-Z0-9_./-]+$ && $1 != *..* ]]
 }
 chemin_sur "$domicile"
-find "${racine:-/}" -xdev -ignore_readdir_race -type f -user "$uid_proprietaire" \( -perm -4000 -o -perm -2000 \) -print0 >"$travail/setuid"
-if mountpoint -q "$racine/usr"; then
-    find "$racine/usr" -xdev -ignore_readdir_race -type f -user "$uid_proprietaire" \( -perm -4000 -o -perm -2000 \) -print0 >>"$travail/setuid"
-fi
+python3 -I "$outils/montages.py" "$racine" "$uid_proprietaire" | sort -zu >"$travail/setuid"
 hote=$nouveaux_drop_ins/60-hote.conf
 {
-    printf '[Service]\nBindPaths=%s\nReadWritePaths=%s\nInaccessiblePaths=%s\n' \
+    printf '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\nReadWritePaths=/var/lib/aid-ci\n'
+    printf 'BindPaths=%s\nReadWritePaths=%s\nInaccessiblePaths=%s\n' \
         "$runtime" "$runtime" "$domicile"
     while IFS= read -r -d '' fichier; do
         fichier=${fichier#"$racine"}

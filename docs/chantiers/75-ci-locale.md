@@ -297,9 +297,15 @@ base restent installés manuellement depuis un clone vérifié. La version
 installée est conservée si la validation ou la sonde échoue.
 
 Le premier passage redéploie une tête déjà inscrite dans `VERSION-main` si
-`aid-ci-job@.service.d/60-hote.conf` manque. La bascule remplace le dossier
+`aid-ci-job@.service.d/60-hote.conf` manque ou date d'avant le socle root.
+La bascule utilise `renameat2(RENAME_EXCHANGE)` depuis Python isolé et remplace le dossier
 entier des drop-ins du banc pendant que le superviseur est arrêté. L'inventaire
 masque les exécutables setuid/setgid de root et annule le passage si un chemin
-à masquer est non représentable. Les fichiers des couches rootless sont ignorés.
+à masquer est non représentable. Il parcourt chaque montage actif pour setuid
+d'après `/proc/self/mountinfo`, avec les exclusions de systèmes de fichiers
+spéciaux et de conteneurs décrites dans le guide.
+Root fixe dans le 60 `ProtectSystem=strict`, `ProtectHome=tmpfs` et
+`PrivateTmp=yes` après le 50, ainsi que `ReadWritePaths=/var/lib/aid-ci`.
+L'unité transitoire de construction masque aussi la clé configurée par root.
 L'installateur démarre le superviseur après un passage `installé` uniquement si
 son unité est activée. Il le laisse arrêté en cas d'échec et affiche son état.

@@ -64,6 +64,20 @@ function commande(nom: string, corps: string) {
   chmodSync(fichier, 0o755);
 }
 
+function fauxMv(avantDeplacer = '') {
+  commande(
+    'mv',
+    `for argument in "$@"; do
+    if [[ $argument == --exchange ]]; then
+        echo "mv: unrecognized option '--exchange'" >&2
+        exit 1
+    fi
+done
+${avantDeplacer}
+exec /usr/bin/mv "$@"`,
+  );
+}
+
 function passage(options: Record<string, string> = {}) {
   const execution = spawnSync('/bin/bash', [script], {
     encoding: 'utf8',
@@ -91,6 +105,7 @@ describe('déploiement de la CI locale', () => {
     for (const dossier of [
       'run',
       'outils',
+      'proc/self',
       'etc/aid-ci',
       'var/lib/aid-ci',
       'usr/bin',
@@ -152,12 +167,17 @@ esac`,
       'getent',
       "echo 'aid-ci-statut:x:1235:1235::/var/lib/aid-ci-statut:/usr/sbin/nologin'",
     );
-    commande('mountpoint', 'exit 1');
+    ecrire('proc/self/mountinfo', '1 0 8:1 / / rw - ext4 /dev/disque rw\n');
+    fauxMv();
   });
 
   afterEach(() => rmSync(racine, { recursive: true, force: true }));
 
   it('court-circuite une tête déjà installée', () => {
+    ecrire(
+      `${dropIns}/60-hote.conf`,
+      '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\nReadWritePaths=/var/lib/aid-ci\n',
+    );
     ecrire(`${installation}/VERSION-main`, `${tete}\n`);
     const execution = passage();
     expect(execution.status).toBe(0);
@@ -179,6 +199,87 @@ esac`,
     expect(readdirSync(chemin(dropIns)).sort()).toEqual([durcissement, '60-hote.conf']);
     expect(lire(`${dropIns}/${durcissement}`)).toContain('TasksMax=1024');
     expect(lire('trace')).toContain('unshare --user --map-auto --map-root-user id -u');
+  });
+
+  it('redéploie une tête installée avec un ancien drop-in hôte', () => {
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${dropIns}/60-hote.conf`)).toContain('ProtectSystem=strict');
+  });
+
+  it.each(['', 'ProtectHome=yes\n'])(
+    'applique le socle du 60 avec une configuration du 50 sans socle complet (%j)',
+    (directives) => {
+      ecrire(fichierDepot, `[Service]\n${directives}`);
+
+      const execution = passage();
+
+      expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+      const hote = lire(`${dropIns}/60-hote.conf`);
+      const sonde = lire('trace')
+        .split('\n')
+        .find((ligne) => ligne.startsWith('systemd-run ') && ligne.includes(' User=aid-ci '));
+      for (const propriete of ['ProtectSystem=strict', 'ProtectHome=tmpfs', 'PrivateTmp=yes']) {
+        expect(hote.split('\n')).toContain(propriete);
+        expect(sonde).toContain(`-p ${propriete} `);
+      }
+      expect(hote.split('\n')).toContain('ReadWritePaths=/var/lib/aid-ci');
+      expect(sonde).toContain('-p ReadWritePaths=/var/lib/aid-ci /run/user/1234 ');
+    },
+  );
+
+  it('masque les exécutables des montages où setuid ou setgid reste actif', () => {
+    ecrire(
+      'proc/self/mountinfo',
+      [
+        '1 0 8:1 / / rw - ext4 /dev/disque rw',
+        '2 1 8:2 / /opt/outils rw,relatime shared:1 - ext4 /dev/disque rw',
+        '3 1 8:1 / /opt/nosuid rw,nosuid - ext4 /dev/disque rw',
+        '4 1 8:2 / /opt/outils rw - ext4 /dev/disque rw',
+        '5 1 0:1 / /opt/conteneur rw - overlay overlay rw',
+        '6 1 8:3 / /run/montage rw - ext4 /dev/disque rw',
+      ].join('\n') + '\n',
+    );
+    for (const [dossier, mode] of [
+      ['opt/outils', 0o2755],
+      ['opt/nosuid', 0o4755],
+      ['opt/conteneur', 0o4755],
+      ['run/montage', 0o4755],
+    ] as const) {
+      mkdirSync(chemin(dossier), { recursive: true });
+      ecrire(`${dossier}/outil`, '');
+      chmodSync(chemin(`${dossier}/outil`), mode);
+    }
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const masques = lire(`${dropIns}/60-hote.conf`)
+      .split('\n')
+      .filter((ligne) => ligne.startsWith('InaccessiblePaths=-'));
+    expect(masques).toEqual([
+      'InaccessiblePaths=-/opt/outils/outil',
+      'InaccessiblePaths=-/usr/bin/su',
+    ]);
+  });
+
+  it('masque la clé configurée dans les propriétés de la construction', () => {
+    ecrire(
+      'etc/aid-ci/config.json',
+      JSON.stringify({ depot: 'https://example.com/ci/depot.git', cle: '/srv/ci/clé de test.pem' }),
+    );
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const construction = lire('trace')
+      .split('\n')
+      .find((ligne) => ligne.includes('--unit=aid-ci-deploie-construction.service'));
+    expect(construction).toContain('-p InaccessiblePaths=/etc/aid-ci /var/lib/aid-ci-statut ');
+    expect(construction).toContain('-p InaccessiblePaths="-/srv/ci/clé de test.pem" ');
   });
 
   it('ignore le setuid non root même si son chemin est non représentable', () => {
@@ -207,7 +308,8 @@ esac`,
     expect(readdirSync(chemin(dropIns)).sort()).toEqual([durcissement, '60-hote.conf']);
     expect(lire(`${dropIns}/${durcissement}`)).toContain('TasksMax=1024');
     expect(lire(`${dropIns}/60-hote.conf`)).toBe(
-      '[Service]\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
+      '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\n' +
+        'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
         'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n',
     );
     const trace = lire('trace');
@@ -215,7 +317,7 @@ esac`,
     expect(trace).toContain('NoNewPrivileges=yes');
     expect(trace).toContain('RuntimeMaxSec=20min');
     expect(trace).toContain('User=aid-ci');
-    expect(trace).toContain('ReadWritePaths=/var/lib/aid-ci /run/user/1234');
+    expect(trace).toContain('ReadWritePaths=/var/lib/aid-ci /var/lib/aid-ci /run/user/1234');
     expect(trace).toContain('unshare --user --map-auto --map-root-user id -u');
     expect(trace.indexOf('systemctl daemon-reload')).toBeLessThan(trace.indexOf('User=aid-ci '));
     expect(trace.indexOf('User=aid-ci ')).toBeLessThan(
@@ -282,11 +384,7 @@ esac`,
   });
 
   it('restaure aussi la sauvegarde précédente si la publication de la version échoue', () => {
-    commande(
-      'mv',
-      `if [[ \${!#} == */VERSION-main ]]; then exit 1; fi
-exec /usr/bin/mv "$@"`,
-    );
+    fauxMv('if [[ ${!#} == */VERSION-main ]]; then exit 1; fi');
     const execution = passage();
     expect(execution.status).toBe(1);
     expect(execution.stdout).toContain('annulé:finalisation');
