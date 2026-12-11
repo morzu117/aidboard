@@ -1,0 +1,9 @@
+[Unit]
+Description=Vérification de main pour la CI locale toutes les dix minutes
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

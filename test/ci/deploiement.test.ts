@@ -1,0 +1,315 @@
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const script = fileURLToPath(new URL('../../ci/deploiement/deploie.sh', import.meta.url));
+const tete = 'a'.repeat(40);
+const ancienneTete = 'b'.repeat(40);
+const installation = 'opt/aid-ci';
+const etat = 'var/lib/aid-ci-deploie';
+const depot = `${etat}/depot`;
+const dropIns = 'etc/systemd/system/aid-ci-job@.service.d';
+const durcissement = '50-durcissement.conf';
+const fichierDepot = `${depot}/ci/systemd/aid-ci-job@.service.d/${durcissement}`;
+const paquet = [
+  'Containerfile',
+  'Containerfile.labo',
+  'docker-imbrique',
+  'lanceur.mjs',
+  'seccomp.json',
+  'statut.mjs',
+];
+const valide = `[Service]
+# Les commentaires sont acceptés.
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+ReadWritePaths=/var/lib/aid-ci
+BindPaths=/var/lib/aid-ci
+InaccessiblePaths=-/usr/bin/su
+ReadOnlyPaths=/etc
+MemoryAccounting=yes
+TasksAccounting=no
+CPUAccounting=yes
+MemoryMax=6G
+MemoryHigh=3072M
+TasksMax=1K
+CPUQuota=500%
+RuntimeMaxSec=1h 30min
+`;
+
+let racine: string;
+const chemin = (relatif: string) => join(racine, relatif);
+const lire = (relatif: string) => readFileSync(chemin(relatif), 'utf8');
+const ecrire = (relatif: string, texte: string) => writeFileSync(chemin(relatif), texte);
+
+function commande(nom: string, corps: string) {
+  const fichier = chemin(`outils/${nom}`);
+  writeFileSync(fichier, `#!/bin/bash\nset -eu\n${corps}\n`);
+  chmodSync(fichier, 0o755);
+}
+
+function passage(options: Record<string, string> = {}) {
+  const execution = spawnSync('/bin/bash', [script], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      AID_CI_DEPLOIE_RACINE: racine,
+      AID_CI_DEPLOIE_ATTENTE: '0',
+      AID_CI_DEPLOIE_UID_PROPRIETAIRE: String(process.getuid?.()),
+      PATH: `${chemin('outils')}:${process.env.PATH}`,
+      JOB_ACTIF: 'non',
+      STATUT: 'active',
+      SONDE: 'ok',
+      DEMARRAGE: 'ok',
+      ...options,
+    },
+    timeout: 10_000,
+  });
+  expect(execution.error).toBeUndefined();
+  return execution;
+}
+
+describe('déploiement de la CI locale', () => {
+  beforeEach(() => {
+    racine = mkdtempSync(join(tmpdir(), 'aid-deploiement-'));
+    for (const dossier of [
+      'run',
+      'outils',
+      'etc/aid-ci',
+      'var/lib/aid-ci',
+      'usr/bin',
+      `${etat}/refus`,
+      `${depot}/dist-ci`,
+      `${depot}/ci/systemd/aid-ci-job@.service.d`,
+      `${installation}/dist-ci`,
+      `${installation}/dist-ci.precedent`,
+      dropIns,
+    ]) {
+      mkdirSync(chemin(dossier), { recursive: true, mode: 0o755 });
+    }
+    ecrire('trace', '');
+    ecrire(
+      'etc/aid-ci/config.json',
+      '{"depot":"https://example.com/ci/depot.git","cle":"/etc/aid-ci/cle.pem"}',
+    );
+    ecrire(`${installation}/VERSION-main`, `${ancienneTete}\n`);
+    ecrire(`${installation}/dist-ci/lanceur.mjs`, 'runner installé');
+    ecrire(`${installation}/dist-ci.precedent/lanceur.mjs`, 'runner précédent');
+    ecrire(`${dropIns}/${durcissement}`, '[Service]\nTasksMax=512\n');
+    ecrire(`${dropIns}/60-hote.conf`, '[Service]\nInaccessiblePaths=-/usr/bin/su\n');
+    ecrire(`${dropIns}/40-banc.conf`, '[Service]\nPrivateTmp=yes\n');
+    ecrire(fichierDepot, valide);
+    for (const nom of paquet) ecrire(`${depot}/dist-ci/${nom}`, `nouveau ${nom}`);
+    ecrire(`${depot}/dist-ci/supplement`, 'hors liste');
+
+    commande('flock', 'printf "flock %s\\n" "$*" >>"$AID_CI_DEPLOIE_RACINE/trace"');
+    commande(
+      'git',
+      `printf 'git %s\\n' "$*" >>"$AID_CI_DEPLOIE_RACINE/trace"
+printf '${tete}\\trefs/heads/main\\n'`,
+    );
+    commande(
+      'systemd-run',
+      `printf 'systemd-run %s\\n' "$*" >>"$AID_CI_DEPLOIE_RACINE/trace"
+if [[ " $* " == *' User=aid-ci '* && $SONDE != ok ]]; then exit 1; fi`,
+    );
+    commande(
+      'systemctl',
+      `printf 'systemctl %s\\n' "$*" >>"$AID_CI_DEPLOIE_RACINE/trace"
+case "$1" in
+    list-units) if [[ $JOB_ACTIF == oui ]]; then echo 'aid-ci-job@exemple.service'; fi ;;
+    show) echo "$STATUT" ;;
+    start)
+        if [[ $DEMARRAGE != ok && ! -e $AID_CI_DEPLOIE_RACINE/demarrage-echoue ]]; then
+            touch "$AID_CI_DEPLOIE_RACINE/demarrage-echoue"
+            exit 1
+        fi
+        ;;
+esac`,
+    );
+    for (const nom of ['su', 'newuidmap', 'newgidmap']) {
+      ecrire(`usr/bin/${nom}`, '');
+      chmodSync(chemin(`usr/bin/${nom}`), 0o4755);
+    }
+    commande('id', '[[ $* == "-u aid-ci" ]]; echo 1234');
+    commande(
+      'getent',
+      "echo 'aid-ci-statut:x:1235:1235::/var/lib/aid-ci-statut:/usr/sbin/nologin'",
+    );
+    commande('mountpoint', 'exit 1');
+  });
+
+  afterEach(() => rmSync(racine, { recursive: true, force: true }));
+
+  it('court-circuite une tête déjà installée', () => {
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+    const execution = passage();
+    expect(execution.status).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
+    expect(lire(`${etat}/historique`)).toBe(execution.stdout);
+  });
+
+  it('déploie la tête déjà inscrite quand le drop-in hôte manque', () => {
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+    unlinkSync(chemin(`${dropIns}/60-hote.conf`));
+    ecrire(`${dropIns}/${durcissement}`, '[Service]\nCapabilityBoundingSet=CAP_SETUID\n');
+
+    const execution = passage({ STATUT: 'inactive' });
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire(`${installation}/dist-ci/lanceur.mjs`)).toBe('nouveau lanceur.mjs');
+    expect(readdirSync(chemin(dropIns)).sort()).toEqual([durcissement, '60-hote.conf']);
+    expect(lire(`${dropIns}/${durcissement}`)).toContain('TasksMax=1024');
+    expect(lire('trace')).toContain('unshare --user --map-auto --map-root-user id -u');
+  });
+
+  it('ignore le setuid non root même si son chemin est non représentable', () => {
+    const fichier = 'var/lib/aid-ci/setuid non représentable';
+    ecrire(fichier, '');
+    chmodSync(chemin(fichier), 0o4755);
+    expect(statSync(chemin(fichier)).uid).not.toBe(0);
+
+    expect(passage().stdout).toContain('annulé:chemin-setuid-non-représentable');
+    const execution = passage({ AID_CI_DEPLOIE_UID_PROPRIETAIRE: '0' });
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${dropIns}/60-hote.conf`)).not.toContain('setuid non représentable');
+  });
+
+  it('installe le paquet fermé, applique les deux fichiers et vérifie la sonde', () => {
+    const execution = passage();
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${tete}\n`);
+    expect(readdirSync(chemin(`${installation}/dist-ci`)).sort()).toEqual([...paquet].sort());
+    for (const nom of paquet) {
+      const mode = statSync(chemin(`${installation}/dist-ci/${nom}`)).mode & 0o777;
+      expect(mode).toBe(nom === 'docker-imbrique' ? 0o755 : 0o644);
+    }
+    expect(lire(`${installation}/dist-ci.precedent/lanceur.mjs`)).toBe('runner installé');
+    expect(readdirSync(chemin(dropIns)).sort()).toEqual([durcissement, '60-hote.conf']);
+    expect(lire(`${dropIns}/${durcissement}`)).toContain('TasksMax=1024');
+    expect(lire(`${dropIns}/60-hote.conf`)).toBe(
+      '[Service]\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
+        'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n',
+    );
+    const trace = lire('trace');
+    expect(trace).toContain('User=aid-ci-deploie');
+    expect(trace).toContain('NoNewPrivileges=yes');
+    expect(trace).toContain('RuntimeMaxSec=20min');
+    expect(trace).toContain('User=aid-ci');
+    expect(trace).toContain('ReadWritePaths=/var/lib/aid-ci /run/user/1234');
+    expect(trace).toContain('unshare --user --map-auto --map-root-user id -u');
+    expect(trace.indexOf('systemctl daemon-reload')).toBeLessThan(trace.indexOf('User=aid-ci '));
+    expect(trace.indexOf('User=aid-ci ')).toBeLessThan(
+      trace.indexOf('systemctl start aid-ci-statut'),
+    );
+  });
+
+  it.each([
+    ['clé interdite', `${valide}ExecStart=/usr/bin/true\n`],
+    ['chemin hors du domicile', `${valide}BindPaths=/etc\n`],
+    ['segment parent', `${valide}ReadWritePaths=/var/lib/aid-ci/../aid-ci-statut\n`],
+    ['deuxième section', `${valide}[Unit]\n`],
+    ['montage avec destination', `${valide}BindPaths=/var/lib/aid-ci:/etc\n`],
+    ['continuation', '[Service]\n# Suite \\\nProtectSystem=strict\n'],
+    ['caractère NUL', '[Service]\nProtectSystem=strict\0\n'],
+  ])('refuse un drop-in avec %s et mémorise la tête', (_raison, contenu) => {
+    ecrire(fichierDepot, contenu);
+    const refus = passage();
+    expect(refus.status).toBe(1);
+    expect(refus.stdout).toContain(`${tete} refusé:`);
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${ancienneTete}\n`);
+    expect(lire(`${installation}/dist-ci/lanceur.mjs`)).toBe('runner installé');
+    expect(lire('trace')).not.toContain('systemctl');
+    ecrire(fichierDepot, valide);
+    ecrire('trace', '');
+    expect(passage().stdout).toContain(`${tete} refusé:`);
+    expect(lire('trace')).not.toContain('systemd-run');
+  });
+
+  it.each(['lien symbolique', 'fichier manquant', 'répertoire'])(
+    'refuse un %s dans le paquet',
+    (type) => {
+      const fichier = chemin(`${depot}/dist-ci/lanceur.mjs`);
+      unlinkSync(fichier);
+      if (type === 'lien symbolique') symlinkSync(chemin('etc/aid-ci/config.json'), fichier);
+      if (type === 'répertoire') mkdirSync(fichier);
+      const refus = passage();
+      expect(refus.status).toBe(1);
+      expect(refus.stdout).toContain(`${tete} refusé:`);
+      expect(existsSync(chemin(`${installation}/dist-ci.${tete}`))).toBe(false);
+      expect(lire('trace')).not.toContain('systemctl');
+    },
+  );
+
+  it('reporte la bascule quand un job reste actif et retente ensuite', () => {
+    expect(passage({ JOB_ACTIF: 'oui' }).stdout).toContain('annulé:jobs-actifs');
+    expect(lire('trace')).not.toContain('systemctl stop');
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${ancienneTete}\n`);
+    expect(passage().status).toBe(0);
+  });
+
+  it('remet le paquet, les drop-ins et le superviseur en place sur échec de sonde', () => {
+    const execution = passage({ SONDE: 'échec' });
+    expect(execution.status).toBe(1);
+    expect(execution.stdout).toContain('annulé:sonde');
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${ancienneTete}\n`);
+    expect(lire(`${installation}/dist-ci/lanceur.mjs`)).toBe('runner installé');
+    expect(lire(`${installation}/dist-ci.precedent/lanceur.mjs`)).toBe('runner précédent');
+    expect(lire(`${dropIns}/${durcissement}`)).toContain('TasksMax=512');
+    expect(lire(`${dropIns}/60-hote.conf`)).toBe('[Service]\nInaccessiblePaths=-/usr/bin/su\n');
+    expect(existsSync(chemin(`${dropIns}/40-banc.conf`))).toBe(true);
+    expect(lire('trace').match(/systemctl daemon-reload/g)).toHaveLength(2);
+    expect(lire('trace')).toContain('systemctl start aid-ci-statut.service');
+  });
+
+  it('restaure aussi la sauvegarde précédente si la publication de la version échoue', () => {
+    commande(
+      'mv',
+      `if [[ \${!#} == */VERSION-main ]]; then exit 1; fi
+exec /usr/bin/mv "$@"`,
+    );
+    const execution = passage();
+    expect(execution.status).toBe(1);
+    expect(execution.stdout).toContain('annulé:finalisation');
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${ancienneTete}\n`);
+    expect(lire(`${installation}/dist-ci/lanceur.mjs`)).toBe('runner installé');
+    expect(lire(`${installation}/dist-ci.precedent/lanceur.mjs`)).toBe('runner précédent');
+    expect(lire(`${dropIns}/${durcissement}`)).toContain('TasksMax=512');
+    expect(lire('trace').match(/systemctl start aid-ci-statut.service/g)).toHaveLength(1);
+  });
+
+  it('rétablit la version publiée si le superviseur échoue à redémarrer', () => {
+    const execution = passage({ DEMARRAGE: 'échec' });
+    expect(execution.status).toBe(1);
+    expect(execution.stdout).toContain('annulé:finalisation');
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${ancienneTete}\n`);
+    expect(lire(`${installation}/dist-ci/lanceur.mjs`)).toBe('runner installé');
+    expect(lire(`${installation}/dist-ci.precedent/lanceur.mjs`)).toBe('runner précédent');
+    expect(lire('trace').match(/systemctl start aid-ci-statut.service/g)).toHaveLength(2);
+  });
+
+  it('laisse arrêté un superviseur initialement inactif', () => {
+    expect(passage({ STATUT: 'inactive' }).status).toBe(0);
+    expect(lire(`${installation}/VERSION-main`)).toBe(`${tete}\n`);
+    expect(lire('trace')).not.toContain('systemctl start');
+  });
+});

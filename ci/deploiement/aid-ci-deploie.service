@@ -1,0 +1,11 @@
+[Unit]
+Description=Déploiement de la CI locale depuis main
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/opt/aid-ci-deploie/deploie.sh
+SyslogIdentifier=aid-ci-deploie
+TimeoutStartSec=2h
