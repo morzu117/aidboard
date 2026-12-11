@@ -68,16 +68,57 @@ Un compte d'agent ne doit être dans aucun groupe qui donne root sur l'hôte. Ap
 
 ## Mise à jour de `ci/`
 
-Une PR qui modifie `ci/` est jugée par le runner en place, jamais par sa propre version (DM131). Sa version n'est installée qu'après le merge, depuis `main` :
+Une PR est jugée avec le runner en place (DM131). Après le merge, le timer
+`aid-ci-deploie.timer` vérifie la tête de `main` toutes les dix minutes.
 
-1. depuis le compte d'administration, dans un clone propre de `main`, à la tête vérifiée : `npm ci`, puis `npm run build:ci` ;
-2. arrêter `aid-ci-statut.service`, et attendre qu'aucune unité `aid-ci-job@` ne soit active ;
-3. remplacer `/opt/aid-ci/dist-ci/` par le nouveau `dist-ci/`, propriété de root, avec les mêmes modes qu'à l'installation ;
-4. si une unité ou la règle polkit a changé, les recopier, puis `systemctl daemon-reload` ;
-5. si un `Containerfile` a changé, reconstruire les images sous `aid-ci` ;
-6. relancer `aid-ci-statut.service`. Les têtes annulées par l'arrêt sont rejugées.
+Depuis le compte d'administration, vérifier le clone de `main` et lancer en root
+`bash <clone-vérifié>/ci/deploiement/installer.sh <clone-vérifié>`. L'installateur
+vérifie que le compte des agents a perdu sudo, crée le compte de construction,
+pose les fichiers sous `/opt/aid-ci-deploie/` et attend le premier passage avant
+d'activer le timer. Il arrête le superviseur avant ce passage. Si le résultat
+est `installé`, il démarre le superviseur seulement si son unité est activée.
+En cas d'échec, il indique que le superviseur reste arrêté. Dans les deux cas,
+il affiche son état. L'hôte utilise Bash, Python 3, GNU coreutils et glibc 2.28
+ou plus. La bascule atomique utilise `renameat2(RENAME_EXCHANGE)` via
+`python3 -I` sur les systèmes de fichiers qui prennent en charge cet échange.
+Node est celui de `/opt/aid-ci/node/bin`.
 
-Le geste est noté avec la tête de `main` installée.
+Le déployeur construit sous `aid-ci-deploie`, dans une unité transitoire isolée qui
+masque la clé indiquée par la configuration de root.
+Root copie les six fichiers du paquet et vérifie les directives de durcissement
+avant de remplacer le dossier des drop-ins, y compris ceux du banc. Une tête
+déjà inscrite dans `VERSION-main` déclenche tout de même le déploiement si
+`aid-ci-job@.service.d/60-hote.conf` manque ou date d'avant le socle root.
+Dans ce fichier, root impose `ProtectSystem=strict`, `ProtectHome=tmpfs`,
+`PrivateTmp=yes` et `ReadWritePaths=/var/lib/aid-ci`. Les trois réglages de
+protection du 60 priment sur ceux du 50.
+Les chemins d'écriture et de montage issus de
+`main` sont confinés à `/var/lib/aid-ci` et doivent avoir des répertoires parents
+contrôlés par root. Le relevé de l'hôte protège séparément le domicile du
+superviseur et rend le runtime de Podman accessible. Il masque les exécutables
+setuid/setgid de root sur les montages relevés dans `/proc/self/mountinfo`.
+L'inventaire écarte les montages `nosuid`, les arbres `/proc`, `/sys`, `/dev`,
+`/run` et les types `proc`, `sysfs`, `devtmpfs`, `cgroup2`, `tmpfs` et
+`overlay`. Un chemin à masquer qui ne peut pas être
+représenté dans un drop-in annule le déploiement.
+
+La bascule attend jusqu'à 90 minutes que les jobs se terminent. La sonde
+vérifie le mappage utilisateur, l'écriture du runtime et l'absence de lecture de
+la clé sous `aid-ci`. En cas d'échec, le paquet et les drop-ins précédents sont
+restaurés. Le superviseur retrouve son état initial et une tête annulée par son
+arrêt est rejugée. Le lanceur reconstruit les images dont les recettes ou leurs
+entrées ont changé. Les passages se lisent avec
+`journalctl -u aid-ci-deploie.service` ou dans
+`/var/lib/aid-ci-deploie/historique`. Une tête refusée par la validation reste
+refusée après un redémarrage.
+
+Le déployeur se met à jour en relançant l'installateur depuis un clone vérifié
+par l'administrateur. Pour modifier les unités de base `aid-ci-job@.service`
+et `aid-ci-statut.service`, la règle polkit ou la configuration journald,
+reprendre les gestes de la section Installation, recopier les fichiers
+vérifiés en root et recharger les unités avec `systemctl daemon-reload`.
+`/etc/aid-ci/config.json` et la clé restent administrés selon la procédure de
+mise en place.
 
 ## Redémarrages du noyau
 

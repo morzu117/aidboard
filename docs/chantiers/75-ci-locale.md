@@ -275,3 +275,37 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 Sur `main`, les gates locaux Node 22 et Node 24 échouent à l'arrêt des daemons détachés dans `test/cli.test.ts` et `test/cli-mem.test.ts`, alors qu'Actions est vert.
 Bash exécute sa dernière commande avec `exec` et laisse `npm` en PID 1. Le daemon orphelin reste zombie après son arrêt et `process.kill(pid, 0)` le détecte encore.
 La reproduction sur l'hôte laisse un zombie sans `--init` et aucun avec cette option. Le lanceur l'active pour tous les jobs.
+
+### 2026-12-11 — 75.6k. Déploiement sur `main` et durcissement du job
+
+Les sondes sous `aid-ci` valident les espaces utilisateur et l'écriture du
+runtime avec `ProtectSystem=strict`, `ProtectHome=tmpfs`, `PrivateTmp=yes`,
+le runtime remonté et les masques du domicile du superviseur et des exécutables
+setuid/setgid. `ProtectHome=yes` masque le runtime même avec `ReadWritePaths`.
+Le premier banc a atteint 3,1 Go et 43 tâches sur `gate-24`.
+
+Les sondes de DM138 écartent `CapabilityBoundingSet=CAP_SETUID CAP_SETGID`.
+Avec cette restriction, `newuidmap`, setuid avec shadow 4.17 sur Debian, échoue même avec
+`CAP_DAC_OVERRIDE` et `CAP_SYS_PTRACE`. `RestrictSUIDSGID` et les options
+impliquant `NoNewPrivileges` empêchent aussi le passage setuid requis.
+
+Le merge conserve la frontière root. Le compte de construction exécute les
+scripts de `main` dans une unité transitoire non privilégiée. Root traite les
+sorties comme des données, par liste fermée de fichiers et de directives
+systemd, et génère les chemins propres à l'hôte. Le déployeur et les unités de
+base restent installés manuellement depuis un clone vérifié. La version
+installée est conservée si la validation ou la sonde échoue.
+
+Le premier passage redéploie une tête déjà inscrite dans `VERSION-main` si
+`aid-ci-job@.service.d/60-hote.conf` manque ou date d'avant le socle root.
+La bascule utilise `renameat2(RENAME_EXCHANGE)` depuis Python isolé et remplace le dossier
+entier des drop-ins du banc pendant que le superviseur est arrêté. L'inventaire
+masque les exécutables setuid/setgid de root et annule le passage si un chemin
+à masquer est non représentable. Il parcourt chaque montage actif pour setuid
+d'après `/proc/self/mountinfo`, avec les exclusions de systèmes de fichiers
+spéciaux et de conteneurs décrites dans le guide.
+Root fixe dans le 60 `ProtectSystem=strict`, `ProtectHome=tmpfs` et
+`PrivateTmp=yes` après le 50, ainsi que `ReadWritePaths=/var/lib/aid-ci`.
+L'unité transitoire de construction masque aussi la clé configurée par root.
+L'installateur démarre le superviseur après un passage `installé` uniquement si
+son unité est activée. Il le laisse arrêté en cas d'échec et affiche son état.
