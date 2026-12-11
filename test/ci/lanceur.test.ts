@@ -523,6 +523,14 @@ describe('lanceur de CI locale (75.3b)', () => {
       expect(positionImage).toBeGreaterThan(0);
       const options = argv.slice(1, positionImage);
       expect(options).toContain('--init');
+      expect(options).toEqual(
+        expect.arrayContaining([
+          '--memory=6g',
+          '--memory-swap=6g',
+          '--pids-limit=1024',
+          '--cpus=5',
+        ]),
+      );
       expect(
         options.filter(
           (arg) =>

@@ -313,3 +313,5 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 ### 2026-12-11 — 75.6l. L'installateur vérifie le refus explicite de sudo sur Debian trixie.
 
 ### 2026-12-11 — 75.6m. Le contrôle exige le code 2 de `getent passwd` pour accepter un compte absent, affiche le diagnostic de sudo en cas de refus et précise son périmètre.
+
+### 2026-12-12 — 75.6o. Le lanceur installé applique les plafonds de DM138 à tous les conteneurs, labo compris.

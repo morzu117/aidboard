@@ -23,6 +23,11 @@ type Podman = (args: string[]) => Promise<string>;
 
 const executer = promisify(execFile);
 const DELAI_NETTOYAGE_MS = 15_000;
+// DM138 : sur l'hôte, Podman rootless place le conteneur hors du cgroup de l'unité du job.
+const PLAFOND_MEMOIRE_CONTENEUR = '6g';
+const PLAFOND_MEMOIRE_ET_SWAP_CONTENEUR = PLAFOND_MEMOIRE_CONTENEUR;
+const PLAFOND_TACHES_CONTENEUR = 1024;
+const PLAFOND_CPU_CONTENEUR = 5;
 
 async function octetsLibres(dossier: string): Promise<number> {
   const { bavail, bsize } = await statfs(dossier);
@@ -173,6 +178,10 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
       // Le PID 1 récolte les orphelins, ce qui permet au job de tourner hors PID 1 comme dans Actions.
       '--init',
       '--pull=never',
+      `--memory=${PLAFOND_MEMOIRE_CONTENEUR}`,
+      `--memory-swap=${PLAFOND_MEMOIRE_ET_SWAP_CONTENEUR}`,
+      `--pids-limit=${PLAFOND_TACHES_CONTENEUR}`,
+      `--cpus=${PLAFOND_CPU_CONTENEUR}`,
       '--http-proxy=false',
       '--image-volume=ignore',
       '--hostname',
