@@ -309,3 +309,5 @@ Root fixe dans le 60 `ProtectSystem=strict`, `ProtectHome=tmpfs` et
 L'unité transitoire de construction masque aussi la clé configurée par root.
 L'installateur démarre le superviseur après un passage `installé` uniquement si
 son unité est activée. Il le laisse arrêté en cas d'échec et affiche son état.
+
+### 2026-12-11 — 75.6l. L'installateur vérifie le refus explicite de sudo sur Debian trixie.

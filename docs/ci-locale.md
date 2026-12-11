@@ -83,6 +83,13 @@ ou plus. La bascule atomique utilise `renameat2(RENAME_EXCHANGE)` via
 `python3 -I` sur les systèmes de fichiers qui prennent en charge cet échange.
 Node est celui de `/opt/aid-ci/node/bin`.
 
+Avant toute écriture, `controle-sudo.sh` accepte un compte d'agents absent.
+Pour un compte existant, il exige que le compte soit hors du groupe `sudo`
+et vérifie les droits si la commande `sudo` est disponible. Dans ce cas,
+`LC_ALL=C sudo -l -U` doit réussir et indiquer explicitement que le compte
+n'a aucun droit sur l'hôte. L'installateur interrompt l'installation si le
+contrôle refuse.
+
 Le déployeur construit sous `aid-ci-deploie`, dans une unité transitoire isolée qui
 masque la clé indiquée par la configuration de root.
 Root copie les six fichiers du paquet et vérifie les directives de durcissement

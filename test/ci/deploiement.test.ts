@@ -99,6 +99,52 @@ function passage(options: Record<string, string> = {}) {
   return execution;
 }
 
+describe('contrôle sudo de l’installateur', () => {
+  const controle = fileURLToPath(new URL('../../ci/deploiement/controle-sudo.sh', import.meta.url));
+  const sansDroits = 'User agent-test is not allowed to run sudo on example.com.';
+  const avecDroits =
+    'User agent-test may run the following commands on example.com:\n    (ALL) NOPASSWD: ALL';
+
+  beforeEach(() => {
+    racine = mkdtempSync(join(tmpdir(), 'aid-controle-sudo-'));
+    mkdirSync(chemin('outils'));
+  });
+
+  afterEach(() => rmSync(racine, { recursive: true, force: true }));
+
+  it.each([
+    { cas: 'compte sans droits', sortie: sansDroits, attendu: 0 },
+    { cas: 'règle NOPASSWD', sortie: avecDroits, attendu: 1 },
+    { cas: 'groupe sudo', groupes: 'agents sudo', sortie: sansDroits, attendu: 1 },
+    { cas: 'échec de sudo -l', code: 1, sortie: sansDroits, attendu: 1 },
+    { cas: 'compte inexistant', compteAbsent: true, sortie: avecDroits, attendu: 0 },
+    { cas: 'sudo absent', attendu: 0 },
+    { cas: 'sortie inattendue', sortie: 'Sortie inattendue', attendu: 1 },
+    { cas: 'sortie contradictoire', sortie: `${sansDroits}\n${avecDroits}`, attendu: 1 },
+  ])('vérifie le cas $cas', ({ groupes = 'agents', compteAbsent, code = 0, sortie, attendu }) => {
+    commande(
+      'id',
+      compteAbsent ? 'exit 1' : `if [[ "$*" == '-nG -- agent-test' ]]; then echo '${groupes}'; fi`,
+    );
+    if (sortie !== undefined) {
+      commande(
+        'sudo',
+        `[[ $LC_ALL == C && "$*" == '-l -U agent-test' ]]
+printf '%s\\n' '${sortie}'
+exit ${code}`,
+      );
+    }
+    const execution = spawnSync('/bin/bash', [controle, 'agent-test'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: chemin('outils'), LC_ALL: 'POSIX' },
+      timeout: 10_000,
+    });
+    expect(execution.error).toBeUndefined();
+    expect(execution.status).toBe(attendu);
+    expect(execution.stderr).toBe(attendu ? 'Le compte des agents a encore sudo.\n' : '');
+  });
+});
+
 describe('déploiement de la CI locale', () => {
   beforeEach(() => {
     racine = mkdtempSync(join(tmpdir(), 'aid-deploiement-'));

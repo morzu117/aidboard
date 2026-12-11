@@ -8,13 +8,8 @@ umask 022
     echo 'Usage en root : installer.sh <clone vérifié de main>' >&2
     exit 1
 }
-if id debian >/dev/null 2>&1; then
-    if id -nG debian | grep -qw sudo || sudo -l -U debian >/dev/null 2>&1; then
-        echo 'Le compte des agents a encore sudo.' >&2
-        exit 1
-    fi
-fi
 source_deploiement=$(realpath -e -- "$1/ci/deploiement")
+bash "$source_deploiement/controle-sudo.sh" debian
 installation=/opt/aid-ci-deploie
 etat=/var/lib/aid-ci-deploie
 compte=aid-ci-deploie
