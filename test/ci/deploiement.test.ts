@@ -117,15 +117,15 @@ describe('contrôle sudo de l’installateur', () => {
     { cas: 'règle NOPASSWD', sortie: avecDroits, attendu: 1 },
     { cas: 'groupe sudo', groupes: 'agents sudo', sortie: sansDroits, attendu: 1 },
     { cas: 'échec de sudo -l', code: 1, sortie: sansDroits, attendu: 1 },
-    { cas: 'compte inexistant', compteAbsent: true, sortie: avecDroits, attendu: 0 },
+    { cas: 'compte inexistant', codeGetent: 2, sortie: avecDroits, attendu: 0 },
+    { cas: 'échec de getent (code 1)', codeGetent: 1, sortie: sansDroits, attendu: 1 },
+    { cas: 'échec de getent (code 3)', codeGetent: 3, sortie: sansDroits, attendu: 1 },
     { cas: 'sudo absent', attendu: 0 },
     { cas: 'sortie inattendue', sortie: 'Sortie inattendue', attendu: 1 },
     { cas: 'sortie contradictoire', sortie: `${sansDroits}\n${avecDroits}`, attendu: 1 },
-  ])('vérifie le cas $cas', ({ groupes = 'agents', compteAbsent, code = 0, sortie, attendu }) => {
-    commande(
-      'id',
-      compteAbsent ? 'exit 1' : `if [[ "$*" == '-nG -- agent-test' ]]; then echo '${groupes}'; fi`,
-    );
+  ])('vérifie le cas $cas', ({ groupes = 'agents', codeGetent = 0, code = 0, sortie, attendu }) => {
+    commande('getent', `[[ "$*" == 'passwd agent-test' ]] || exit 99\nexit ${codeGetent}`);
+    commande('id', `[[ "$*" == '-nG -- agent-test' ]] || exit 1\necho '${groupes}'`);
     if (sortie !== undefined) {
       commande(
         'sudo',
@@ -141,7 +141,11 @@ exit ${code}`,
     });
     expect(execution.error).toBeUndefined();
     expect(execution.status).toBe(attendu);
-    expect(execution.stderr).toBe(attendu ? 'Le compte des agents a encore sudo.\n' : '');
+    let diagnostic = attendu ? 'Le compte des agents a encore sudo.\n' : '';
+    if (attendu && codeGetent === 0 && groupes === 'agents') {
+      diagnostic += `sudo -l -U (code ${code}) :\n${sortie}\n`;
+    }
+    expect(execution.stderr).toBe(diagnostic);
   });
 });
 

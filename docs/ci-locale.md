@@ -90,6 +90,11 @@ et vérifie les droits si la commande `sudo` est disponible. Dans ce cas,
 n'a aucun droit sur l'hôte. L'installateur interrompt l'installation si le
 contrôle refuse.
 
+Le contrôle couvre uniquement la commande `sudo` et le groupe `sudo`.
+Les groupes donnant des droits équivalents à root (`docker`, `lxd`, `libvirt`, `disk`)
+et `doas` sont hors de son périmètre : au moment de l'installation, le compte des agents
+n'appartient à aucun de ces groupes et `doas` est absent, ce qui est vérifié à la main.
+
 Le déployeur construit sous `aid-ci-deploie`, dans une unité transitoire isolée qui
 masque la clé indiquée par la configuration de root.
 Root copie les six fichiers du paquet et vérifie les directives de durcissement
