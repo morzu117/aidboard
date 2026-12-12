@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { finJournal, LIMITE_JOURNAL } from '../../ci/journal.js';
 import { validerResultat } from '../../ci/resultat.js';
 
 const resultat = {
@@ -27,6 +28,16 @@ it('accepte une durée nulle et un journal à la limite', () => {
   const donnees = { ...resultat, fin: resultat.debut, journal: 'é'.repeat(65_535) };
   expect(validerResultat(donnees)).toEqual(donnees);
 }, 1000);
+
+it('accepte un ancien journal multioctet et le ramène au plafond de publication', () => {
+  const donnees = { ...resultat, journal: '✓'.repeat(65_535) };
+  expect(Buffer.byteLength(donnees.journal, 'utf8')).toBeGreaterThan(LIMITE_JOURNAL);
+  const valide = validerResultat(donnees);
+  expect(valide).toEqual(donnees);
+  expect(Buffer.byteLength(finJournal(valide!.journal), 'utf8')).toBeLessThanOrEqual(
+    LIMITE_JOURNAL,
+  );
+});
 
 it.each([
   ['schema', 'aid-ci-resultat/2'],

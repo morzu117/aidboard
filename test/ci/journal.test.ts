@@ -4,6 +4,28 @@ import { MASK, maskSecrets } from '../../src/daemon/secrets.js';
 
 const limite = 65_535;
 const dernierMessage = '\nfin du job';
+const marqueCoupe = '[Début du journal tronqué]\n';
+
+it('garde la fin exacte d’un journal multioctet dans la limite en octets', () => {
+  const texte = '✓'.repeat(100_000) + dernierMessage;
+  const journal = finJournal(texte);
+  const budget = limite - Buffer.byteLength(marqueCoupe) - Buffer.byteLength(dernierMessage);
+  const suffixe = '✓'.repeat(Math.floor(budget / 3)) + dernierMessage;
+  expect(Buffer.byteLength(journal)).toBeLessThanOrEqual(limite);
+  expect(journal).toBe(marqueCoupe + suffixe);
+});
+
+it('garde intact un journal ASCII juste sous la limite', () => {
+  const texte = 'x'.repeat(limite - 1);
+  expect(finJournal(texte)).toBe(texte);
+});
+
+it('écarte l’émoji entier quand la coupe tombe au milieu de son encodage', () => {
+  const suite = 'x'.repeat(limite - Buffer.byteLength(marqueCoupe) - 3);
+  const journal = finJournal('x'.repeat(100) + '😀' + suite);
+  expect(journal).toBe(marqueCoupe + suite);
+  expect(Buffer.from(journal, 'utf8').toString('utf8')).toBe(journal);
+});
 
 it('garde un texte court sans marque de coupe, en masquant ses secrets', () => {
   expect(finJournal(dernierMessage)).toBe(dernierMessage);
