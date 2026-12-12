@@ -2,7 +2,7 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 7, 7 décembre 2026 : DM133, le masquage du journal reste linéaire face à un journal hostile.** Révision 6, 7 décembre 2026 : DM132, une panne de l'hôte est close `action_required` et non `failure`, et `clone3` rend `ENOSYS` (lab, DM 117839).** Révision 5, 7 décembre 2026 : DM131, une PR ne change pas la façon dont elle est jugée (runner, profil et table installés depuis `main`, journal par journald), et 75.3 découpé en trois sous-points.** Révision 4, 7 décembre 2026 : la relecture de DM130 par le lab (DM 117714). Un profil seccomp sur mesure remplace `seccomp=unconfined`, les jobs passent du plus court au plus long, et le test lent est à corriger. Mesure refaite : six jobs verts, cinq casses rouges.** Révision 3, 7 décembre 2026 : la mesure 75.2 est faite. Les six jobs passent sous `aid-ci`, code sous test hors root, avec un seul palier d'options (DM130). Un job à la fois, au lieu de deux (DM130 révise DM126). Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
+| État | **Clos le 12 décembre 2026 : bascule faite, `ci.yml` retiré par #235, première PR jugée par la seule CI locale.** Révision 7, 7 décembre 2026 : DM133, le masquage du journal reste linéaire face à un journal hostile.** Révision 6, 7 décembre 2026 : DM132, une panne de l'hôte est close `action_required` et non `failure`, et `clone3` rend `ENOSYS` (lab, DM 117839).** Révision 5, 7 décembre 2026 : DM131, une PR ne change pas la façon dont elle est jugée (runner, profil et table installés depuis `main`, journal par journald), et 75.3 découpé en trois sous-points.** Révision 4, 7 décembre 2026 : la relecture de DM130 par le lab (DM 117714). Un profil seccomp sur mesure remplace `seccomp=unconfined`, les jobs passent du plus court au plus long, et le test lent est à corriger. Mesure refaite : six jobs verts, cinq casses rouges.** Révision 3, 7 décembre 2026 : la mesure 75.2 est faite. Les six jobs passent sous `aid-ci`, code sous test hors root, avec un seul palier d'options (DM130). Un job à la fois, au lieu de deux (DM130 révise DM126). Révision 2, 7 décembre 2026 : trois détails du lab (DM 117529). La règle polkit et l'instance validée, le verdict lié à l'`InvocationID` (DM123), et le compte des agents qui sort du groupe sudo au profit d'un compte d'administration séparé (DM129, choix de Julien).** Révision 1, 7 décembre 2026 : la relecture du lab (DM 117519). L'intégrité du verdict passe par trois rôles (DM123), le labo serveur n'a jamais la socket de l'hôte (DM126), le sudo sans mot de passe est retiré (DM129, révisé en révision 2), et une tête cassée doit être jugée ROUGE avant la bascule (75.6).** Révision 0, 7 décembre 2026. Sujet « sortir de GitHub » de la note d'idéation du 17 novembre (§3 et §6.4), choisi par Julien le 7 décembre après le 74. Ses réponses sont en §5. Le lab a été prévenu avant le plan (DM 117516) et a posé ses conditions (DM 117517). |
 | Emplacement final | `docs/chantiers/75-ci-locale.md` sur `main` |
 | Base | `main` |
 | Organisation | Comme au 74. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. L'installation sur l'hôte et les réglages GitHub sont des gestes d'administration, décrits en §4. |
@@ -270,6 +270,8 @@ Faits par cell-gestion, avec l'accord de Julien du 7 décembre : installer Podma
 - Le compte des agents n'est plus dans le groupe sudo.
 - Le lab a relu les conditions de confiance.
 
+Les six conditions sont remplies le 12 décembre 2026 (voir 75.6r).
+
 ### 2026-12-10, point 75.6i
 
 Sur `main`, les gates locaux Node 22 et Node 24 échouent à l'arrêt des daemons détachés dans `test/cli.test.ts` et `test/cli-mem.test.ts`, alors qu'Actions est vert.
@@ -321,3 +323,12 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 ### 2026-12-12 — 75.6p. L’inventaire setuid/setgid ignore les entrées disparues sous un montage et annule le passage si sa racine manque ou si une autre erreur survient.
 
 ### 2026-12-12 — 75.6q. La fin du journal masqué tient dans les 65 535 octets UTF-8 du check GitHub, marque de coupe comprise.
+
+### 2026-12-12 — 75.6r. La bascule
+
+- La tête cassée (#230) a été jugée ROUGE par la CI locale pour chaque défaut volontaire : lint, test et e2e. Depuis 75.6q, le journal publié montre le test en échec et son assertion.
+- Sur les têtes vertes #231, #232 et #234, les six checks locaux ont donné le même résultat qu'Actions.
+- Le timer de déploiement a installé quatre versions de `main` sans geste root.
+- Julien a réinstallé le déployeur à la tête de 75.6q et retiré le mode essai (DM136). Le superviseur publie les vrais noms.
+- Avec l'accord de Julien (DM125), le ruleset et la protection classique de `main` exigent les six checks, avec la source fixée à l'App de la CI locale, en mode strict.
+- #235 retire `ci.yml`. C'est la première PR jugée par la seule CI locale, et elle est fusionnée avec ses six checks verts. `app.yml` et `release.yml` restent.
