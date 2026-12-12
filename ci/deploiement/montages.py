@@ -2,9 +2,20 @@ import os
 import re
 import stat
 import sys
+from dataclasses import dataclass
 
 
-def lire_dossier(chemin, nom, parent, peripherique):
+SEUIL_DISPARITIONS_POURCENT = 5
+
+
+@dataclass
+class Bilan:
+    visitees: int = 0
+    tolerees: int = 0
+    retenues: int = 0
+
+
+def lire_dossier(chemin, nom, parent, peripherique, bilan):
     try:
         dossier = os.open(nom, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
@@ -18,6 +29,7 @@ def lire_dossier(chemin, nom, parent, peripherique):
     except (FileNotFoundError, NotADirectoryError) as erreur:
         if parent is None:
             raise OSError(erreur.errno, erreur.strerror, chemin) from erreur
+        bilan.tolerees += 1
     except OSError as erreur:
         raise OSError(erreur.errno, erreur.strerror, chemin) from erreur
 
@@ -30,15 +42,17 @@ def est_a_masquer(infos, proprietaire):
     )
 
 
-def parcourir(racine, elagues, proprietaire, sortie):
+def parcourir(racine, elagues, proprietaire, sortie, bilan):
     nom_racine = racine.rstrip(b"/") or b"/"
+    bilan.visitees += 1
     infos = os.lstat(nom_racine)
     if est_a_masquer(infos, proprietaire):
         sortie.write(racine + b"\0")
+        bilan.retenues += 1
     if not stat.S_ISDIR(infos.st_mode):
         return
 
-    pile = [(racine, lire_dossier(racine, nom_racine, None, None))]
+    pile = [(racine, lire_dossier(racine, nom_racine, None, None, bilan))]
     try:
         while pile:
             chemin, entrees = pile[-1]
@@ -51,22 +65,25 @@ def parcourir(racine, elagues, proprietaire, sortie):
             enfant = os.path.join(chemin, nom)
             if enfant in elagues:
                 continue
+            bilan.visitees += 1
             try:
                 infos = entree.stat(follow_symlinks=False)
             except (FileNotFoundError, NotADirectoryError):
+                bilan.tolerees += 1
                 continue
             except OSError as erreur:
                 raise OSError(erreur.errno, erreur.strerror, enfant) from erreur
             if stat.S_ISDIR(infos.st_mode) and infos.st_dev == peripherique:
-                pile.append((enfant, lire_dossier(enfant, nom, dossier, peripherique)))
+                pile.append((enfant, lire_dossier(enfant, nom, dossier, peripherique, bilan)))
             elif est_a_masquer(infos, proprietaire):
                 sortie.write(enfant + b"\0")
+                bilan.retenues += 1
     finally:
         for _, entrees in reversed(pile):
             entrees.close()
 
 
-def inventorier(racine, proprietaire, sortie):
+def inventorier(racine, proprietaire, sortie, bilan):
     exclus = (b"/proc", b"/sys", b"/dev", b"/run")
     types_exclus = {b"proc", b"sysfs", b"devtmpfs", b"cgroup2", b"tmpfs", b"overlay"}
     points = set(exclus)
@@ -90,12 +107,24 @@ def inventorier(racine, proprietaire, sortie):
             racine + enfant for enfant in points
             if enfant != point and enfant.startswith(point.rstrip(b"/") + b"/")
         }
-        parcourir(racine + point, elagues, proprietaire, sortie)
+        parcourir(racine + point, elagues, proprietaire, sortie, bilan)
 
 
 if __name__ == "__main__":
     racine, proprietaire = sys.argv[1:]
+    bilan = Bilan()
     try:
-        inventorier(os.fsencode(racine.rstrip("/")), int(proprietaire), sys.stdout.buffer)
+        inventorier(os.fsencode(racine.rstrip("/")), int(proprietaire), sys.stdout.buffer, bilan)
     except OSError as erreur:
         sys.exit(str(erreur))
+    finally:
+        print(
+            f"Inventaire setuid/setgid : {bilan.visitees} visitées, "
+            f"{bilan.tolerees} tolérées, {bilan.retenues} retenues",
+            file=sys.stderr,
+        )
+    if 100 * bilan.tolerees > SEUIL_DISPARITIONS_POURCENT * bilan.visitees:
+        sys.exit(
+            f"Inventaire setuid/setgid annulé : les disparitions dépassent "
+            f"{SEUIL_DISPARITIONS_POURCENT} % des entrées visitées"
+        )

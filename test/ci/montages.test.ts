@@ -30,15 +30,22 @@ function creerSetuid(chemin: string) {
 }
 
 it.each([
-  ['FileNotFoundError', 'ENOENT'],
-  ['NotADirectoryError', 'ENOTDIR'],
-])('continue le parcours après %s sur un sous-dossier', (erreur, code) => {
+  ['FileNotFoundError', 'ENOENT', 21, 0],
+  ['NotADirectoryError', 'ENOTDIR', 20, 0],
+  ['FileNotFoundError', 'ENOENT', 19, 1],
+])('mesure %s (%s) sur %i entrées visitées', (erreur, code, visitees, statut) => {
   const disparu = join(racine, 'disparu');
   mkdirSync(disparu);
   const restant = join(racine, 'restant');
   mkdirSync(restant);
+  writeFileSync(
+    join(racine, 'proc/self/mountinfo'),
+    '1 0 8:1 / / rw - ext4 /dev/disque rw\n2 1 8:2 / /restant rw - ext4 /dev/disque rw\n',
+  );
   const outil = join(restant, 'outil');
   creerSetuid(outil);
+  // Deux racines, le dossier disparu et l'outil comptent parmi les entrées visitées.
+  for (let i = 0; i < visitees - 4; i++) writeFileSync(join(restant, `fichier-${i}`), '');
   const execution = spawnSync(
     'python3',
     [
@@ -51,7 +58,6 @@ import runpy
 import sys
 
 script, racine, disparu = sys.argv[1:]
-parcourir = runpy.run_path(script)["parcourir"]
 scandir = os.scandir
 cible = os.stat(disparu)
 
@@ -62,7 +68,8 @@ def simuler_disparition(dossier):
     return scandir(dossier)
 
 os.scandir = simuler_disparition
-parcourir(os.fsencode(racine), set(), os.getuid(), sys.stdout.buffer)
+sys.argv = [script, racine, str(os.getuid())]
+runpy.run_path(script, run_name="__main__")
 `,
       script,
       racine,
@@ -71,7 +78,13 @@ parcourir(os.fsencode(racine), set(), os.getuid(), sys.stdout.buffer)
     { encoding: 'utf8' },
   );
 
-  expect(execution.status, execution.stderr).toBe(0);
+  expect(execution.status, execution.stderr).toBe(statut);
+  expect(execution.stderr).toContain(
+    `Inventaire setuid/setgid : ${visitees} visitées, 1 tolérées, 1 retenues\n`,
+  );
+  if (statut === 1) {
+    expect(execution.stderr).toContain('les disparitions dépassent 5 % des entrées visitées');
+  }
   expect(execution.stdout).toBe(`${outil}\0`);
 });
 
