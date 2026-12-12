@@ -104,6 +104,7 @@ déjà inscrite dans `VERSION-main` déclenche tout de même le déploiement si
 Dans ce fichier, root impose `ProtectSystem=strict`, `ProtectHome=tmpfs`,
 `PrivateTmp=yes` et `ReadWritePaths=/var/lib/aid-ci`. Les trois réglages de
 protection du 60 priment sur ceux du 50.
+Le lanceur installé borne chaque conteneur, labo compris, à 6 Gio sans swap, 1 024 tâches et 5 CPU. Les plafonds systemd bornent le client Podman.
 Les chemins d'écriture et de montage issus de
 `main` sont confinés à `/var/lib/aid-ci` et doivent avoir des répertoires parents
 contrôlés par root. Le relevé de l'hôte protège séparément le domicile du
