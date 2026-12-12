@@ -315,3 +315,5 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 ### 2026-12-11 — 75.6m. Le contrôle exige le code 2 de `getent passwd` pour accepter un compte absent, affiche le diagnostic de sudo en cas de refus et précise son périmètre.
 
 ### 2026-12-11 — 75.6n. Le déployeur journalise tous les passages et réserve l'historique aux déploiements, premiers refus et annulations. L'installateur affiche le résultat du dernier passage.
+
+### 2026-12-12 — 75.6p. L’inventaire setuid/setgid ignore les entrées disparues sous un montage et annule le passage si sa racine manque ou si une autre erreur survient.
