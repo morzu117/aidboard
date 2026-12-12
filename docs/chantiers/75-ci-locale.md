@@ -318,4 +318,6 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 
 ### 2026-12-12 — 75.6o. Le lanceur installé applique les plafonds de DM138 à tous les conteneurs, labo compris.
 
+### 2026-12-12 — 75.6p. L’inventaire setuid/setgid ignore les entrées disparues sous un montage et annule le passage si sa racine manque ou si une autre erreur survient.
+
 ### 2026-12-12 — 75.6q. La fin du journal masqué tient dans les 65 535 octets UTF-8 du check GitHub, marque de coupe comprise.
