@@ -317,3 +317,5 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 ### 2026-12-11 — 75.6n. Le déployeur journalise tous les passages et réserve l'historique aux déploiements, premiers refus et annulations. L'installateur affiche le résultat du dernier passage.
 
 ### 2026-12-12 — 75.6o. Le lanceur installé applique les plafonds de DM138 à tous les conteneurs, labo compris.
+
+### 2026-12-12 — 75.6q. La fin du journal masqué tient dans les 65 535 octets UTF-8 du check GitHub, marque de coupe comprise.
