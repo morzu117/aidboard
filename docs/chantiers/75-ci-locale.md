@@ -335,3 +335,5 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 
 ### 2026-12-14 — 75.6s. L’inventaire setuid/setgid annule le passage si un dossier de root disparaît, si une frontière de périphérique est absente des montages connus ou si un dossier change de périphérique à l’ouverture.
 ### 2026-12-14 — 75.6t. Le superviseur réessaie après dix minutes les jobs bloqués faute de place disque, en conservant les résultats définitifs de la tête.
+
+### 2026-12-14 — 75.6u. L’inventaire setuid/setgid annule le passage si une entrée disparaît avant son `stat` ou un dossier avant son ouverture sous un parent de root sans bit sticky, et journalise chaque disparition tolérée sur stderr avec le chemin du parent.

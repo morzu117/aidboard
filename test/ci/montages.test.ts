@@ -30,14 +30,16 @@ function creerSetuid(chemin: string) {
 }
 
 it.each([
-  ['FileNotFoundError', 'ENOENT', 21, 0, false],
-  ['NotADirectoryError', 'ENOTDIR', 20, 0, false],
-  ['FileNotFoundError', 'ENOENT', 19, 1, false],
-  ['FileNotFoundError', 'ENOENT', 21, 1, true],
-  ['NotADirectoryError', 'ENOTDIR', 20, 1, true],
-])('mesure %s (%s) sur %i entrées, statut %i', (erreur, code, visitees, statut, memeUid) => {
+  ['FileNotFoundError', 'ENOENT', 21, 0, 'autre uid'],
+  ['NotADirectoryError', 'ENOTDIR', 20, 0, 'autre uid'],
+  ['FileNotFoundError', 'ENOENT', 19, 1, 'autre uid'],
+  ['FileNotFoundError', 'ENOENT', 21, 1, 'sans sticky'],
+  ['NotADirectoryError', 'ENOTDIR', 20, 1, 'sans sticky'],
+  ['FileNotFoundError', 'ENOENT', 20, 0, 'sticky'],
+])('%s (%s), %i entrées, statut %i, %s', (erreur, code, visitees, statut, parent) => {
   const disparu = join(racine, 'disparu');
   mkdirSync(disparu);
+  if (parent === 'sticky') chmodSync(racine, 0o1700);
   const restant = join(racine, 'restant');
   mkdirSync(restant);
   writeFileSync(
@@ -52,55 +54,51 @@ it.each([
     'python3',
     [
       '-I',
+      '-B',
       '-c',
       `
 import errno
 import os
 import runpy
 import sys
-from contextlib import contextmanager
 from types import SimpleNamespace
 
-script, racine, disparu = sys.argv[1:]
-scandir = os.scandir
-cible = os.stat(disparu)
+script, racine, autre_uid = sys.argv[1:]
+ouvrir = os.open
+fstat = os.fstat
+infos_racine = os.stat(racine)
 
-class Entree:
-    def __init__(self, entree):
-        self.entree = entree
-        self.name = entree.name
-
-    def stat(self, *, follow_symlinks):
-        infos = self.entree.stat(follow_symlinks=follow_symlinks)
-        if (infos.st_dev, infos.st_ino) == (cible.st_dev, cible.st_ino):
-            return SimpleNamespace(st_mode=infos.st_mode, st_dev=infos.st_dev, st_uid=os.getuid() + 1)
-        return infos
-
-@contextmanager
-def simuler_disparition(dossier):
-    infos = os.fstat(dossier)
-    if (infos.st_dev, infos.st_ino) == (cible.st_dev, cible.st_ino):
+def simuler_ouverture(nom, flags, *, dir_fd=None):
+    if nom == b"disparu" and dir_fd is not None:
         raise ${erreur}(errno.${code}, os.strerror(errno.${code}))
-    with scandir(dossier) as entrees:
-        yield entrees if ${memeUid ? 'True' : 'False'} else (Entree(entree) for entree in entrees)
+    return ouvrir(nom, flags, dir_fd=dir_fd)
 
-os.scandir = simuler_disparition
+def simuler_fstat(dossier):
+    infos = fstat(dossier)
+    if autre_uid == "1" and (infos.st_dev, infos.st_ino) == (infos_racine.st_dev, infos_racine.st_ino):
+        return SimpleNamespace(st_mode=infos.st_mode, st_dev=infos.st_dev, st_uid=os.getuid() + 1)
+    return infos
+
+os.open = simuler_ouverture
+os.fstat = simuler_fstat
 sys.argv = [script, racine, str(os.getuid())]
 runpy.run_path(script, run_name="__main__")
 `,
       script,
       racine,
-      disparu,
+      parent === 'autre uid' ? '1' : '0',
     ],
     { encoding: 'utf8' },
   );
 
   expect(execution.status, execution.stderr).toBe(statut);
-  if (memeUid) {
+  if (parent === 'sans sticky') {
     expect(execution.stderr).toContain(disparu);
+    expect(execution.stderr).not.toContain('Disparition tolérée sous');
     expect(execution.stdout).toBe('');
     return;
   }
+  expect(execution.stderr).toContain(`Disparition tolérée sous ${racine}\n`);
   expect(execution.stderr).toContain(
     `Inventaire setuid/setgid : ${visitees} visitées, 1 tolérées, 1 retenues\n`,
   );
@@ -131,6 +129,7 @@ it.each([
     'python3',
     [
       '-I',
+      '-B',
       '-c',
       `
 import os
@@ -229,4 +228,87 @@ it('filtre par uid et ignore un lien symbolique vers un fichier setuid', () => {
   const autre = inventorier(uid + 1);
   expect(autre.status, autre.stderr).toBe(0);
   expect(autre.stdout).toBe('');
+});
+
+function inventorierAvecEntreeDisparue(code: 'ENOENT' | 'ENOTDIR', memeUid: boolean) {
+  return spawnSync(
+    'python3',
+    [
+      '-I',
+      '-B',
+      '-c',
+      `
+import errno
+import os
+import runpy
+import sys
+from contextlib import contextmanager
+
+script, racine, code, decalage_uid = sys.argv[1:]
+scandir = os.scandir
+numero = getattr(errno, code)
+
+class EntreeDisparue:
+    name = "outil"
+
+    def stat(self, *, follow_symlinks):
+        raise OSError(numero, os.strerror(numero))
+
+@contextmanager
+def simuler_disparition(dossier):
+    with scandir(dossier) as entrees:
+        yield (EntreeDisparue() if entree.name == "outil" else entree for entree in entrees)
+
+os.scandir = simuler_disparition
+sys.argv = [script, racine, str(os.getuid() + int(decalage_uid))]
+runpy.run_path(script, run_name="__main__")
+`,
+      script,
+      racine,
+      code,
+      memeUid ? '0' : '1',
+    ],
+    { encoding: 'utf8' },
+  );
+}
+
+function preparerEntreeDisparue() {
+  const outil = join(racine, 'outil');
+  creerSetuid(outil);
+  // Une disparition sur 20 entrées reste dans le seuil de tolérance.
+  for (let i = 0; i < 18; i++) writeFileSync(join(racine, `fichier-${i}`), '');
+  return outil;
+}
+
+it.each(['ENOENT', 'ENOTDIR'] as const)(
+  'échoue et nomme une entrée disparue dans un dossier du propriétaire sans bit sticky (%s)',
+  (code) => {
+    const outil = preparerEntreeDisparue();
+    const execution = inventorierAvecEntreeDisparue(code, true);
+
+    expect(execution.status, execution.stderr).toBe(1);
+    expect(execution.stderr).toContain(outil);
+  },
+);
+
+it('tolère une entrée disparue dans un dossier du propriétaire tant que le bit sticky est présent', () => {
+  const outil = preparerEntreeDisparue();
+  chmodSync(racine, 0o1700);
+  const executionSticky = inventorierAvecEntreeDisparue('ENOENT', true);
+  expect(executionSticky.status, executionSticky.stderr).toBe(0);
+  expect(executionSticky.stderr).toContain(`Disparition tolérée sous ${racine}\n`);
+  expect(executionSticky.stderr).toContain('20 visitées, 1 tolérées, 0 retenues');
+
+  chmodSync(racine, 0o700);
+  const executionSansSticky = inventorierAvecEntreeDisparue('ENOENT', true);
+  expect(executionSansSticky.status, executionSansSticky.stderr).toBe(1);
+  expect(executionSansSticky.stderr).toContain(outil);
+});
+
+it("tolère une entrée disparue dans un dossier d'un autre uid", () => {
+  preparerEntreeDisparue();
+  const execution = inventorierAvecEntreeDisparue('ENOTDIR', false);
+
+  expect(execution.status, execution.stderr).toBe(0);
+  expect(execution.stderr).toContain('20 visitées, 1 tolérées, 0 retenues');
 });
