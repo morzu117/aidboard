@@ -30,10 +30,12 @@ function creerSetuid(chemin: string) {
 }
 
 it.each([
-  ['FileNotFoundError', 'ENOENT', 21, 0],
-  ['NotADirectoryError', 'ENOTDIR', 20, 0],
-  ['FileNotFoundError', 'ENOENT', 19, 1],
-])('mesure %s (%s) sur %i entrées visitées', (erreur, code, visitees, statut) => {
+  ['FileNotFoundError', 'ENOENT', 21, 0, false],
+  ['NotADirectoryError', 'ENOTDIR', 20, 0, false],
+  ['FileNotFoundError', 'ENOENT', 19, 1, false],
+  ['FileNotFoundError', 'ENOENT', 21, 1, true],
+  ['NotADirectoryError', 'ENOTDIR', 20, 1, true],
+])('mesure %s (%s) sur %i entrées, statut %i', (erreur, code, visitees, statut, memeUid) => {
   const disparu = join(racine, 'disparu');
   mkdirSync(disparu);
   const restant = join(racine, 'restant');
@@ -56,16 +58,31 @@ import errno
 import os
 import runpy
 import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 script, racine, disparu = sys.argv[1:]
 scandir = os.scandir
 cible = os.stat(disparu)
 
+class Entree:
+    def __init__(self, entree):
+        self.entree = entree
+        self.name = entree.name
+
+    def stat(self, *, follow_symlinks):
+        infos = self.entree.stat(follow_symlinks=follow_symlinks)
+        if (infos.st_dev, infos.st_ino) == (cible.st_dev, cible.st_ino):
+            return SimpleNamespace(st_mode=infos.st_mode, st_dev=infos.st_dev, st_uid=os.getuid() + 1)
+        return infos
+
+@contextmanager
 def simuler_disparition(dossier):
     infos = os.fstat(dossier)
     if (infos.st_dev, infos.st_ino) == (cible.st_dev, cible.st_ino):
         raise ${erreur}(errno.${code}, os.strerror(errno.${code}))
-    return scandir(dossier)
+    with scandir(dossier) as entrees:
+        yield entrees if ${memeUid ? 'True' : 'False'} else (Entree(entree) for entree in entrees)
 
 os.scandir = simuler_disparition
 sys.argv = [script, racine, str(os.getuid())]
@@ -79,6 +96,11 @@ runpy.run_path(script, run_name="__main__")
   );
 
   expect(execution.status, execution.stderr).toBe(statut);
+  if (memeUid) {
+    expect(execution.stderr).toContain(disparu);
+    expect(execution.stdout).toBe('');
+    return;
+  }
   expect(execution.stderr).toContain(
     `Inventaire setuid/setgid : ${visitees} visitées, 1 tolérées, 1 retenues\n`,
   );
@@ -86,6 +108,81 @@ runpy.run_path(script, run_name="__main__")
     expect(execution.stderr).toContain('les disparitions dépassent 5 % des entrées visitées');
   }
   expect(execution.stdout).toBe(`${outil}\0`);
+});
+
+it.each([
+  ['frontière sans montage', false, false, 'frontière de périphérique sans montage'],
+  ['montage nosuid', true, false, ''],
+  ['changement à l’ouverture', false, true, "périphérique changé à l'ouverture"],
+])('traite un autre périphérique (%s)', (_, montage, apresOuverture, message) => {
+  const dossier = join(racine, 'autre-peripherique');
+  mkdirSync(dossier);
+  creerSetuid(join(dossier, 'outil-masque-par-nosuid'));
+  const outil = join(racine, 'outil');
+  creerSetuid(outil);
+  if (montage) {
+    writeFileSync(
+      join(racine, 'proc/self/mountinfo'),
+      '1 0 8:1 / / rw - ext4 /dev/disque rw\n2 1 8:2 / /autre-peripherique rw,nosuid - ext4 /dev/disque rw\n',
+    );
+  }
+
+  const execution = spawnSync(
+    'python3',
+    [
+      '-I',
+      '-c',
+      `
+import os
+import runpy
+import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+script, racine, dossier = sys.argv[1:]
+scandir = os.scandir
+fstat = os.fstat
+cible = os.stat(dossier)
+
+def changer_peripherique(infos):
+    if (infos.st_dev, infos.st_ino) == (cible.st_dev, cible.st_ino):
+        return SimpleNamespace(st_mode=infos.st_mode, st_dev=infos.st_dev + 1, st_uid=infos.st_uid)
+    return infos
+
+class Entree:
+    def __init__(self, entree):
+        self.entree = entree
+        self.name = entree.name
+
+    def stat(self, *, follow_symlinks):
+        return changer_peripherique(self.entree.stat(follow_symlinks=follow_symlinks))
+
+@contextmanager
+def simuler_scandir(dossier):
+    with scandir(dossier) as entrees:
+        yield (Entree(entree) for entree in entrees)
+
+if ${apresOuverture ? 'True' : 'False'}:
+    os.fstat = lambda dossier: changer_peripherique(fstat(dossier))
+else:
+    os.scandir = simuler_scandir
+sys.argv = [script, racine, str(os.getuid())]
+runpy.run_path(script, run_name="__main__")
+`,
+      script,
+      racine,
+      dossier,
+    ],
+    { encoding: 'utf8' },
+  );
+
+  expect(execution.status, execution.stderr).toBe(montage ? 0 : 1);
+  if (montage) {
+    expect(execution.stdout).toBe(`${outil}\0`);
+  } else {
+    expect(execution.stderr).toContain(message);
+    expect(execution.stderr).toContain(dossier);
+  }
 });
 
 it.skipIf(process.getuid?.() === 0)('échoue et nomme un sous-dossier illisible', () => {

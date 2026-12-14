@@ -1,3 +1,4 @@
+import errno
 import os
 import re
 import stat
@@ -15,19 +16,20 @@ class Bilan:
     retenues: int = 0
 
 
-def lire_dossier(chemin, nom, parent, peripherique, bilan):
+def lire_dossier(chemin, nom, parent, peripherique, uid, proprietaire, bilan):
     try:
         dossier = os.open(nom, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
             appareil = os.fstat(dossier).st_dev
-            if peripherique is None or appareil == peripherique:
-                with os.scandir(dossier) as entrees:
-                    for entree in entrees:
-                        yield dossier, appareil, entree
+            if peripherique is not None and appareil != peripherique:
+                raise OSError(errno.EXDEV, "périphérique changé à l'ouverture", chemin)
+            with os.scandir(dossier) as entrees:
+                for entree in entrees:
+                    yield dossier, appareil, entree
         finally:
             os.close(dossier)
     except (FileNotFoundError, NotADirectoryError) as erreur:
-        if parent is None:
+        if parent is None or uid == proprietaire:
             raise OSError(erreur.errno, erreur.strerror, chemin) from erreur
         bilan.tolerees += 1
     except OSError as erreur:
@@ -42,7 +44,7 @@ def est_a_masquer(infos, proprietaire):
     )
 
 
-def parcourir(racine, elagues, proprietaire, sortie, bilan):
+def parcourir(racine, elagues, points, proprietaire, sortie, bilan):
     nom_racine = racine.rstrip(b"/") or b"/"
     bilan.visitees += 1
     infos = os.lstat(nom_racine)
@@ -52,7 +54,7 @@ def parcourir(racine, elagues, proprietaire, sortie, bilan):
     if not stat.S_ISDIR(infos.st_mode):
         return
 
-    pile = [(racine, lire_dossier(racine, nom_racine, None, None, bilan))]
+    pile = [(racine, lire_dossier(racine, nom_racine, None, None, infos.st_uid, proprietaire, bilan))]
     try:
         while pile:
             chemin, entrees = pile[-1]
@@ -73,8 +75,14 @@ def parcourir(racine, elagues, proprietaire, sortie, bilan):
                 continue
             except OSError as erreur:
                 raise OSError(erreur.errno, erreur.strerror, enfant) from erreur
-            if stat.S_ISDIR(infos.st_mode) and infos.st_dev == peripherique:
-                pile.append((enfant, lire_dossier(enfant, nom, dossier, peripherique, bilan)))
+            if stat.S_ISDIR(infos.st_mode):
+                if infos.st_dev != peripherique:
+                    if enfant not in points:
+                        raise OSError(f"frontière de périphérique sans montage : {os.fsdecode(enfant)}")
+                    continue
+                pile.append((enfant, lire_dossier(
+                    enfant, nom, dossier, peripherique, infos.st_uid, proprietaire, bilan
+                )))
             elif est_a_masquer(infos, proprietaire):
                 sortie.write(enfant + b"\0")
                 bilan.retenues += 1
@@ -101,13 +109,14 @@ def inventorier(racine, proprietaire, sortie, bilan):
                 continue
             actifs.add(point)
 
+    points_absolus = {racine + point for point in points}
     for point in sorted(actifs):
         # Un bind sur le même périphérique doit aussi être élagué.
         elagues = {
             racine + enfant for enfant in points
             if enfant != point and enfant.startswith(point.rstrip(b"/") + b"/")
         }
-        parcourir(racine + point, elagues, proprietaire, sortie, bilan)
+        parcourir(racine + point, elagues, points_absolus, proprietaire, sortie, bilan)
 
 
 if __name__ == "__main__":
