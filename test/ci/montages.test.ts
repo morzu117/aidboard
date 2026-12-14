@@ -230,3 +230,84 @@ it('filtre par uid et ignore un lien symbolique vers un fichier setuid', () => {
   expect(autre.status, autre.stderr).toBe(0);
   expect(autre.stdout).toBe('');
 });
+
+function inventorierAvecEntreeDisparue(code: 'ENOENT' | 'ENOTDIR', memeUid: boolean) {
+  return spawnSync(
+    'python3',
+    [
+      '-I',
+      '-c',
+      `
+import errno
+import os
+import runpy
+import sys
+from contextlib import contextmanager
+
+script, racine, code, decalage_uid = sys.argv[1:]
+scandir = os.scandir
+numero = getattr(errno, code)
+
+class EntreeDisparue:
+    name = "outil"
+
+    def stat(self, *, follow_symlinks):
+        raise OSError(numero, os.strerror(numero))
+
+@contextmanager
+def simuler_disparition(dossier):
+    with scandir(dossier) as entrees:
+        yield (EntreeDisparue() if entree.name == "outil" else entree for entree in entrees)
+
+os.scandir = simuler_disparition
+sys.argv = [script, racine, str(os.getuid() + int(decalage_uid))]
+runpy.run_path(script, run_name="__main__")
+`,
+      script,
+      racine,
+      code,
+      memeUid ? '0' : '1',
+    ],
+    { encoding: 'utf8' },
+  );
+}
+
+function preparerEntreeDisparue() {
+  const outil = join(racine, 'outil');
+  creerSetuid(outil);
+  // Une disparition sur 20 entrées reste dans le seuil de tolérance.
+  for (let i = 0; i < 18; i++) writeFileSync(join(racine, `fichier-${i}`), '');
+  return outil;
+}
+
+it.each(['ENOENT', 'ENOTDIR'] as const)(
+  'échoue et nomme une entrée disparue dans un dossier du propriétaire sans bit sticky (%s)',
+  (code) => {
+    const outil = preparerEntreeDisparue();
+    const execution = inventorierAvecEntreeDisparue(code, true);
+
+    expect(execution.status, execution.stderr).toBe(1);
+    expect(execution.stderr).toContain(outil);
+  },
+);
+
+it('tolère une entrée disparue dans un dossier du propriétaire tant que le bit sticky est présent', () => {
+  const outil = preparerEntreeDisparue();
+  chmodSync(racine, 0o1700);
+  const executionSticky = inventorierAvecEntreeDisparue('ENOENT', true);
+  expect(executionSticky.status, executionSticky.stderr).toBe(0);
+  expect(executionSticky.stderr).toContain('20 visitées, 1 tolérées, 0 retenues');
+
+  chmodSync(racine, 0o700);
+  const executionSansSticky = inventorierAvecEntreeDisparue('ENOENT', true);
+  expect(executionSansSticky.status, executionSansSticky.stderr).toBe(1);
+  expect(executionSansSticky.stderr).toContain(outil);
+});
+
+it("tolère une entrée disparue dans un dossier d'un autre uid", () => {
+  preparerEntreeDisparue();
+  const execution = inventorierAvecEntreeDisparue('ENOTDIR', false);
+
+  expect(execution.status, execution.stderr).toBe(0);
+  expect(execution.stderr).toContain('20 visitées, 1 tolérées, 0 retenues');
+});

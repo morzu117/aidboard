@@ -20,12 +20,13 @@ def lire_dossier(chemin, nom, parent, peripherique, uid, proprietaire, bilan):
     try:
         dossier = os.open(nom, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
-            appareil = os.fstat(dossier).st_dev
+            infos_parent = os.fstat(dossier)
+            appareil = infos_parent.st_dev
             if peripherique is not None and appareil != peripherique:
                 raise OSError(errno.EXDEV, "périphérique changé à l'ouverture", chemin)
             with os.scandir(dossier) as entrees:
                 for entree in entrees:
-                    yield dossier, appareil, entree
+                    yield dossier, appareil, infos_parent, entree
         finally:
             os.close(dossier)
     except (FileNotFoundError, NotADirectoryError) as erreur:
@@ -62,7 +63,7 @@ def parcourir(racine, elagues, points, proprietaire, sortie, bilan):
             if suivant is None:
                 pile.pop()
                 continue
-            dossier, peripherique, entree = suivant
+            dossier, peripherique, infos_parent, entree = suivant
             nom = os.fsencode(entree.name)
             enfant = os.path.join(chemin, nom)
             if enfant in elagues:
@@ -70,7 +71,9 @@ def parcourir(racine, elagues, points, proprietaire, sortie, bilan):
             bilan.visitees += 1
             try:
                 infos = entree.stat(follow_symlinks=False)
-            except (FileNotFoundError, NotADirectoryError):
+            except (FileNotFoundError, NotADirectoryError) as erreur:
+                if infos_parent.st_uid == proprietaire and not (infos_parent.st_mode & stat.S_ISVTX):
+                    raise OSError(erreur.errno, erreur.strerror, enfant) from erreur
                 bilan.tolerees += 1
                 continue
             except OSError as erreur:
