@@ -332,3 +332,5 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 - Julien a réinstallé le déployeur à la tête de 75.6q et retiré le mode essai (DM136). Le superviseur publie les vrais noms.
 - Avec l'accord de Julien (DM125), le ruleset et la protection classique de `main` exigent les six checks, avec la source fixée à l'App de la CI locale, en mode strict.
 - #235 retire `ci.yml`. C'est la première PR jugée par la seule CI locale, et elle est fusionnée avec ses six checks verts. `app.yml` et `release.yml` restent.
+
+### 2026-12-14 — 75.6t. Le superviseur réessaie après dix minutes les jobs bloqués faute de place disque, en conservant les résultats définitifs de la tête.

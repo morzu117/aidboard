@@ -6,7 +6,7 @@ import { setTimeout as attendre } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { tetesAJuger } from './decouverte.js';
 import { placeSuffisante } from './disque.js';
-import { decider, etatInitial, terminer } from './file.js';
+import { decider, etatInitial, reporter, terminer } from './file.js';
 import { nomInstance, nomUnite, SHA_RE } from './instance.js';
 import { JOBS, type CleJob } from './jobs.js';
 import { finJournal } from './journal.js';
@@ -22,6 +22,7 @@ interface ConfigSuperviseur {
   seuilDisque?: number;
   placeLibre?: (dossier: string) => number | Promise<number>;
   intervalleMs?: number;
+  delaiReessaiDisqueMs?: number;
   sondageMs?: number;
   margeDelaiMs?: number;
   maintenant?: () => number;
@@ -31,6 +32,12 @@ export { purger } from './purge.js';
 
 type Bilan = Pick<Resultat, 'conclusion' | 'raison'>;
 type Etat = ReturnType<typeof etatInitial>;
+
+export const RAISON_PLACE_DISQUE = 'Place disque insuffisante';
+
+export function attendPlace(resultat: Bilan): boolean {
+  return resultat.conclusion === 'action_required' && resultat.raison === RAISON_PLACE_DISQUE;
+}
 
 const executer = promisify(execFile);
 const CHAMPS = 'InvocationID,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus';
@@ -138,7 +145,7 @@ export async function jugerJob(
     if (signal?.aborted) return { conclusion: 'cancelled', raison: 'Jugement annulé' };
     const place = await (config.placeLibre ?? octetsLibres)(config.travail);
     if (!placeSuffisante(place, config.seuilDisque)) {
-      return { conclusion: 'action_required', raison: 'Place disque insuffisante' };
+      return { conclusion: 'action_required', raison: RAISON_PLACE_DISQUE };
     }
     phase = 'arrêt de l’ancienne unité';
     try {
@@ -228,13 +235,38 @@ export async function jugerJob(
   return resultat;
 }
 
+async function lireResultatDefinitif(
+  config: ConfigSuperviseur,
+  sha: string,
+  cle: CleJob,
+): Promise<Resultat | null> {
+  try {
+    const fichier = join(config.resultats, sha, `${cle}.json`);
+    const resultat = validerResultat(JSON.parse(await readFile(fichier, 'utf8')));
+    if (
+      resultat?.sha === sha &&
+      resultat.cle === cle &&
+      resultat.conclusion !== 'cancelled' &&
+      !attendPlace(resultat)
+    ) {
+      return resultat;
+    }
+  } catch {
+    // Un résultat absent ou illisible doit être rejugé.
+  }
+  return null;
+}
+
 export async function jugerTete(
   sha: string,
   config: ConfigSuperviseur,
   signal?: AbortSignal,
 ): Promise<Resultat[]> {
   const resultats: Resultat[] = [];
-  for (const { cle } of JOBS) resultats.push(await jugerJob(sha, cle, config, signal));
+  for (const { cle } of JOBS) {
+    const stocke = await lireResultatDefinitif(config, sha, cle);
+    resultats.push(stocke ?? (await jugerJob(sha, cle, config, signal)));
+  }
   return resultats;
 }
 
@@ -257,7 +289,7 @@ export async function tour(
   }
   const tetes = tetesAJuger(sortie);
   if (entretenir && !signal?.aborted) await entretenir(new Set(tetes.map(({ sha }) => sha)));
-  return decider(etat, tetes);
+  return decider(etat, tetes, (config.maintenant ?? Date.now)());
 }
 
 async function reprendre(config: ConfigSuperviseur): Promise<Etat> {
@@ -267,17 +299,7 @@ async function reprendre(config: ConfigSuperviseur): Promise<Etat> {
     const sha = entree.name;
     if (!entree.isDirectory() || !SHA_RE.test(sha)) continue;
     const complets = await Promise.all(
-      JOBS.map(async ({ cle }) => {
-        try {
-          const fichier = join(config.resultats, sha, `${cle}.json`);
-          const resultat = validerResultat(JSON.parse(await readFile(fichier, 'utf8')));
-          return (
-            resultat?.sha === sha && resultat.cle === cle && resultat.conclusion !== 'cancelled'
-          );
-        } catch {
-          return false;
-        }
-      }),
+      JOBS.map(({ cle }) => lireResultatDefinitif(config, sha, cle)),
     );
     if (complets.every(Boolean)) terminees.add(sha);
   }
@@ -316,8 +338,8 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
           }
         }
         if (signalBoucle.aborted) break;
-        const terminees = etat.terminees;
-        etat = { ...decision.etat, terminees };
+        const { terminees, aReessayerApres } = etat;
+        etat = { ...decision.etat, terminees, aReessayerApres };
         for (const action of decision.actions) {
           if (action.type !== 'juger') continue;
           const controleur = new AbortController();
@@ -326,8 +348,14 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
             config,
             AbortSignal.any([signalBoucle, controleur.signal]),
           )
-            .then(() => {
-              etat = terminer(etat, action.sha);
+            .then((resultats) => {
+              etat = resultats.some(attendPlace)
+                ? reporter(
+                    etat,
+                    action.sha,
+                    maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                  )
+                : terminer(etat, action.sha);
             })
             .catch((erreur: unknown) => {
               echec = { erreur };
