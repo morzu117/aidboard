@@ -16,23 +16,30 @@ class Bilan:
     retenues: int = 0
 
 
-def lire_dossier(chemin, nom, parent, peripherique, uid, proprietaire, bilan):
+def traiter_disparition(chemin, infos_parent, proprietaire, bilan, erreur):
+    if infos_parent is None or (
+        infos_parent.st_uid == proprietaire and not (infos_parent.st_mode & stat.S_ISVTX)
+    ):
+        raise OSError(erreur.errno, erreur.strerror, chemin) from erreur
+    bilan.tolerees += 1
+    print(f"Disparition tolérée sous {os.fsdecode(os.path.dirname(chemin))}", file=sys.stderr)
+
+
+def lire_dossier(chemin, nom, parent, peripherique, infos_parent, proprietaire, bilan):
     try:
         dossier = os.open(nom, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
-            infos_parent = os.fstat(dossier)
-            appareil = infos_parent.st_dev
+            infos_dossier = os.fstat(dossier)
+            appareil = infos_dossier.st_dev
             if peripherique is not None and appareil != peripherique:
                 raise OSError(errno.EXDEV, "périphérique changé à l'ouverture", chemin)
             with os.scandir(dossier) as entrees:
                 for entree in entrees:
-                    yield dossier, appareil, infos_parent, entree
+                    yield dossier, appareil, infos_dossier, entree
         finally:
             os.close(dossier)
     except (FileNotFoundError, NotADirectoryError) as erreur:
-        if parent is None or uid == proprietaire:
-            raise OSError(erreur.errno, erreur.strerror, chemin) from erreur
-        bilan.tolerees += 1
+        traiter_disparition(chemin, infos_parent, proprietaire, bilan, erreur)
     except OSError as erreur:
         raise OSError(erreur.errno, erreur.strerror, chemin) from erreur
 
@@ -55,7 +62,7 @@ def parcourir(racine, elagues, points, proprietaire, sortie, bilan):
     if not stat.S_ISDIR(infos.st_mode):
         return
 
-    pile = [(racine, lire_dossier(racine, nom_racine, None, None, infos.st_uid, proprietaire, bilan))]
+    pile = [(racine, lire_dossier(racine, nom_racine, None, None, None, proprietaire, bilan))]
     try:
         while pile:
             chemin, entrees = pile[-1]
@@ -72,9 +79,7 @@ def parcourir(racine, elagues, points, proprietaire, sortie, bilan):
             try:
                 infos = entree.stat(follow_symlinks=False)
             except (FileNotFoundError, NotADirectoryError) as erreur:
-                if infos_parent.st_uid == proprietaire and not (infos_parent.st_mode & stat.S_ISVTX):
-                    raise OSError(erreur.errno, erreur.strerror, enfant) from erreur
-                bilan.tolerees += 1
+                traiter_disparition(enfant, infos_parent, proprietaire, bilan, erreur)
                 continue
             except OSError as erreur:
                 raise OSError(erreur.errno, erreur.strerror, enfant) from erreur
@@ -84,7 +89,7 @@ def parcourir(racine, elagues, points, proprietaire, sortie, bilan):
                         raise OSError(f"frontière de périphérique sans montage : {os.fsdecode(enfant)}")
                     continue
                 pile.append((enfant, lire_dossier(
-                    enfant, nom, dossier, peripherique, infos.st_uid, proprietaire, bilan
+                    enfant, nom, dossier, peripherique, infos_parent, proprietaire, bilan
                 )))
             elif est_a_masquer(infos, proprietaire):
                 sortie.write(enfant + b"\0")
