@@ -52,3 +52,14 @@ it('rend des transitions pures et laisse les entrées intactes', () => {
   terminer(tour.etat, premiere.sha);
   expect(tour.etat).toEqual(actif);
 }, 1000);
+
+it('écarte une tête reportée jusqu’à son échéance sans modifier la file', () => {
+  const etat = { ...etatInitial(), aReessayerApres: new Map([[premiere.sha, 100]]) };
+  const copie = structuredClone(etat);
+  expect(decider(etat, [premiere], 99).actions).toEqual([]);
+  expect(decider(etat, [premiere, suivante], 99).actions).toEqual([{ type: 'juger', ...suivante }]);
+  expect(decider(etat, [premiere, suivante], 100).actions).toEqual([
+    { type: 'juger', ...premiere },
+  ]);
+  expect(etat).toEqual(copie);
+});

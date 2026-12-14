@@ -47,6 +47,7 @@ interface Config {
   seuilDisque: number;
   placeLibre: (dossier: string) => number;
   intervalleMs: number;
+  delaiReessaiDisqueMs?: number;
   sondageMs: number;
   margeDelaiMs: number;
   maintenant: () => number;
@@ -677,7 +678,7 @@ it(
   'conserve la file active et ne publie aucun fichier si ls-remote échoue',
   async () => {
     await scenario({ refs: refs(autreSha), gitEnEchec: true });
-    const etat = { active: { pr: 7, sha }, terminees: new Set([autreSha]) };
+    const etat = { ...etatInitial(), active: { pr: 7, sha }, terminees: new Set([autreSha]) };
     expect(await api.tour(etat, config)).toEqual({ etat, actions: [] });
     expect(etat.active).toEqual({ pr: 7, sha });
     expect(etat.terminees).toEqual(new Set([autreSha]));
@@ -768,7 +769,10 @@ it(
         async () => {
           expect((await appels()).find(({ verbe }) => verbe === 'start')?.unite).toBe(unite());
           expect(await verifierTete(sha)).toMatchObject(
-            JOBS.map(() => ({ conclusion: 'success', invocation })),
+            JOBS.map(({ cle }) => ({
+              conclusion: 'success',
+              invocation: cle === premier.cle ? invocation : invocationAvant,
+            })),
           );
         },
         { timeout: delaiObservation },
@@ -777,10 +781,7 @@ it(
       controleur.abort();
       await boucle;
     }
-    verifierOrdre(
-      await appels(),
-      JOBS.map(({ cle }) => unite(sha, cle)),
-    );
+    verifierOrdre(await appels(), [unite()]);
   },
   delaiTest,
 );
@@ -833,6 +834,152 @@ it(
     await verifierAnnulation(autreSha);
     verifierOrdre(await appels(), [unite(autreSha)]);
     expect(JSON.parse(await readFile(join(racine, 'unites.json'), 'utf8'))).toEqual({});
+  },
+  delaiTest,
+);
+
+it(
+  'laisse passer une autre tête et relance seulement les jobs bloqués à l’échéance suivante',
+  async () => {
+    const delai = 100;
+    let horloge = date;
+    let controles = 0;
+    let place = 0;
+    config.delaiReessaiDisqueMs = delai;
+    config.maintenant = () => horloge;
+    config.placeLibre = () => (++controles === 1 ? config.seuilDisque : place);
+
+    await scenario({ refs: refs(sha) });
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    const dernier = JOBS.at(-1)!.cle;
+    const raisonDisque = 'Place disque insuffisante';
+    try {
+      await vi.waitFor(
+        async () =>
+          expect(await lireResultat(sha, dernier)).toMatchObject({ raison: raisonDisque }),
+        { timeout: delaiObservation },
+      );
+      const premierPassage = await verifierTete(sha);
+      verifierOrdre(await appels(), [unite()]);
+      expect(premierPassage.slice(1).map(({ raison }) => raison)).toEqual(
+        JOBS.slice(1).map(() => raisonDisque),
+      );
+
+      horloge = date + delai - 1;
+      place = config.seuilDisque;
+      await scenario({ refs: refs(sha) + refs(autreSha).replace('pull/7/', 'pull/8/') });
+      await vi.waitFor(
+        async () =>
+          expect(await lireResultat(autreSha, dernier)).toMatchObject({ conclusion: 'success' }),
+        { timeout: delaiObservation },
+      );
+      const demarragesAvant = [unite(), ...JOBS.map(({ cle }) => unite(autreSha, cle))];
+      verifierOrdre(await appels(), demarragesAvant);
+      expect(await verifierTete(sha)).toEqual(premierPassage);
+      expect(controles).toBe(2 * JOBS.length);
+
+      place = 0;
+      horloge = date + delai;
+      await vi.waitFor(
+        async () =>
+          expect(await lireResultat(sha, dernier)).toMatchObject({
+            raison: raisonDisque,
+            fin: new Date(horloge).toISOString(),
+          }),
+        { timeout: delaiObservation },
+      );
+      horloge = date + 2 * delai - 1;
+      const decouvertes = (await appels()).filter(({ outil }) => outil === 'git').length;
+      await vi.waitFor(
+        async () =>
+          expect(
+            (await appels()).filter(({ outil }) => outil === 'git').length,
+          ).toBeGreaterThanOrEqual(decouvertes + 2),
+        { timeout: delaiObservation },
+      );
+      expect(controles).toBe(3 * JOBS.length - 1);
+      verifierOrdre(await appels(), demarragesAvant);
+
+      place = config.seuilDisque;
+      horloge = date + 2 * delai;
+      await vi.waitFor(
+        async () =>
+          expect(await lireResultat(sha, dernier)).toMatchObject({ conclusion: 'success' }),
+        { timeout: delaiObservation },
+      );
+      const finaux = await verifierTete(sha);
+      expect(finaux[0]).toEqual(premierPassage[0]);
+      expect(finaux.slice(1)).toMatchObject(
+        JOBS.slice(1).map(() => ({
+          conclusion: 'success',
+          invocation,
+          fin: new Date(horloge).toISOString(),
+        })),
+      );
+      verifierOrdre(await appels(), [
+        ...demarragesAvant,
+        ...JOBS.slice(1).map(({ cle }) => unite(sha, cle)),
+      ]);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+  },
+  delaiTest,
+);
+
+it.each([true, false])(
+  'reprend une tête stockée selon qu’un résultat attend de la place (%s)',
+  async (disque) => {
+    const dossier = join(config.resultats, sha);
+    await mkdir(dossier);
+    const stockes = JOBS.map(({ cle, nomCheck }, index): Resultat => ({
+      schema: 'aid-ci-resultat/1',
+      sha,
+      cle,
+      nomCheck,
+      conclusion: index === 0 ? 'action_required' : index === 1 ? 'failure' : 'success',
+      raison: index === 0 && disque ? 'Place disque insuffisante' : 'Verdict stocké',
+      debut: new Date(date).toISOString(),
+      fin: new Date(date).toISOString(),
+      invocation: index === 0 && disque ? null : invocationAvant,
+      journal: '',
+    }));
+    await Promise.all(
+      stockes.map((resultat) =>
+        writeFile(join(dossier, `${resultat.cle}.json`), JSON.stringify(resultat), { mode: 0o600 }),
+      ),
+    );
+
+    await scenario({ refs: refs(sha) });
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await vi.waitFor(
+        async () => {
+          expect(
+            (await appels()).filter(({ outil }) => outil === 'git').length,
+          ).toBeGreaterThanOrEqual(2);
+          if (disque)
+            expect(await lireResultat(sha, premier.cle)).toMatchObject({
+              conclusion: 'success',
+              invocation,
+            });
+        },
+        { timeout: delaiObservation },
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+    const resultats = await verifierTete(sha);
+    expect(resultats.slice(1)).toEqual(stockes.slice(1));
+    if (!disque) {
+      expect(resultats).toEqual(stockes);
+      expect(await api.jugerTete(sha, config)).toEqual(stockes);
+    }
+    verifierOrdre(await appels(), disque ? [unite()] : []);
   },
   delaiTest,
 );
