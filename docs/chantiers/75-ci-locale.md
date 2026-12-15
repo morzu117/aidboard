@@ -337,3 +337,7 @@ son unité est activée. Il le laisse arrêté en cas d'échec et affiche son é
 ### 2026-12-14 — 75.6t. Le superviseur réessaie après dix minutes les jobs bloqués faute de place disque, en conservant les résultats définitifs de la tête.
 
 ### 2026-12-14 — 75.6u. L’inventaire setuid/setgid annule le passage si une entrée disparaît avant son `stat` ou un dossier avant son ouverture sous un parent de root sans bit sticky, et journalise chaque disparition tolérée sur stderr avec le chemin du parent.
+
+### 2026-12-15 — 75.7. Plus de CI sur GitHub
+
+À la demande de Julien, `app.yml` est retiré. Il lançait `cargo test` pour l'app de bureau sous Windows et Ubuntu quand `app/` changeait. Les 18 tests Rust de `app/src-tauri` ne tournent plus en CI. Seul `release.yml` reste sur Actions : lancé à la main, il construit l'app pour chaque système à la publication. Le dossier `app/` n'avait pas changé depuis la v0.10.0.
