@@ -88,6 +88,16 @@ Un dépôt à la fois, réversible tant que ses workflows de test ne sont pas re
 2. après une comparaison sur de vraies branches, le ruleset de DM149 est posé, AID passe en mode VPS pour ce dépôt, et les workflows de test sont retirés ;
 3. `aidboard` passe en dernier, puis ses check runs et son ancien ruleset sont retirés.
 
+### DM157. Le lanceur juge avec la déclaration lue par le superviseur
+
+Acté par Julien le 15 décembre 2026. Le lab en est averti, sans relecture préalable : il adapte de son côté ce qui le concerne.
+
+- **Le problème.** Le superviseur lit `.aid/ci.json` sur `main` pour savoir quels jobs lancer, mais le lanceur ne reçoit que le nom de l'unité. Si un merge modifie la déclaration entre les deux lectures, on juge avec un mélange de deux versions. Ce n'est pas une faille, puisque les deux lisent `main` et jamais la branche jugée. C'est une incohérence.
+- **Le SHA de `main` entre dans le nom de l'unité.** L'instance devient `<dépôt>-<sha de la tête>-<sha de main>-<job>`. Le dépôt y entre de toute façon pour le multi-dépôts (77.4). La règle polkit et `UNITE_RE` suivent ce format.
+- **Le lanceur lit la déclaration à ce commit précis.** Dans le clone qu'il fait déjà, il vérifie que ce commit appartient à `main` (ancêtre de la tête de `main`), puis il y lit `.aid/ci.json`, jamais dans le checkout jugé. Aucun fichier ne passe du compte `aid-ci-statut` au compte `aid-ci`.
+- **Le verdict note l'empreinte de la déclaration** (le blob de `.aid/ci.json`). Au merge, le VPS refuse si la déclaration du `main` courant n'a plus la même empreinte. Une branche jugée avant l'ajout d'un job est donc jugée de nouveau avant d'entrer.
+- `aidboard` garde sa table `ci/jobs.ts` (DM152). Pour lui, l'empreinte est celle de la table installée.
+
 ## 4. Points
 
 ### 77.1 Le plan
