@@ -6,7 +6,11 @@ polkit.addRule(function (action, sujet) {
   var verbe = action.lookup('verb');
   if (
     typeof unite === 'string' &&
-    /^aid-ci-job@[0-9a-f]{40}-[a-z0-9-]+\.service$/.test(unite) &&
+    (/^aid-ci-job@[0-9a-f]{40}-[a-z0-9-]+\.service$/.test(unite) ||
+      (unite.length <= 166 &&
+        /^aid-ci-job@[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f]{40}-[0-9a-f]{40}-[a-z0-9]+(-[a-z0-9]+)*\.service$/.test(
+          unite,
+        ))) &&
     (verbe === 'start' || verbe === 'stop')
   ) {
     return polkit.Result.YES;
