@@ -1,12 +1,16 @@
 import { userInfo } from 'node:os';
 import { CHEMIN_OUTILS, lireConfiguration } from './configuration.js';
-import { lireInstance } from './instance.js';
+import { lireInstance, lireInstanceDepot } from './instance.js';
 import { CODE_PANNE_HOTE } from './jobs.js';
 import { lancer } from './lanceur.js';
 
 async function principal(): Promise<number> {
   const [, , instance, ...surplus] = process.argv;
-  if (!instance || surplus.length !== 0 || !lireInstance(instance)) {
+  if (
+    !instance ||
+    surplus.length !== 0 ||
+    (!lireInstance(instance) && !lireInstanceDepot(instance))
+  ) {
     console.error('Instance de CI invalide');
     return CODE_PANNE_HOTE;
   }
@@ -28,6 +32,7 @@ async function principal(): Promise<number> {
       chemin: CHEMIN_OUTILS,
       domicile: userInfo().homedir,
       repertoireExecution: `/run/user/${uid}`,
+      depots: config.depots.map(({ id, url }) => ({ id, url })),
     });
   } catch {
     console.error('Échec du lanceur de CI');

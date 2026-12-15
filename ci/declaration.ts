@@ -42,7 +42,7 @@ const ETAPES_MIN = 1;
 const ETAPES_MAX = 32;
 const ETAPE_LONGUEUR_MAX = 2000;
 const DELAI_MIN = 1;
-const DELAI_MAX = 120;
+const DELAI_MAX = 60;
 
 function contientCaractereControle(texte: string): boolean {
   return [...texte].some((caractere) => {

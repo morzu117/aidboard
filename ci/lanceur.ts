@@ -4,8 +4,10 @@ import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { placeSuffisante } from './disque.js';
-import { lireInstance } from './instance.js';
+import { IMAGES } from './images.js';
+import { lireInstance, lireInstanceDepot } from './instance.js';
 import { CODE_PANNE_HOTE, JOBS } from './jobs.js';
+import { lireDeclarationAuCommit } from './lecture-declaration.js';
 
 interface ConfigLanceur {
   depot: string;
@@ -17,6 +19,7 @@ interface ConfigLanceur {
   seuilDisque?: number;
   placeLibre?: (dossier: string) => number | Promise<number>;
   delaiMinutes?: number;
+  depots?: readonly { id: string; url: string }[];
 }
 
 type Podman = (args: string[]) => Promise<string>;
@@ -105,10 +108,165 @@ async function executerConteneur(
   }
 }
 
+/**
+ * Chemin d'un dépôt inscrit (77.4.2) : la déclaration est lue au SHA de main, dans le clone,
+ * après contrôle que ce commit appartient bien à `origin/main` (DM157). Le chemin du 75
+ * reste à l'identique dans `lancer` : cette fonction en duplique délibérément la mécanique
+ * plutôt que de la réécrire.
+ */
+async function lancerDepot(
+  identite: { depot: string; tete: string; main: string; job: string },
+  config: ConfigLanceur,
+): Promise<number> {
+  const inscrit = config.depots?.find(({ id }) => id === identite.depot);
+  if (!inscrit) {
+    console.log('Dépôt de CI non inscrit');
+    return CODE_PANNE_HOTE;
+  }
+
+  const installation = resolve(config.installation);
+  const env: NodeJS.ProcessEnv = { PATH: config.chemin };
+  if (config.domicile !== undefined) env.HOME = config.domicile;
+  if (config.repertoireExecution !== undefined) env.XDG_RUNTIME_DIR = config.repertoireExecution;
+  const envGit = {
+    PATH: config.chemin,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  };
+  const git = (args: string[]) => executer('git', args, { cwd: installation, env: envGit });
+  const podman = async (args: string[], timeout?: number) =>
+    (await executer('podman', args, { cwd: installation, env, timeout })).stdout;
+  const entretien = (args: string[]) => podman(args, DELAI_NETTOYAGE_MS);
+
+  let copie: string | undefined;
+  let nom: string | undefined;
+  let phase = 'place disque';
+  try {
+    const place = await (config.placeLibre ?? octetsLibres)(config.travail);
+    if (!placeSuffisante(place, config.seuilDisque)) throw new Error();
+
+    phase = 'création de la copie';
+    copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
+    const dossier = copie;
+    phase = 'clone';
+    await git(['clone', '--no-checkout', '--', inscrit.url, dossier]);
+    phase = 'checkout';
+    await git(['-C', dossier, 'checkout', '--detach', identite.tete]);
+    phase = 'vérification de HEAD';
+    const { stdout } = await git(['-C', dossier, 'rev-parse', 'HEAD']);
+    if (stdout.trim() !== identite.tete) throw new Error();
+
+    phase = 'appartenance du SHA de main';
+    // Seul le code 0 vaut appartenance : tout autre résultat est une panne de l'hôte.
+    const appartient = await git([
+      '-C',
+      dossier,
+      'merge-base',
+      '--is-ancestor',
+      identite.main,
+      'refs/remotes/origin/main',
+    ]).then(
+      () => true,
+      () => false,
+    );
+    if (!appartient) throw new Error();
+
+    phase = 'lecture de la déclaration';
+    const lecture = await lireDeclarationAuCommit(
+      async (args) => (await git(['-C', dossier, ...args])).stdout,
+      identite.main,
+    );
+    if (lecture.etat !== 'valide') throw new Error();
+    const job = lecture.declaration.jobs.find(({ nom: declare }) => declare === identite.job);
+    if (!job) throw new Error();
+
+    phase = 'préparation de l’image';
+    const recette = IMAGES[job.image];
+    const image = await imageInstallee(podman, installation, recette.recette, recette.argument);
+    const digest = (await podman(['image', 'inspect', '--format', '{{.Id}}', image])).trim();
+
+    phase = 'lancement du conteneur';
+    const delaiMs = (config.delaiMinutes ?? job.delaiMinutes) * 60_000;
+    if (!Number.isFinite(delaiMs) || delaiMs <= 0 || delaiMs > 2_147_483_647) throw new Error();
+    const variables = {
+      CI: 'true',
+      HOME: '/home/node',
+      NO_COLOR: '1',
+      DEBIAN_FRONTEND: 'noninteractive',
+      RUNNER_TEMP: '/tmp/aid-runner',
+      GITHUB_PATH: '/tmp/aid-runner/github-path',
+    };
+    const options = [
+      // Le PID 1 récolte les orphelins, ce qui permet au job de tourner hors PID 1 comme dans Actions.
+      '--init',
+      '--pull=never',
+      `--memory=${PLAFOND_MEMOIRE_CONTENEUR}`,
+      `--memory-swap=${PLAFOND_MEMOIRE_ET_SWAP_CONTENEUR}`,
+      `--pids-limit=${PLAFOND_TACHES_CONTENEUR}`,
+      `--cpus=${PLAFOND_CPU_CONTENEUR}`,
+      '--http-proxy=false',
+      '--image-volume=ignore',
+      '--hostname',
+      'aid-ci',
+      '--user',
+      '1000:1000',
+      '--userns',
+      'keep-id:uid=1000,gid=1000',
+      '--volume',
+      `${dossier}:/src`,
+      '--workdir',
+      '/src',
+      '--entrypoint',
+      'bash',
+      ...Object.entries(variables).flatMap(([cle, valeur]) => ['--env', `${cle}=${valeur}`]),
+    ];
+
+    const commande = job.etapes.join('\n');
+    console.log(
+      `CI dépôt ${identite.depot} tête ${identite.tete} main ${lecture.main} job ${job.nom}` +
+        ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
+        `\nbash -euo pipefail -c\n${commande}`,
+    );
+    const debut = Date.now();
+    nom = `aid-ci-${identite.tete}-${job.nom}-${createHash('sha256').update(dossier).digest('hex').slice(0, 16)}`;
+    const code = await executerConteneur(
+      ['run', '--name', nom, ...options, image, '-euo', 'pipefail', '-c', commande],
+      nom,
+      env,
+      installation,
+      delaiMs,
+      entretien,
+    );
+    console.log(`Sortie du job ${code}, durée ${Date.now() - debut} ms`);
+    return code;
+  } catch {
+    console.log(`Panne de l’hôte pendant ${phase}`);
+    return CODE_PANNE_HOTE;
+  } finally {
+    if (nom) {
+      await entretien(['rm', '--force', '--ignore', nom]).catch(() =>
+        console.log('Suppression du conteneur en échec'),
+      );
+    }
+    if (copie) {
+      try {
+        await rm(copie, { recursive: true, force: true });
+      } catch {
+        await entretien(['unshare', 'rm', '-rf', '--', copie]).catch(() =>
+          console.log('Suppression de la copie en échec'),
+        );
+      }
+    }
+  }
+}
+
 export async function lancer(instance: string, config: ConfigLanceur): Promise<number> {
   const identite = lireInstance(instance);
   const job = JOBS.find(({ cle }) => cle === identite?.cle);
   if (!identite || !job) {
+    const depot = lireInstanceDepot(instance);
+    if (depot) return await lancerDepot(depot, config);
     console.log('Instance de CI invalide');
     return CODE_PANNE_HOTE;
   }

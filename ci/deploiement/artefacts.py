@@ -10,6 +10,8 @@ import sys
 FICHIERS = (
     "Containerfile",
     "Containerfile.labo",
+    "Containerfile.node",
+    "Containerfile.python",
     "docker-imbrique",
     "lanceur.mjs",
     "seccomp.json",

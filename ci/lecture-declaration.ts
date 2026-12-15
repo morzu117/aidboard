@@ -21,7 +21,12 @@ export interface ConfigLectureDeclaration {
 }
 
 export type ResultatLecture =
-  | { readonly etat: 'valide'; readonly main: string; readonly declaration: Declaration }
+  | {
+      readonly etat: 'valide';
+      readonly main: string;
+      readonly declaration: Declaration;
+      readonly empreinte: string;
+    }
   | { readonly etat: 'absente'; readonly main: string }
   | { readonly etat: 'invalide'; readonly main: string; readonly raison: string };
 
@@ -46,6 +51,48 @@ async function git(
   return stdout;
 }
 
+/** Un `git` déjà lié à un dépôt : il rend la sortie standard et échoue sur un code non nul. */
+export type GitLecture = (args: string[]) => Promise<string>;
+
+/**
+ * Lit `.aid/ci.json` à une révision donnée d'un dépôt git local, sans checkout.
+ * L'empreinte rendue est l'oid du blob de la déclaration.
+ */
+export async function lireDeclarationAuCommit(
+  git: GitLecture,
+  revision: string,
+): Promise<ResultatLecture> {
+  const main = (await git(['rev-parse', '--verify', revision])).trim();
+  if (!SHA_RE.test(main)) throw new Error('SHA de main invalide');
+
+  const ligne = (await git(['ls-tree', revision, '--', CHEMIN_DECLARATION])).trim();
+  if (!ligne) return { etat: 'absente', main };
+
+  const correspondance = /^100644 blob ([0-9a-f]{40})\t/.exec(ligne);
+  if (!correspondance) {
+    return {
+      etat: 'invalide',
+      main,
+      raison: 'Le fichier de déclaration n’est pas un fichier régulier.',
+    };
+  }
+  const blob = correspondance[1]!;
+
+  const taille = Number((await git(['cat-file', '-s', blob])).trim());
+  if (!Number.isInteger(taille) || taille > TAILLE_MAX_DECLARATION) {
+    return {
+      etat: 'invalide',
+      main,
+      raison: 'Le fichier de déclaration dépasse la taille maximale autorisée.',
+    };
+  }
+
+  const texte = await git(['cat-file', 'blob', blob]);
+  const resultat = analyserDeclaration(texte);
+  if ('raison' in resultat) return { etat: 'invalide', main, raison: resultat.raison };
+  return { etat: 'valide', main, declaration: resultat.declaration, empreinte: blob };
+}
+
 export async function lireDeclaration(
   config: ConfigLectureDeclaration,
   signal?: AbortSignal,
@@ -59,37 +106,7 @@ export async function lireDeclaration(
       ['fetch', '--depth=1', '--no-tags', '--', config.depot, `+refs/heads/main:${REF_MAIN}`],
       signal,
     );
-    const main = (await git(bare, config, ['rev-parse', '--verify', REF_MAIN], signal)).trim();
-    if (!SHA_RE.test(main)) throw new Error('SHA de main invalide');
-
-    const ligne = (
-      await git(bare, config, ['ls-tree', REF_MAIN, '--', CHEMIN_DECLARATION], signal)
-    ).trim();
-    if (!ligne) return { etat: 'absente', main };
-
-    const correspondance = /^100644 blob ([0-9a-f]{40})\t/.exec(ligne);
-    if (!correspondance) {
-      return {
-        etat: 'invalide',
-        main,
-        raison: 'Le fichier de déclaration n’est pas un fichier régulier.',
-      };
-    }
-    const blob = correspondance[1]!;
-
-    const taille = Number((await git(bare, config, ['cat-file', '-s', blob], signal)).trim());
-    if (!Number.isInteger(taille) || taille > TAILLE_MAX_DECLARATION) {
-      return {
-        etat: 'invalide',
-        main,
-        raison: 'Le fichier de déclaration dépasse la taille maximale autorisée.',
-      };
-    }
-
-    const texte = await git(bare, config, ['cat-file', 'blob', blob], signal);
-    const resultat = analyserDeclaration(texte);
-    if ('raison' in resultat) return { etat: 'invalide', main, raison: resultat.raison };
-    return { etat: 'valide', main, declaration: resultat.declaration };
+    return await lireDeclarationAuCommit((args) => git(bare, config, args, signal), REF_MAIN);
   } finally {
     await rm(bare, { recursive: true, force: true });
   }
