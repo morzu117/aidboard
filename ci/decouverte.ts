@@ -36,3 +36,30 @@ export function tetesAJuger(sortie: string): Tete[] {
   }
   return tetes.filter(({ sha }) => branches.has(sha)).sort((a, b) => a.pr - b.pr);
 }
+
+export interface BrancheDepot {
+  readonly branche: string;
+  readonly sha: string;
+}
+
+export function tetesDepot(
+  sortie: string,
+  prefixe: string,
+): { main: string | null; branches: BrancheDepot[] } {
+  let main: string | null = null;
+  const branches: BrancheDepot[] = [];
+  for (const ligne of sortie.split('\n')) {
+    const [sha, ref, surplus] = ligne.split('\t');
+    if (!sha || !SHA_RE.test(sha) || !ref || surplus !== undefined) continue;
+    if (!ref.startsWith('refs/heads/')) continue;
+    const nom = ref.slice('refs/heads/'.length);
+    if (nom === 'main') {
+      main = sha;
+      continue;
+    }
+    if (nom.startsWith(prefixe) && nom !== prefixe && brancheValide(nom)) {
+      branches.push({ branche: nom, sha });
+    }
+  }
+  return { main, branches: branches.sort((a, b) => a.branche.localeCompare(b.branche)) };
+}
