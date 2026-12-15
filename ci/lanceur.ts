@@ -213,6 +213,9 @@ async function lancerDepot(
       '1000:1000',
       '--userns',
       'keep-id:uid=1000,gid=1000',
+      // Code d'un dépôt tiers : aucune capacité, et aucun gain de privilège par setuid.
+      '--cap-drop=all',
+      '--security-opt=no-new-privileges',
       '--volume',
       `${dossier}:/src`,
       '--workdir',

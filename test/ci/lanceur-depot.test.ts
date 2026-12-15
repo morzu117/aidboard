@@ -468,7 +468,8 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
       );
       expect(valeurs(argv, '--user')).toEqual(['1000:1000']);
       expect(valeurs(argv, '--userns')).toEqual(['keep-id:uid=1000,gid=1000']);
-      expect(valeurs(argv, '--security-opt')).toEqual([]);
+      expect(valeurs(argv, '--security-opt')).toEqual(['no-new-privileges']);
+      expect(valeurs(argv, '--cap-drop')).toEqual(['all']);
       expect(valeurs(argv, '--device')).toEqual([]);
       expect(valeurs(argv, '--entrypoint')).toEqual(['bash']);
       const env = valeurs(argv, '--env');
