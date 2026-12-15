@@ -13,7 +13,7 @@
 
 Julien, 15 décembre : « utiliser pour tous les repos un système local pour ne plus dépendre de GitHub, et seulement l'utiliser pour stocker le code ». Et : « les PR sur GitHub sont réduites au minimum : ouverture, merge, clôture. Tout le reste sera effectué en local, pour gagner en temps et en efficacité. » Il ne veut plus de la CLI `gh`.
 
-Le 75 n'a fait qu'une partie du chemin. Les tests d'`aidboard` tournent sur le VPS, mais le verdict est publié sur GitHub en check runs, le ruleset de GitHub garde `main`, et AID lit les checks et merge avec `gh`. Les autres dépôts (skifer, skifer-atlas, myskooli…) passent encore par GitHub Actions.
+Le 75 n'a fait qu'une partie du chemin. Les tests d'`aidboard` tournent sur le VPS, mais le verdict est publié sur GitHub en check runs, le ruleset de GitHub garde `main`, et AID lit les checks et merge avec `gh`. Les autres dépôts passent encore par GitHub Actions. Ce document les nomme ainsi : le **dépôt A**, une bibliothèque Python publique (Python 3.10 à 3.13, ruff, pytest) ; le **dépôt B**, un outil public en uv, testé sur Ubuntu, macOS et Windows, avec une partie Node 22 ; le **dépôt C**, une application privée en Node 20 avec pnpm.
 
 ## 2. Cible et hors-périmètre
 
@@ -25,8 +25,8 @@ Le 75 n'a fait qu'une partie du chemin. Les tests d'`aidboard` tournent sur le V
 - `main` n'accepte de mise à jour que de l'App. Une tête rouge ne peut pas y entrer, même par erreur d'un agent.
 
 **Hors périmètre.**
-- Les releases restent sur GitHub (`release.yml` d'`aidboard`, et ceux de skifer et skifer-atlas), lancées à la main. Pareil pour les publications PyPI de skifer.
-- Les déploiements qui demandent des secrets, comme `deploy-images.yml` de myskooli : à trancher par Julien (§5).
+- Les releases restent sur GitHub (`release.yml` d'`aidboard`, et ceux des dépôts A et B), lancées à la main. Pareil pour les publications PyPI du dépôt A.
+- Les déploiements qui demandent des secrets, comme `deploy-images.yml` du dépôt C : à trancher par Julien (§5).
 - Les issues GitHub.
 - Héberger le code ailleurs que sur GitHub.
 
@@ -43,7 +43,7 @@ Le 75 n'a fait qu'une partie du chemin. Les tests d'`aidboard` tournent sur le V
 - Sur chaque dépôt inscrit, un ruleset sur la branche par défaut : PR obligatoire, mises à jour restreintes, et la seule exception est l'App (`bypass_actors`, type `Integration`). Le push direct, le force-push et la suppression sont refusés.
 - Le merge d'une PR par l'App passe donc. Un merge fait par quelqu'un d'autre, ou un push direct, est refusé par GitHub lui-même.
 - Julien choisit s'il garde aussi un droit de secours pour lui (§5, question 2).
-- **À mesurer en 77.2 :** les rulesets d'un dépôt **privé** demandent un abonnement GitHub payant. myskooli est privé et n'a aujourd'hui aucune protection. Sans abonnement, la garde d'un dépôt privé ne tiendrait que par la discipline d'AID.
+- **À mesurer en 77.2 :** les rulesets d'un dépôt **privé** demandent un abonnement GitHub payant. Le dépôt C est privé et n'a aujourd'hui aucune protection. Sans abonnement, la garde d'un dépôt privé ne tiendrait que par la discipline d'AID.
 
 ### DM150. AID parle au VPS par git seul
 
@@ -72,7 +72,7 @@ L'isolation des jobs (conteneur rootless jetable, seccomp, plafonds, pas de secr
 
 ### DM154. Ce qui ne peut pas tourner en local
 
-- Les jobs macOS et Windows de skifer-atlas ne peuvent pas tourner sur le VPS. Ils ne sont pas repris, ce qui est une perte de couverture assumée (§5, question 3).
+- Les jobs macOS et Windows du dépôt B ne peuvent pas tourner sur le VPS. Ils ne sont pas repris, ce qui est une perte de couverture assumée (§5, question 3).
 - Les tests qui demandent un service extérieur ou un secret (MLflow réel, Snowflake, Fabric) ne sont pas repris en CI. Ils restent lancés à la main, ou ils sont sautés quand le secret manque.
 
 ### DM155. AID sans `gh`
@@ -131,14 +131,14 @@ Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test
 
 ## 5. Questions pour Julien
 
-**Réponse de Julien, 15 décembre : « ok pour tes recommandations ».** Les six choix ci-dessous sont donc retenus tels que recommandés : l'ordre skifer-atlas, myskooli, skifer, puis `aidboard` ; le droit de secours gardé ; les jobs macOS et Windows abandonnés ; le déploiement de myskooli laissé sur GitHub, à la main ; skifer migré seulement après accord du lab et du commandant ; pour myskooli, la mesure d'abord, puis le choix de Julien.
+**Réponse de Julien, 15 décembre : « ok pour tes recommandations ».** Les six choix ci-dessous sont donc retenus tels que recommandés : l'ordre B, C, A, puis `aidboard` ; le droit de secours gardé ; les jobs macOS et Windows abandonnés ; le déploiement du dépôt C laissé sur GitHub, à la main ; le dépôt A migré seulement après accord du lab et du commandant ; pour le dépôt C, la mesure d'abord, puis le choix de Julien.
 
-1. **Quels dépôts ?** Je propose, dans l'ordre : skifer-atlas, myskooli, skifer, puis `aidboard`. Les autres dépôts sans activité récente restent hors du chantier.
+1. **Quels dépôts ?** Je propose, dans l'ordre : le dépôt B, le dépôt C, le dépôt A, puis `aidboard`. Les autres dépôts sans activité récente restent hors du chantier.
 2. **Ton droit de secours sur `main` :** recommandé, tu gardes une exception dans le ruleset, pour réparer `main` à la main en cas de panne du VPS. Sans elle, seule l'App peut écrire sur `main`.
-3. **Les jobs macOS et Windows de skifer-atlas :** recommandé, on les abandonne (DM154). L'autre choix serait de les lancer sur le Mac.
-4. **Le déploiement d'images de myskooli** (`deploy-images.yml`, avec des secrets Scaleway) : recommandé, il reste sur GitHub, lancé à la main, comme les releases. Ce n'est pas de la CI.
-5. **skifer avec le lab et le commandant :** ils y ouvrent des issues et y suivent des PR. Avec le ruleset de DM149, eux aussi devront passer par le VPS pour merger. Je leur en parle avant de migrer skifer.
-6. **Un dépôt privé sans abonnement payant :** si la mesure de 77.2 confirme qu'il faut un abonnement pour protéger myskooli, tu choisis entre l'abonnement et une garde par la seule discipline d'AID.
+3. **Les jobs macOS et Windows du dépôt B :** recommandé, on les abandonne (DM154). L'autre choix serait de les lancer sur le Mac.
+4. **Le déploiement d'images du dépôt C** (`deploy-images.yml`, avec des secrets Scaleway) : recommandé, il reste sur GitHub, lancé à la main, comme les releases. Ce n'est pas de la CI.
+5. **Le dépôt A avec le lab et le commandant :** ils y ouvrent des issues et y suivent des PR. Avec le ruleset de DM149, eux aussi devront passer par le VPS pour merger. Je leur en parle avant de migrer le dépôt A.
+6. **Un dépôt privé sans abonnement payant :** si la mesure de 77.2 confirme qu'il faut un abonnement pour protéger le dépôt C, tu choisis entre l'abonnement et une garde par la seule discipline d'AID.
 
 ## 6. Pièges
 
