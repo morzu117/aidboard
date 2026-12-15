@@ -2,10 +2,10 @@
 
 | Champ | Valeur |
 |---|---|
-| État | **Révision 0, 15 décembre 2026 : plan à relire par le lab et à valider par Julien.** Demande de Julien du 15 décembre, après la clôture du 75. |
+| État | **Révision 1, 15 décembre 2026 : Julien valide les six recommandations du §5. Le plus gros du code se fait sur le Mac, avec AID, puis les briques du VPS sont installées.** Révision 0, 15 décembre 2026 : plan à relire par le lab. Demande de Julien du 15 décembre, après la clôture du 75. |
 | Emplacement final | `docs/chantiers/77-tout-en-local.md` sur `main` |
 | Base | `main` |
-| Organisation | Comme au 75. cell-gestion gère le chantier, et Codex CLI écrit les tests et le code. Chaque point testable passe d'abord par un testeur, puis par un dev distinct. Les gestes root sont regroupés en une seule session de Julien. |
+| Organisation | Julien, 15 décembre : le plus gros du code se fait **sur le Mac, avec AID**, depuis ce plan poussé sur le dépôt. Ensuite, cell-gestion (VPS) installe les briques du VPS, fait les mesures qui demandent l'hôte ou la clé de l'App, relit les points qui touchent la garde du merge et l'hôte, et tient le lab au courant. Les gestes root sont regroupés en une seule session de Julien. |
 | Dépend de | 71 (le merge sur preuves) et 75 (la CI locale), mergés. |
 | Validation | La CI locale à chaque point, puis la relecture du lab sur tout ce qui touche la clé de l'App, l'hôte ou la garde du merge. Pour finir, un vrai sujet AID sur un dépôt Python et un sur un dépôt Node, menés du Mac jusqu'au merge sans `gh`. |
 
@@ -118,6 +118,11 @@ Le client git du VPS dans AID, les conditions de merge, `aid doctor`, et le rég
 
 Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test, des check runs et de la permission `checks`.
 
+### Qui fait quoi
+
+- **Sur le Mac, avec AID :** 77.3 (le schéma et la lecture de la déclaration), 77.4 (le superviseur multi-dépôts), 77.5 (les gestes de l'App, contre un faux serveur GitHub) et 77.6 (AID sans `gh`). Ce sont du code et des tests dans `aidboard`, comme au 75 : `ci/` pour le VPS, `src/daemon/boucle/` pour AID. Chaque point passe par la CI locale, et la relecture du lab est requise pour 77.5 et 77.6.
+- **Sur le VPS, par cell-gestion :** 77.2 (les mesures avec la vraie App), la construction des images, l'inscription des dépôts, et 77.7 (la migration), avec la session root de Julien.
+
 ### 4 bis. Gestes d'administration
 
 - **Julien sur GitHub :** installer l'App sur les dépôts inscrits et accepter ses nouvelles permissions.
@@ -125,6 +130,8 @@ Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test
 - **cell-gestion :** les rulesets, avec le oui de Julien pour chaque dépôt.
 
 ## 5. Questions pour Julien
+
+**Réponse de Julien, 15 décembre : « ok pour tes recommandations ».** Les six choix ci-dessous sont donc retenus tels que recommandés : l'ordre skifer-atlas, myskooli, skifer, puis `aidboard` ; le droit de secours gardé ; les jobs macOS et Windows abandonnés ; le déploiement de myskooli laissé sur GitHub, à la main ; skifer migré seulement après accord du lab et du commandant ; pour myskooli, la mesure d'abord, puis le choix de Julien.
 
 1. **Quels dépôts ?** Je propose, dans l'ordre : skifer-atlas, myskooli, skifer, puis `aidboard`. Les autres dépôts sans activité récente restent hors du chantier.
 2. **Ton droit de secours sur `main` :** recommandé, tu gardes une exception dans le ruleset, pour réparer `main` à la main en cas de panne du VPS. Sans elle, seule l'App peut écrire sur `main`.
