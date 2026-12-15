@@ -61,5 +61,8 @@ export function tetesDepot(
       branches.push({ branche: nom, sha });
     }
   }
-  return { main, branches: branches.sort((a, b) => a.branche.localeCompare(b.branche)) };
+  return {
+    main,
+    branches: branches.sort((a, b) => (a.branche < b.branche ? -1 : a.branche > b.branche ? 1 : 0)),
+  };
 }

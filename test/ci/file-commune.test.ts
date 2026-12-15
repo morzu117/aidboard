@@ -161,4 +161,22 @@ describe('file commune (D77.4-k)', () => {
     reporter(tour.etat, A.cle, 5);
     expect(tour.etat).toEqual(actif);
   }, 1000);
+
+  it('oublie un fil absent et revoit à maintenant un fil revenu à une clé déjà vue (review 77.4.3a)', () => {
+    const x1 = { fil: 'depot-a:aid/x', cle: 'k1' };
+    const x2 = { fil: 'depot-a:aid/x', cle: 'k2' };
+    const y = { fil: 'depot-a:aid/y', cle: 'ky' };
+    const t1 = decider(etatInitial(), [x1], 1);
+    const t2 = decider(reporter(t1.etat, 'k1', 1_000), [x2], 2);
+    const t3 = decider(reporter(t2.etat, 'k2', 1_000), [y], 3);
+    expect([...t3.etat.vus.keys()]).toEqual([y.fil]);
+    // x revient à k1 à 2000, reports échus : vu à 2000, donc après y (vu à 3), et non à 1.
+    const t4 = decider(reporter(t3.etat, 'ky', 0), [x1, y], 2_000);
+    expect(t4.actions).toEqual([{ type: 'juger', ...y }]);
+  }, 1000);
+
+  it('départage par fil quand les instants sont égaux, même infinis', () => {
+    const { actions } = decider(etatInitial(), [B, A], -Infinity);
+    expect(actions).toEqual([{ type: 'juger', ...A }]);
+  }, 1000);
 });

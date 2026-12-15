@@ -3,46 +3,51 @@ export interface Candidat {
   readonly cle: string;
 }
 
-interface Etat {
+export interface Etat {
   readonly active: Candidat | null;
   readonly aReessayerApres: ReadonlyMap<string, number>;
   readonly terminees: ReadonlySet<string>;
-  readonly vuDepuis: ReadonlyMap<string, number>;
+  /** Par fil : sa clé courante et l'instant où elle y a été vue la première fois. */
+  readonly vus: ReadonlyMap<string, { readonly cle: string; readonly depuis: number }>;
 }
 
 type Action = Candidat & { type: 'annuler' | 'juger' };
 
 export function etatInitial(): Etat {
-  return { active: null, terminees: new Set(), aReessayerApres: new Map(), vuDepuis: new Map() };
+  return { active: null, terminees: new Set(), aReessayerApres: new Map(), vus: new Map() };
 }
 
 export function decider(
   etat: Etat,
   candidats: readonly Candidat[],
-  maintenant = -Infinity,
+  maintenant: number,
 ): { etat: Etat; actions: Action[] } {
-  let vuDepuis = etat.vuDepuis;
-  for (const { cle } of candidats) {
-    if (!vuDepuis.has(cle)) vuDepuis = new Map(vuDepuis).set(cle, maintenant);
+  // Reconstruite à chaque tour : un fil absent est oublié, un fil qui change de clé est revu.
+  const vus = new Map<string, { cle: string; depuis: number }>();
+  for (const { fil, cle } of candidats) {
+    const avant = etat.vus.get(fil);
+    vus.set(fil, avant?.cle === cle ? avant : { cle, depuis: maintenant });
   }
 
   const actions: Action[] = [];
   const { active, terminees, aReessayerApres } = etat;
   if (active && candidats.some((c) => c.fil === active.fil && c.cle === active.cle)) {
-    return { etat: vuDepuis === etat.vuDepuis ? etat : { ...etat, vuDepuis }, actions };
+    return { etat: { ...etat, vus }, actions };
   }
   if (active) actions.push({ type: 'annuler', ...active });
 
   const suivant = [...candidats]
     .sort((a, b) => {
-      const ecart = vuDepuis.get(a.cle)! - vuDepuis.get(b.cle)!;
-      return ecart !== 0 ? ecart : a.fil.localeCompare(b.fil, undefined, { numeric: true });
+      const vuA = vus.get(a.fil)!.depuis;
+      const vuB = vus.get(b.fil)!.depuis;
+      if (vuA !== vuB) return vuA < vuB ? -1 : 1;
+      return a.fil.localeCompare(b.fil, 'en', { numeric: true });
     })
     .find(
       ({ cle }) => !terminees.has(cle) && maintenant >= (aReessayerApres.get(cle) ?? -Infinity),
     );
   if (suivant) actions.push({ type: 'juger', ...suivant });
-  return { etat: { ...etat, active: suivant ? { ...suivant } : null, vuDepuis }, actions };
+  return { etat: { ...etat, active: suivant ? { ...suivant } : null, vus }, actions };
 }
 
 export function terminer(etat: Etat, cle: string): Etat {
