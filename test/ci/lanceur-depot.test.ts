@@ -1,0 +1,518 @@
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { CODE_PANNE_HOTE } from '../../ci/jobs.js';
+import { nomInstanceDepot } from '../../ci/instance.js';
+import { IMAGES } from '../../ci/images.js';
+
+const installation = resolve('ci');
+const seuilDisque = 16e9;
+const delaiTest = 20_000;
+const delaiTestLong = 15_000;
+
+const depotId = 'depot-test';
+const jobNom = 'depot-job';
+
+const declarationMain = {
+  schema: 'aid-ci-declaration/1',
+  jobs: [
+    {
+      nom: jobNom,
+      image: 'python3.12',
+      etapes: ['echo depuis-main-1', 'echo depuis-main-2'],
+      delaiMinutes: 5,
+    },
+  ],
+};
+
+const declarationTete = {
+  schema: 'aid-ci-declaration/1',
+  jobs: [
+    {
+      nom: jobNom,
+      image: 'node22',
+      etapes: ['echo depuis-tete'],
+      delaiMinutes: 5,
+    },
+  ],
+};
+
+interface ConfigDepot {
+  depot: string;
+  travail: string;
+  installation: string;
+  chemin: string;
+  seuilDisque: number;
+  placeLibre: (dossier: string) => number;
+  depots: readonly { id: string; url: string }[];
+}
+
+interface Appel {
+  argv: string[];
+  dossier: string;
+}
+
+interface DepotFixture {
+  chemin: string;
+  shaMainInitial: string;
+  shaMain: string;
+  shaTete: string;
+}
+
+interface DepotMinimalFixture {
+  chemin: string;
+  shaMain: string;
+  shaTete: string;
+}
+
+function envGitHermetique(home: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH,
+    HOME: home,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: 'CI fictive',
+    GIT_AUTHOR_EMAIL: 'ci@example.com',
+    GIT_COMMITTER_NAME: 'CI fictive',
+    GIT_COMMITTER_EMAIL: 'ci@example.com',
+  };
+}
+
+async function ecrireDeclaration(chemin: string, declaration: unknown): Promise<void> {
+  await mkdir(join(chemin, '.aid'), { recursive: true });
+  await writeFile(join(chemin, '.aid', 'ci.json'), JSON.stringify(declaration));
+}
+
+/**
+ * Un vrai dépôt git local : main avance après qu'une branche « tête » en a divergé,
+ * et chacune porte sa propre déclaration pour vérifier laquelle le lanceur exécute.
+ */
+async function creerDepotSource(racine: string): Promise<DepotFixture> {
+  const chemin = join(racine, 'depot-source');
+  const home = join(racine, 'home-depot-source');
+  await mkdir(chemin, { recursive: true });
+  await mkdir(home, { recursive: true });
+  const env = envGitHermetique(home);
+  const git = (args: string[]) =>
+    execFileSync('git', args, { cwd: chemin, env, encoding: 'utf8', timeout: 5000 }).trim();
+
+  git(['init', '--quiet', '-b', 'main']);
+  await ecrireDeclaration(chemin, declarationMain);
+  git(['add', '.']);
+  git(['commit', '--quiet', '-m', 'déclaration initiale sur main']);
+  const shaMainInitial = git(['rev-parse', 'HEAD']);
+
+  git(['checkout', '--quiet', '-b', 'tete']);
+  await ecrireDeclaration(chemin, declarationTete);
+  await writeFile(join(chemin, 'temoin-tete.txt'), 'contenu propre à la tête');
+  git(['add', '.']);
+  git(['commit', '--quiet', '-m', 'travail sur la tête']);
+  const shaTete = git(['rev-parse', 'HEAD']);
+
+  git(['checkout', '--quiet', 'main']);
+  await writeFile(join(chemin, 'avance.txt'), 'main avance après le branchement de la tête');
+  git(['add', '.']);
+  git(['commit', '--quiet', '-m', 'main avance']);
+  const shaMain = git(['rev-parse', 'HEAD']);
+
+  return { chemin, shaMainInitial, shaMain, shaTete };
+}
+
+/**
+ * Un dépôt minimal, dont le contenu de main est entièrement contrôlé par l'appelant
+ * (déclaration absente, invalide, ou sans le job attendu).
+ */
+async function creerDepotMinimal(
+  racine: string,
+  nom: string,
+  ecrireSurMain?: (chemin: string) => Promise<void>,
+): Promise<DepotMinimalFixture> {
+  const chemin = join(racine, nom);
+  const home = join(racine, `home-${nom}`);
+  await mkdir(chemin, { recursive: true });
+  await mkdir(home, { recursive: true });
+  const env = envGitHermetique(home);
+  const git = (args: string[]) =>
+    execFileSync('git', args, { cwd: chemin, env, encoding: 'utf8', timeout: 5000 }).trim();
+
+  git(['init', '--quiet', '-b', 'main']);
+  await writeFile(join(chemin, 'README.txt'), 'dépôt de test minimal');
+  if (ecrireSurMain) await ecrireSurMain(chemin);
+  git(['add', '.']);
+  git(['commit', '--quiet', '-m', 'init']);
+  const shaMain = git(['rev-parse', 'HEAD']);
+
+  git(['checkout', '--quiet', '-b', 'tete']);
+  await writeFile(join(chemin, 'tete.txt'), 'travail de tête');
+  git(['add', '.']);
+  git(['commit', '--quiet', '-m', 'tete']);
+  const shaTete = git(['rev-parse', 'HEAD']);
+
+  return { chemin, shaMain, shaTete };
+}
+
+function scriptFauxPodman(racine: string): string {
+  const parametres = JSON.stringify({ racine });
+  return `#!${process.execPath}
+const fs = require('node:fs');
+const { createHash } = require('node:crypto');
+const { join } = require('node:path');
+const { racine } = ${parametres};
+const argv = process.argv.slice(2);
+const dossier = process.cwd();
+fs.appendFileSync(join(racine, 'appels.jsonl'), JSON.stringify({ argv, dossier }) + '\\n');
+const scenario = JSON.parse(fs.readFileSync(join(racine, 'scenario.json'), 'utf8') || '{}');
+
+function valeurs(args, option) {
+  return args.flatMap((arg, i) => {
+    if (arg === option) return [args[i + 1]];
+    return arg.startsWith(option + '=') ? [arg.slice(option.length + 1)] : [];
+  });
+}
+
+const images = join(racine, 'images.json');
+const noms = fs.existsSync(images) ? JSON.parse(fs.readFileSync(images, 'utf8')) : [];
+const idImage = (nom) => createHash('sha256').update(nom).digest('hex');
+const [action, sousAction] = argv;
+const identifiant = 'f'.repeat(64);
+const conteneur = join(racine, 'conteneur.json');
+const arret = join(racine, 'arret');
+
+if (action === 'build' || (action === 'image' && sousAction === 'build')) {
+  const etiquettes = [...valeurs(argv, '--tag'), ...valeurs(argv, '-t')];
+  if (!etiquettes.length) process.exit(2);
+  fs.writeFileSync(images, JSON.stringify([...new Set([...noms, ...etiquettes])]));
+  console.log(idImage(etiquettes[0]));
+  process.exit(0);
+}
+if ((action === 'image' && sousAction === 'exists') || argv.includes('inspect')) {
+  const nom = noms.find((nom) =>
+    argv.some((arg) => [nom, idImage(nom), 'sha256:' + idImage(nom)].includes(arg)),
+  );
+  if (!nom) process.exit(1);
+  if (argv.includes('inspect')) {
+    const digest = 'sha256:' + idImage(nom);
+    const format = [...valeurs(argv, '--format'), ...valeurs(argv, '-f')][0];
+    console.log(format ? digest : JSON.stringify([{ Id: digest, Digest: digest, RepoTags: [nom] }]));
+  }
+  process.exit(0);
+}
+if (action === 'run') {
+  const nom = valeurs(argv, '--name')[0] || identifiant;
+  fs.writeFileSync(conteneur, JSON.stringify({ nom, identifiant }));
+  console.log('sortie du conteneur fictif');
+  function terminer(code) {
+    if (argv.includes('--rm') && fs.existsSync(conteneur)) fs.unlinkSync(conteneur);
+    process.exit(code);
+  }
+  if (scenario.attendreArret) {
+    const debut = Date.now();
+    const minuteur = setInterval(() => {
+      if (fs.existsSync(arret)) {
+        clearInterval(minuteur);
+        terminer(143);
+      } else if (Date.now() - debut > 8000) {
+        clearInterval(minuteur);
+        terminer(99);
+      }
+    }, 20);
+  } else {
+    terminer(scenario.sortie ?? 0);
+  }
+} else if (['stop', 'kill', 'rm'].includes(action)) {
+  if (!fs.existsSync(conteneur)) process.exit(1);
+  const { nom, identifiant } = JSON.parse(fs.readFileSync(conteneur, 'utf8'));
+  if (!argv.includes(nom) && !argv.includes(identifiant)) process.exit(2);
+  if (action === 'rm') fs.unlinkSync(conteneur);
+  else fs.writeFileSync(arret, '');
+} else {
+  process.exit(2);
+}
+`;
+}
+
+function valeurs(argv: string[], option: string): string[] {
+  return argv.flatMap((arg, index) => {
+    if (arg === option) return [argv[index + 1]!];
+    return arg.startsWith(option + '=') ? [arg.slice(option.length + 1)] : [];
+  });
+}
+
+describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
+  let lancer: (instance: string, config: ConfigDepot) => Promise<number>;
+  let racine = '';
+  let depotSource: DepotFixture;
+  let config: ConfigDepot;
+
+  beforeAll(async () => {
+    // Le module est livré par le développement qui suit cette acceptation.
+    const moduleLanceur = '../../ci/lanceur.ts';
+    ({ lancer } = await import(moduleLanceur));
+  }, delaiTest);
+
+  beforeEach(async () => {
+    racine = await mkdtemp(join(tmpdir(), 'aid-ci-lanceur-depot-'));
+    const travail = join(racine, 'travail');
+    const outils = join(racine, 'outils');
+    await Promise.all([mkdir(travail), mkdir(outils)]);
+    await writeFile(join(outils, 'podman'), scriptFauxPodman(racine), { mode: 0o700 });
+    const gitSysteme = execFileSync('sh', ['-c', 'command -v git'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '' },
+      timeout: 2000,
+    }).trim();
+    depotSource = await creerDepotSource(racine);
+    config = {
+      depot: 'https://exemple-non-utilisee.invalid/depot.git',
+      travail,
+      installation,
+      // Le PATH isolé ne contient que le faux Podman et le vrai git du système.
+      chemin: `${outils}:${dirname(gitSysteme)}`,
+      seuilDisque,
+      placeLibre: () => seuilDisque,
+      depots: [{ id: depotId, url: depotSource.chemin }],
+    };
+    await scenariser({});
+  }, delaiTest);
+
+  afterEach(async () => {
+    if (!racine) return;
+    await rm(racine, { recursive: true, force: true });
+    racine = '';
+  }, delaiTest);
+
+  function scenariser(scenario: Record<string, unknown>): Promise<void> {
+    return writeFile(join(racine, 'scenario.json'), JSON.stringify(scenario));
+  }
+
+  async function historique(): Promise<Appel[]> {
+    const contenu = await readFile(join(racine, 'appels.jsonl'), 'utf8').catch(
+      (erreur: unknown) => {
+        if ((erreur as NodeJS.ErrnoException).code === 'ENOENT') return '';
+        throw erreur;
+      },
+    );
+    return contenu
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((ligne) => JSON.parse(ligne) as Appel);
+  }
+
+  const depotIdHeureux = 'depot-heureux';
+
+  function instanceHeureuse(id = depotId): string {
+    return nomInstanceDepot({
+      depot: id,
+      tete: depotSource.shaTete,
+      main: depotSource.shaMainInitial,
+      job: jobNom,
+    });
+  }
+
+  it(
+    'refuse une instance dont l’id de dépôt n’est pas inscrit dans config.depots, sans clone ni podman, et réussit pour un id inscrit',
+    async () => {
+      config.depots = [{ id: 'un-autre-depot', url: depotSource.chemin }];
+      const code = await lancer(instanceHeureuse(), config);
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(await historique()).toHaveLength(0);
+      expect(await readdir(config.travail).catch(() => [])).toEqual([]);
+
+      config.depots = [...config.depots, { id: depotIdHeureux, url: depotSource.chemin }];
+      expect(await lancer(instanceHeureuse(depotIdHeureux), config)).toBe(0);
+    },
+    delaiTest,
+  );
+
+  it(
+    'refuse si le SHA de main n’est ni un ancêtre ni l’égal de origin/main dans le clone, sans podman run, et réussit avec le vrai SHA de main',
+    async () => {
+      const instance = nomInstanceDepot({
+        depot: depotId,
+        tete: depotSource.shaTete,
+        // La tête a divergé de main après le commit commun : elle n'en est pas un ancêtre.
+        main: depotSource.shaTete,
+        job: jobNom,
+      });
+      const code = await lancer(instance, config);
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect((await historique()).some(({ argv }) => argv[0] === 'run')).toBe(false);
+      expect(await readdir(config.travail).catch(() => [])).toEqual([]);
+
+      expect(await lancer(instanceHeureuse(), config)).toBe(0);
+    },
+    delaiTest,
+  );
+
+  it(
+    'refuse si la déclaration est absente sur main, sans podman run, et réussit pour un dépôt qui la déclare',
+    async () => {
+      const depot = await creerDepotMinimal(racine, 'depot-sans-declaration');
+      config.depots = [
+        { id: depotId, url: depot.chemin },
+        { id: depotIdHeureux, url: depotSource.chemin },
+      ];
+      const instance = nomInstanceDepot({
+        depot: depotId,
+        tete: depot.shaTete,
+        main: depot.shaMain,
+        job: jobNom,
+      });
+      const code = await lancer(instance, config);
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect((await historique()).some(({ argv }) => argv[0] === 'run')).toBe(false);
+
+      expect(await lancer(instanceHeureuse(depotIdHeureux), config)).toBe(0);
+    },
+    delaiTest,
+  );
+
+  it(
+    'refuse si la déclaration de main n’est pas un JSON valide, sans podman run, et réussit pour un dépôt dont la déclaration est valide',
+    async () => {
+      const depot = await creerDepotMinimal(
+        racine,
+        'depot-declaration-invalide',
+        async (chemin) => {
+          await mkdir(join(chemin, '.aid'), { recursive: true });
+          await writeFile(join(chemin, '.aid', 'ci.json'), '{ ceci n’est pas du json');
+        },
+      );
+      config.depots = [
+        { id: depotId, url: depot.chemin },
+        { id: depotIdHeureux, url: depotSource.chemin },
+      ];
+      const instance = nomInstanceDepot({
+        depot: depotId,
+        tete: depot.shaTete,
+        main: depot.shaMain,
+        job: jobNom,
+      });
+      const code = await lancer(instance, config);
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect((await historique()).some(({ argv }) => argv[0] === 'run')).toBe(false);
+
+      expect(await lancer(instanceHeureuse(depotIdHeureux), config)).toBe(0);
+    },
+    delaiTest,
+  );
+
+  it(
+    'refuse si le job de l’instance est introuvable dans la déclaration de main, sans podman run, et réussit pour le job qui y figure',
+    async () => {
+      const depot = await creerDepotMinimal(racine, 'depot-job-introuvable', async (chemin) => {
+        await ecrireDeclaration(chemin, {
+          schema: 'aid-ci-declaration/1',
+          jobs: [{ nom: 'un-autre-job', image: 'node22', etapes: ['echo x'], delaiMinutes: 5 }],
+        });
+      });
+      config.depots = [
+        { id: depotId, url: depot.chemin },
+        { id: depotIdHeureux, url: depotSource.chemin },
+      ];
+      const instance = nomInstanceDepot({
+        depot: depotId,
+        tete: depot.shaTete,
+        main: depot.shaMain,
+        job: jobNom,
+      });
+      const code = await lancer(instance, config);
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect((await historique()).some(({ argv }) => argv[0] === 'run')).toBe(false);
+
+      expect(await lancer(instanceHeureuse(depotIdHeureux), config)).toBe(0);
+    },
+    delaiTest,
+  );
+
+  it(
+    'construit et exécute le job avec l’image et les étapes déclarées sur main, jamais celles de la tête',
+    async () => {
+      const code = await lancer(instanceHeureuse(), config);
+      expect(code).toBe(0);
+
+      const appels = await historique();
+      const construction = appels.find(
+        ({ argv }) => argv[0] === 'build' || (argv[0] === 'image' && argv[1] === 'build'),
+      );
+      expect(construction).toBeDefined();
+      const image = IMAGES['python3.12'];
+      expect([
+        ...valeurs(construction!.argv, '--file'),
+        ...valeurs(construction!.argv, '-f'),
+      ]).toEqual([join(installation, image.recette)]);
+      expect(valeurs(construction!.argv, '--build-arg')).toEqual([image.argument]);
+      const etiquette = [
+        ...valeurs(construction!.argv, '--tag'),
+        ...valeurs(construction!.argv, '-t'),
+      ][0];
+      expect(etiquette).toBeTruthy();
+
+      const executions = appels.filter(({ argv }) => argv[0] === 'run');
+      expect(executions).toHaveLength(1);
+      const { argv } = executions[0]!;
+
+      expect(argv).toContain('--init');
+      expect(argv).toContain('--pull=never');
+      expect(argv).toEqual(
+        expect.arrayContaining([
+          '--memory=6g',
+          '--memory-swap=6g',
+          '--pids-limit=1024',
+          '--cpus=5',
+        ]),
+      );
+      expect(valeurs(argv, '--user')).toEqual(['1000:1000']);
+      expect(valeurs(argv, '--userns')).toEqual(['keep-id:uid=1000,gid=1000']);
+      expect(valeurs(argv, '--security-opt')).toEqual([]);
+      expect(valeurs(argv, '--device')).toEqual([]);
+      expect(valeurs(argv, '--entrypoint')).toEqual(['bash']);
+      const env = valeurs(argv, '--env');
+      expect(env).toContain('HOME=/home/node');
+
+      const positionImage = argv.indexOf(etiquette!);
+      expect(positionImage).toBeGreaterThan(0);
+      const commande = argv.slice(positionImage + 1);
+      expect(commande.slice(0, 3)).toEqual(['-euo', 'pipefail', '-c']);
+      expect(commande[3]).toBe(declarationMain.jobs[0]!.etapes.join('\n'));
+      expect(commande).toHaveLength(4);
+
+      expect(await readdir(config.travail)).toEqual([]);
+    },
+    delaiTest,
+  );
+
+  it(
+    'traduit la sortie 125 du conteneur en panne de l’hôte (86)',
+    async () => {
+      await scenariser({ sortie: 125 });
+      const code = await lancer(instanceHeureuse(), config);
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect((await historique()).some(({ argv }) => argv[0] === 'run')).toBe(true);
+      expect(await readdir(config.travail)).toEqual([]);
+    },
+    delaiTest,
+  );
+
+  it(
+    'utilise le délai déclaré par le job (minimum 1 minute), pas un repli interne plus court',
+    async () => {
+      await scenariser({ attendreArret: true });
+      const code = await lancer(instanceHeureuse(), config);
+      // Le faux Podman abandonne de lui-même après 8 s réelles sans qu'aucun arrêt n'ait
+      // été demandé : le délai réellement utilisé (le délai déclaré, au moins 1 minute)
+      // est donc bien plus long que ce repli, preuve qu'il n'utilise pas un délai interne
+      // de quelques secondes.
+      expect(code).toBe(99);
+      expect(
+        (await historique()).some(({ argv }) => argv[0] === 'stop' || argv[0] === 'kill'),
+      ).toBe(false);
+      expect(await readdir(config.travail)).toEqual([]);
+    },
+    delaiTestLong,
+  );
+});

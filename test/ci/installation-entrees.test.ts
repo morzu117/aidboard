@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { nomInstanceDepot } from '../../ci/instance.js';
 
 const { lancer, superviser, publieur } = vi.hoisted(() => ({
   lancer: vi.fn(),
@@ -74,6 +75,39 @@ it('transmet la seule instance au lanceur et reprend son code de sortie', async 
       instance,
       expect.objectContaining({ depot: configuration.depot, travail: configuration.travail }),
     );
+  } finally {
+    process.argv = argv;
+  }
+});
+
+it('transmet au lanceur une instance de dépôt inscrit avec les dépôts de la configuration, sans la rejeter à l’entrée (77.4.2)', async () => {
+  const argv = process.argv;
+  const instanceDepot = nomInstanceDepot({
+    depot: 'depot-test',
+    tete: 'c'.repeat(40),
+    main: 'd'.repeat(40),
+    job: 'depot-job',
+  });
+  process.argv = [process.execPath, 'lanceur.mjs', instanceDepot];
+  const erreur = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  lancer.mockResolvedValue(86);
+  try {
+    await writeFile(
+      join(dossier, 'config.json'),
+      JSON.stringify({
+        ...configuration,
+        depots: [{ id: 'depot-test', url: 'https://example.com/exemple/depot-test.git' }],
+      }),
+    );
+    await charger('lanceur');
+    await vi.waitFor(() => expect(process.exitCode).toBe(86));
+    expect(lancer).toHaveBeenCalledExactlyOnceWith(
+      instanceDepot,
+      expect.objectContaining({
+        depots: expect.arrayContaining([expect.objectContaining({ id: 'depot-test' })]),
+      }),
+    );
+    expect(erreur).not.toHaveBeenCalledWith('Instance de CI invalide');
   } finally {
     process.argv = argv;
   }

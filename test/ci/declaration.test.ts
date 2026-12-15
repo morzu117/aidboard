@@ -107,7 +107,7 @@ describe('validerDeclaration — cas valides', () => {
     1000,
   );
 
-  it.each([[1], [120]])(
+  it.each([[1], [60]])(
     'accepte delaiMinutes = %d',
     (delaiMinutes) => {
       const declaration = espererValide(uneDeclaration([unJob({ delaiMinutes })]));
@@ -321,7 +321,7 @@ describe('validerDeclaration — cas refusés', () => {
 
   it.each([
     ['0', 0],
-    ['121', 121],
+    ['61', 61],
     ['1.5', 1.5],
     ['"30"', '30'],
     ['NaN', Number.NaN],
