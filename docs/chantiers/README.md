@@ -245,3 +245,4 @@ Indépendants de la pile v0.1 ; chacun porte son propre jalon.
 | 74 | [L'échange agent-à-agent dans la boucle](74-echange-agents.md) | `feat/74-echange-agents` | `main` | 67 : le testeur ; 69 : la boucle ; 71 : les preuves ; 73 | l'écriture sur le board ou le mesh ; A2A ; l'affichage web des passages |
 | 75 | [La CI locale, la PR gardée](75-ci-locale.md) | `feat/75-ci-locale` | `main` | 64 : la CI une fois par PR ; 65 : l'isolation ; 71 : les preuves | les releases ; `app.yml` ; la suppression de la PR ; le board et le mesh |
 | 76 | [Le planificateur](76-planificateur.md) | `feat/76-planificateur` | `main` | 69 : la boucle ; 72 : la préparation ; 73 : l'échelle ; 74 : les passages | l'exécution pas à pas et le redécoupage ; le parallélisme ; le board et le mesh |
+| 77 | [Tout en local, GitHub pour le code](77-tout-en-local.md) | `feat/77-tout-en-local` | `main` | 71 : le merge sur preuves ; 75 : la CI locale | les releases ; les issues ; l'hébergement du code |
