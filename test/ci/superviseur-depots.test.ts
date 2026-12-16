@@ -1395,6 +1395,102 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     const bilan = await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte));
     expect(bilan.conclusion).toBe('success');
   }, 15_000);
+
+  // Cas 21 (review Codex, M3.1 — D77.4-x) : un bilan ne listant qu'une partie des jobs de la
+  // déclaration ne vaut plus jugement. Plus aucune clé de dépôt n'est terminée d'office : la tête
+  // est jugée de nouveau, le job manquant est démarré, celui déjà jugé est réutilisé.
+  it('juge au démarrage le job que le bilan stocké ne liste pas', async () => {
+    const vue = await repriseDepuisBilanIncomplet(
+      racine,
+      outils,
+      config,
+      'depot-bilan-partiel',
+      'aid/partiel',
+      ['lint'],
+      false,
+    );
+    expect(vue.demarres.filter((unite) => unite.endsWith('-tests.service'))).toHaveLength(1);
+    expect(vue.demarres.some((unite) => unite.endsWith('-lint.service'))).toBe(false);
+    expect(vue.bilan).toEqual({
+      schema: 'aid-ci-bilan-depot/1',
+      depot: 'depot-bilan-partiel',
+      tete: vue.sha,
+      main: vue.mainJuge,
+      empreinte: vue.empreinte,
+      jobs: ['lint', 'tests'],
+      conclusion: 'success',
+    });
+  }, 20_000);
+
+  // Cas 22 (review Codex, M3.1 — D77.4-x) : un bilan qui compte deux fois le même job ne masque
+  // pas davantage le job manquant.
+  it('juge au démarrage le job manquant malgré un bilan stocké qui répète un job', async () => {
+    const vue = await repriseDepuisBilanIncomplet(
+      racine,
+      outils,
+      config,
+      'depot-bilan-double',
+      'aid/double',
+      ['lint', 'lint'],
+      false,
+    );
+    expect(vue.demarres.filter((unite) => unite.endsWith('-tests.service'))).toHaveLength(1);
+    expect(vue.demarres.some((unite) => unite.endsWith('-lint.service'))).toBe(false);
+    expect(vue.bilan).toEqual({
+      schema: 'aid-ci-bilan-depot/1',
+      depot: 'depot-bilan-double',
+      tete: vue.sha,
+      main: vue.mainJuge,
+      empreinte: vue.empreinte,
+      jobs: ['lint', 'tests'],
+      conclusion: 'success',
+    });
+  }, 20_000);
+
+  // Cas 23 (review Codex, M3.2 — D77.4-x) : main avance sans changer la déclaration après un
+  // jugement partiel. L'identité d'un résultat réutilisable est dépôt, tête, empreinte et job :
+  // son main peut différer, puisque les mêmes étapes ont été jugées. Le job déjà jugé n'est donc
+  // pas relancé, le manquant l'est sous le nouveau main, et le bilan porte le main de la tête jugée.
+  it('réutilise le résultat d’un job quand main a avancé à empreinte constante', async () => {
+    const vue = await repriseDepuisBilanIncomplet(
+      racine,
+      outils,
+      config,
+      'depot-main-avance',
+      'aid/main-avance',
+      ['lint'],
+      true,
+    );
+    expect(vue.mainJuge).not.toBe(vue.mainInitial);
+    expect(vue.demarres.some((unite) => unite.endsWith('-lint.service'))).toBe(false);
+    expect(vue.demarres).toContain(
+      nomUniteDepot(
+        nomInstanceDepot({
+          depot: 'depot-main-avance',
+          tete: vue.sha,
+          main: vue.mainJuge,
+          job: 'tests',
+        }),
+      ),
+    );
+    expect(vue.bilan).toEqual({
+      schema: 'aid-ci-bilan-depot/1',
+      depot: 'depot-main-avance',
+      tete: vue.sha,
+      main: vue.mainJuge,
+      empreinte: vue.empreinte,
+      jobs: ['lint', 'tests'],
+      conclusion: 'success',
+    });
+    const lint = await lireResultatJobValide(
+      config,
+      'depot-main-avance',
+      vue.sha,
+      vue.empreinte,
+      'lint',
+    );
+    expect(lint).toMatchObject({ main: vue.mainInitial, journal: 'lint déjà jugé' });
+  }, 20_000);
 });
 
 async function attendreCondition(
@@ -1413,4 +1509,89 @@ async function attendreCondition(
     }
   }
   throw derniereErreur;
+}
+
+/**
+ * Prépare une tête de dépôt inscrit dont la déclaration porte `lint` puis `tests`, avec le seul
+ * `lint.json` définitif sur disque et un `bilan.json` qui n'appuie pas toute la déclaration, fait
+ * éventuellement avancer main à empreinte constante, puis lance un tour de superviseur. Rend les
+ * unités démarrées et le bilan final.
+ */
+async function repriseDepuisBilanIncomplet(
+  racine: string,
+  outils: string,
+  config: Config,
+  id: string,
+  branche: string,
+  jobsBilan: readonly string[],
+  avancerMain: boolean,
+): Promise<{
+  sha: string;
+  empreinte: string;
+  mainInitial: string;
+  mainJuge: string;
+  demarres: string[];
+  bilan: Bilan;
+}> {
+  const depot = await creerDepot(racine, id, {
+    schema: 'aid-ci-declaration/1',
+    jobs: [
+      { nom: 'lint', image: 'node22', etapes: ['echo lint'], delaiMinutes: 1 },
+      { nom: 'tests', image: 'node22', etapes: ['echo tests'], delaiMinutes: 1 },
+    ],
+  });
+  const sha = await creerBranche(depot, branche);
+  const empreinte = await empreinteDeclaration(depot);
+  const mainJuge = avancerMain ? await avancerMainSansChangerDeclaration(depot) : depot.shaMain;
+  const dossier = dossierEmpreinte(config, id, sha, empreinte);
+  await mkdir(dossier, { recursive: true, mode: 0o700 });
+  const lint: ResultatDepot = {
+    schema: 'aid-ci-resultat-depot/1',
+    depot: id,
+    tete: sha,
+    main: depot.shaMain,
+    empreinte,
+    job: 'lint',
+    conclusion: 'success',
+    raison: 'Sortie 0',
+    debut: new Date().toISOString(),
+    fin: new Date().toISOString(),
+    invocation: invocationAvant,
+    journal: 'lint déjà jugé',
+  };
+  await writeFile(join(dossier, 'lint.json'), JSON.stringify(lint), { mode: 0o600 });
+  await writeFile(
+    join(dossier, 'bilan.json'),
+    JSON.stringify({
+      schema: 'aid-ci-bilan-depot/1',
+      depot: id,
+      tete: sha,
+      main: depot.shaMain,
+      empreinte,
+      jobs: jobsBilan,
+      conclusion: 'success',
+    }),
+    { mode: 0o600 },
+  );
+  config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+  config.maxBranchesParDepot = 5;
+  const controleur = new AbortController();
+  const boucle = api.superviser(config, controleur.signal);
+  try {
+    await attendreCondition(async () => {
+      const bilan = await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte));
+      expect(bilan.jobs).toEqual(['lint', 'tests']);
+    }, 10_000);
+  } finally {
+    controleur.abort();
+    await boucle;
+  }
+  return {
+    sha,
+    empreinte,
+    mainInitial: depot.shaMain,
+    mainJuge,
+    demarres: demarrages(await appels(outils)).flatMap(({ unite }) => unite ?? []),
+    bilan: await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte)),
+  };
 }

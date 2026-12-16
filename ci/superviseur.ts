@@ -478,71 +478,6 @@ function validerBilanDepot(entree: unknown): BilanDepot | null {
   return { schema, depot, tete, main, empreinte, jobs: jobs as string[], conclusion };
 }
 
-async function lireBilanDepot(
-  config: ConfigSuperviseur,
-  depot: string,
-  tete: string,
-  empreinte: string,
-): Promise<BilanDepot | null> {
-  try {
-    const fichier = join(dossierTeteDepot(config, depot, tete), empreinte, 'bilan.json');
-    const bilan = validerBilanDepot(JSON.parse(await readFile(fichier, 'utf8')));
-    if (bilan?.depot === depot && bilan.tete === tete && bilan.empreinte === empreinte)
-      return bilan;
-  } catch {
-    // Un bilan absent ou illisible vaut une tête à juger de nouveau.
-  }
-  return null;
-}
-
-/**
- * Le résultat stocké d'un job listé par un bilan, s'il est définitif et porte exactement la même
- * identité que lui. Toute divergence rend `null` : le bilan ne vaut alors plus preuve.
- */
-async function lireResultatDuBilan(
-  config: ConfigSuperviseur,
-  bilan: BilanDepot,
-  job: string,
-): Promise<ResultatDepot | null> {
-  try {
-    const dossier = join(dossierTeteDepot(config, bilan.depot, bilan.tete), bilan.empreinte);
-    const resultat = validerResultatDepot(
-      JSON.parse(await readFile(join(dossier, `${job}.json`), 'utf8')),
-    );
-    if (
-      resultat?.depot === bilan.depot &&
-      resultat.tete === bilan.tete &&
-      resultat.main === bilan.main &&
-      resultat.empreinte === bilan.empreinte &&
-      resultat.job === job &&
-      resultatDepotDefinitif(resultat)
-    ) {
-      return resultat;
-    }
-  } catch {
-    // Un résultat absent ou illisible invalide le bilan qui le liste.
-  }
-  return null;
-}
-
-/**
- * Un bilan n'est une preuve de jugement que si chacun des jobs qu'il liste a son résultat
- * définitif et cohérent sur disque, et que la conclusion recalculée est bien la sienne. Sinon la
- * clé n'est pas terminée : la tête est jugée de nouveau (les résultats sains sont réutilisés).
- */
-async function bilanAppuyeParSesResultats(
-  config: ConfigSuperviseur,
-  bilan: BilanDepot,
-): Promise<boolean> {
-  const resultats: ResultatDepot[] = [];
-  for (const job of bilan.jobs) {
-    const resultat = await lireResultatDuBilan(config, bilan, job);
-    if (!resultat) return false;
-    resultats.push(resultat);
-  }
-  return conclusionBilan(resultats) === bilan.conclusion;
-}
-
 /**
  * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
  * puis le bilan de tête dès que tous les résultats sont définitifs.
@@ -862,47 +797,6 @@ async function purgerDepots(
   }
 }
 
-/** Les clés `<id>:<tête>:<empreinte>` dont le bilan stocké est valide : elles sont déjà jugées. */
-async function reprendreDepots(config: ConfigSuperviseur): Promise<string[]> {
-  const cles: string[] = [];
-  const racine = join(config.resultats, 'depots');
-  let depots;
-  try {
-    depots = await readdir(racine, { withFileTypes: true });
-  } catch {
-    return cles;
-  }
-  for (const entreeDepot of depots) {
-    if (!entreeDepot.isDirectory()) continue;
-    const depot = entreeDepot.name;
-    let tetes;
-    try {
-      tetes = await readdir(join(racine, depot), { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entreeTete of tetes) {
-      const tete = entreeTete.name;
-      if (!entreeTete.isDirectory() || !SHA_RE.test(tete)) continue;
-      let empreintes;
-      try {
-        empreintes = await readdir(join(racine, depot, tete), { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entreeEmpreinte of empreintes) {
-        const empreinte = entreeEmpreinte.name;
-        if (!entreeEmpreinte.isDirectory() || !SHA_RE.test(empreinte)) continue;
-        const bilan = await lireBilanDepot(config, depot, tete, empreinte);
-        if (bilan && (await bilanAppuyeParSesResultats(config, bilan))) {
-          cles.push(`${depot}:${tete}:${empreinte}`);
-        }
-      }
-    }
-  }
-  return cles;
-}
-
 async function reprendre(config: ConfigSuperviseur): Promise<EtatCommun> {
   await mkdir(config.resultats, { recursive: true, mode: 0o700 });
   const terminees = new Set<string>();
@@ -914,7 +808,8 @@ async function reprendre(config: ConfigSuperviseur): Promise<EtatCommun> {
     );
     if (complets.every(Boolean)) terminees.add(sha);
   }
-  for (const cle of await reprendreDepots(config)) terminees.add(cle);
+  // Aucune clé de dépôt n'est terminée d'office (D77.4-x) : chaque tête courante est jugée de
+  // nouveau, et `jugerTeteDepot` réutilise ses résultats définitifs sans relancer d'unité.
   return { ...etatInitialCommun(), terminees };
 }
 
