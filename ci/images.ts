@@ -13,4 +13,5 @@ export const IMAGES: Readonly<Record<ImageDeclarable, RecetteImage>> = Object.fr
   'python3.11': { recette: 'Containerfile.python', argument: 'PYTHON_VERSION=3.11' },
   'python3.12': { recette: 'Containerfile.python', argument: 'PYTHON_VERSION=3.12' },
   'python3.13': { recette: 'Containerfile.python', argument: 'PYTHON_VERSION=3.13' },
+  'python3.14': { recette: 'Containerfile.python', argument: 'PYTHON_VERSION=3.14' },
 } satisfies Record<ImageDeclarable, RecetteImage>);

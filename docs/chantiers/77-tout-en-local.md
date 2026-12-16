@@ -63,7 +63,7 @@ Aucun nouveau port ni service réseau sur le VPS (`aid-ci-statut` n'écoute rien
 
 - Un fichier versionné, par exemple `.aid/ci.json`, liste les jobs : nom, image, étapes, délai. Il est validé par un schéma.
 - **Il est toujours lu sur `main`, jamais sur la branche jugée** (DM131). Une branche ne peut pas changer la façon dont elle est jugée. Une modification de ce fichier entre en vigueur après son merge.
-- Les images viennent d'une **liste fermée**, construite par le VPS depuis `aidboard` : Node 20, 22 et 24 avec pnpm (par corepack), Python 3.10 à 3.13 avec `uv`. Un dépôt ne fournit pas son propre `Containerfile`. Ses dépendances sont installées dans les étapes.
+- Les images viennent d'une **liste fermée**, construite par le VPS depuis `aidboard` : Node 20, 22 et 24 avec pnpm (par corepack), Python 3.10 à 3.14 avec `uv` (3.14 ajouté le 16 décembre, à la demande du lab, accord de Julien). Un dépôt ne fournit pas son propre `Containerfile`. Ses dépendances sont installées dans les étapes.
 - `aidboard` garde sa table actuelle (`ci/jobs.ts`), qui devient sa déclaration.
 
 ### DM153. Ce qui ne change pas du 75

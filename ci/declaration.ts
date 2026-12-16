@@ -9,6 +9,7 @@ export const IMAGES_DECLARABLES = [
   'python3.11',
   'python3.12',
   'python3.13',
+  'python3.14',
 ] as const;
 
 const IMAGES_DECLARABLES_ENSEMBLE: ReadonlySet<string> = new Set(IMAGES_DECLARABLES);

@@ -75,6 +75,7 @@ describe('exports', () => {
       'python3.11',
       'python3.12',
       'python3.13',
+      'python3.14',
     ]);
   }, 1000);
 });
@@ -282,7 +283,7 @@ describe('validerDeclaration — cas refusés', () => {
     espererRefus(uneDeclaration([unJob({ nom: 'double' }), unJob({ nom: 'double' })]));
   }, 1000);
 
-  it.each(['labo', 'node18', 'python3.14', 'Node22', '__proto__', 'toString'])(
+  it.each(['labo', 'node18', 'python3.9', 'python3.15', 'Node22', '__proto__', 'toString'])(
     'refuse l’image "%s" hors de la liste fermée',
     (image) => {
       espererRefus(uneDeclaration([unJob({ image })]));

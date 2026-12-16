@@ -28,6 +28,7 @@ describe('IMAGES', () => {
     ['python3.11', 'Containerfile.python', 'PYTHON_VERSION=3.11'],
     ['python3.12', 'Containerfile.python', 'PYTHON_VERSION=3.12'],
     ['python3.13', 'Containerfile.python', 'PYTHON_VERSION=3.13'],
+    ['python3.14', 'Containerfile.python', 'PYTHON_VERSION=3.14'],
   ])(
     'donne pour %s la recette %s et l’argument %s',
     (nom, recette, argument) => {
