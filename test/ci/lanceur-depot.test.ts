@@ -6,6 +6,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { CODE_PANNE_HOTE } from '../../ci/jobs.js';
 import { nomInstanceDepot } from '../../ci/instance.js';
 import { IMAGES } from '../../ci/images.js';
+// Insertion seule : un second import du même module plutôt que de toucher la ligne existante.
+import { spawnSync } from 'node:child_process';
+import { NOM_PILOTE, PILOTE_ETAPES } from '../../ci/lanceur.js';
 
 const installation = resolve('ci');
 const seuilDisque = 16e9;
@@ -478,9 +481,10 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
       const positionImage = argv.indexOf(etiquette!);
       expect(positionImage).toBeGreaterThan(0);
       const commande = argv.slice(positionImage + 1);
-      expect(commande.slice(0, 3)).toEqual(['-euo', 'pipefail', '-c']);
-      expect(commande[3]).toBe(declarationMain.jobs[0]!.etapes.join('\n'));
-      expect(commande).toHaveLength(4);
+      // D77.4-w : le pilote est un texte constant, les étapes sont des arguments positionnels.
+      expect(commande.slice(0, 2)).toEqual(['-c', PILOTE_ETAPES]);
+      expect(commande.slice(2)).toEqual([NOM_PILOTE, ...declarationMain.jobs[0]!.etapes]);
+      expect(commande).toHaveLength(2 + 1 + declarationMain.jobs[0]!.etapes.length);
 
       expect(await readdir(config.travail)).toEqual([]);
     },
@@ -516,4 +520,60 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
     },
     delaiTestLong,
   );
+});
+
+// B1 / D77.4-w (review Codex) : le pilote des étapes, exécuté par le vrai bash de la machine,
+// sans Podman ni conteneur. C'est lui qui garantit qu'aucune étape n'est sautée en silence.
+describe('pilote des étapes d’un job déclaré (D77.4-w)', () => {
+  function executerPilote(etapes: readonly string[]): { code: number; sortie: string } {
+    const resultat = spawnSync('bash', ['-c', PILOTE_ETAPES, NOM_PILOTE, ...etapes], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    if (resultat.error) throw resultat.error;
+    return { code: resultat.status ?? -1, sortie: resultat.stdout };
+  }
+
+  it('rend un code non nul dès qu’une étape échoue, même après un exit 0 (cas B1)', () => {
+    // Avant la correction, `exit 0` terminait le shell unique et le `false` suivant
+    // n'était jamais exécuté : le job sortait en 0.
+    const { code, sortie } = executerPilote(['exit 0', 'false']);
+    expect(code).not.toBe(0);
+    expect(sortie).toContain('+ exit 0');
+    expect(sortie).toContain('+ false');
+  }, 15_000);
+
+  it('rend un code non nul pour une première étape fausse, sans exécuter la suivante (cas B1)', () => {
+    // `false && true` isolé dans son propre `bash -euo pipefail -c` sort en 1 : la liste
+    // ET-OU rend 1 et plus aucune étape ne suit.
+    const { code, sortie } = executerPilote(['false && true', 'true']);
+    expect(code).toBe(1);
+    expect(sortie).toBe('+ false && true\n');
+  }, 15_000);
+
+  it('sort au premier code non nul avec ce code et n’exécute pas les étapes suivantes', () => {
+    const { code, sortie } = executerPilote(['true', 'exit 3', 'true']);
+    expect(code).toBe(3);
+    expect(sortie).toBe('+ true\n+ exit 3\n');
+  }, 15_000);
+
+  it('ne rend 0 qu’après la dernière étape', () => {
+    const { code, sortie } = executerPilote(['true', 'true', 'true']);
+    expect(code).toBe(0);
+    expect(sortie).toBe('+ true\n+ true\n+ true\n');
+  }, 15_000);
+
+  it('passe chaque étape telle quelle, dollars, guillemets, point-virgule et accents graves compris', () => {
+    const etape = 'printf "%s\\n" "$((1+1));a" "`echo b`" \'$NON_SUBSTITUE\'';
+    const { code, sortie } = executerPilote([etape]);
+    expect(code).toBe(0);
+    // Le texte de l'étape est journalisé verbatim, puis interprété par son propre bash.
+    expect(sortie).toBe(`+ ${etape}\n2;a\nb\n$NON_SUBSTITUE\n`);
+  }, 15_000);
+
+  it('n’expose pas les étapes précédentes : rien ne passe d’une étape à l’autre', () => {
+    const { code, sortie } = executerPilote(['VARIABLE=1', 'echo "[${VARIABLE:-absente}]"']);
+    expect(code).toBe(0);
+    expect(sortie).toContain('[absente]');
+  }, 15_000);
 });

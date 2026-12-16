@@ -32,6 +32,26 @@ const PLAFOND_MEMOIRE_ET_SWAP_CONTENEUR = PLAFOND_MEMOIRE_CONTENEUR;
 const PLAFOND_TACHES_CONTENEUR = 1024;
 const PLAFOND_CPU_CONTENEUR = 5;
 
+/**
+ * D77.4-w : le pilote des étapes d'un job déclaré. Texte constant du lanceur, jamais interpolé :
+ * les étapes lui arrivent en arguments positionnels (`$@`) et chacune tourne dans son propre
+ * `bash -euo pipefail -c`. Le pilote sort au premier code non nul avec ce code, et ne rend 0
+ * qu'après la dernière étape. Rien ne passe d'une étape à l'autre (sémantique des steps d'Actions).
+ */
+export const PILOTE_ETAPES = [
+  'set -u',
+  'for etape in "$@"; do',
+  '  printf "+ %s\\n" "$etape"',
+  '  bash -euo pipefail -c "$etape"',
+  '  code=$?',
+  '  [ "$code" -eq 0 ] || exit "$code"',
+  'done',
+  'exit 0',
+].join('\n');
+
+/** Le `$0` du pilote : ce n'est pas une étape, seulement le nom du shell dans ses diagnostics. */
+export const NOM_PILOTE = 'aid-ci-etapes';
+
 async function octetsLibres(dossier: string): Promise<number> {
   const { bavail, bsize } = await statfs(dossier);
   return bavail * bsize;
@@ -225,16 +245,16 @@ async function lancerDepot(
       ...Object.entries(variables).flatMap(([cle, valeur]) => ['--env', `${cle}=${valeur}`]),
     ];
 
-    const commande = job.etapes.join('\n');
+    const etapes = job.etapes.map((etape) => `+ ${etape}`).join('\n');
     console.log(
       `CI dépôt ${identite.depot} tête ${identite.tete} main ${lecture.main} job ${job.nom}` +
         ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
-        `\nbash -euo pipefail -c\n${commande}`,
+        `\nétapes, chacune dans son propre bash -euo pipefail -c\n${etapes}`,
     );
     const debut = Date.now();
     nom = `aid-ci-${identite.tete}-${job.nom}-${createHash('sha256').update(dossier).digest('hex').slice(0, 16)}`;
     const code = await executerConteneur(
-      ['run', '--name', nom, ...options, image, '-euo', 'pipefail', '-c', commande],
+      ['run', '--name', nom, ...options, image, '-c', PILOTE_ETAPES, NOM_PILOTE, ...job.etapes],
       nom,
       env,
       installation,

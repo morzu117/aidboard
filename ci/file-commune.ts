@@ -50,6 +50,17 @@ export function decider(
   return { etat: { ...etat, active: suivant ? { ...suivant } : null, vus }, actions };
 }
 
+/**
+ * Ramène `terminees` et `aReessayerApres` aux clés encore candidates (plus celle en jugement).
+ * Un service qui tourne des mois ne doit pas accumuler des clés disparues, et une tête purgée
+ * puis repoussée doit être jugée de nouveau au lieu de rester « terminée ».
+ */
+export function restreindre(etat: Etat, cles: ReadonlySet<string>): Etat {
+  const terminees = new Set([...etat.terminees].filter((cle) => cles.has(cle)));
+  const aReessayerApres = new Map([...etat.aReessayerApres].filter(([cle]) => cles.has(cle)));
+  return { ...etat, terminees, aReessayerApres };
+}
+
 export function terminer(etat: Etat, cle: string): Etat {
   if (etat.active?.cle !== cle) return etat;
   const aReessayerApres = new Map(etat.aReessayerApres);

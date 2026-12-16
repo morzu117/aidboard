@@ -268,6 +268,16 @@ describe('validerDeclaration — cas refusés', () => {
     1000,
   );
 
+  // M2 (review Codex) : `bilan.json` est le bilan de tête ; un job de ce nom l'écraserait.
+  it('refuse le nom de job réservé bilan, avec une raison qui ne recopie pas le contenu', () => {
+    const raison = espererRefus(uneDeclaration([unJob({ nom: 'bilan' })]));
+    expect(raison).toBe(
+      'Le nom de job \u00ab\u00a0bilan\u00a0\u00bb est r\u00e9serv\u00e9 au bilan de t\u00eate.',
+    );
+    // Les noms qui ne font que le contenir restent acceptés.
+    espererValide(uneDeclaration([unJob({ nom: 'bilan-global' }), unJob({ nom: 'mon-bilan' })]));
+  }, 1000);
+
   it('refuse deux jobs de même nom', () => {
     espererRefus(uneDeclaration([unJob({ nom: 'double' }), unJob({ nom: 'double' })]));
   }, 1000);

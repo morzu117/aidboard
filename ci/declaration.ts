@@ -35,6 +35,9 @@ const CHAMPS_JOB = ['nom', 'image', 'etapes', 'delaiMinutes'] as const;
 
 const NOM_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
+/** `bilan.json` porte le bilan de tête : un job de ce nom écraserait sa propre preuve. */
+const NOM_JOB_RESERVE = 'bilan';
+
 const NOM_LONGUEUR_MAX = 32;
 const JOBS_MIN = 1;
 const JOBS_MAX = 12;
@@ -75,6 +78,10 @@ function validerJob(brut: unknown, nomsVus: Set<string>): JobDeclare | { raison:
     nomsVus.has(nom)
   ) {
     return { raison: 'Le nom d’un job de la déclaration est invalide.' };
+  }
+
+  if (nom === NOM_JOB_RESERVE) {
+    return { raison: 'Le nom de job « bilan » est réservé au bilan de tête.' };
   }
 
   if (typeof image !== 'string' || !IMAGES_DECLARABLES_ENSEMBLE.has(image)) {

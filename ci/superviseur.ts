@@ -14,6 +14,7 @@ import {
   decider as deciderCommun,
   etatInitial as etatInitialCommun,
   reporter,
+  restreindre,
   terminer,
   type Candidat,
 } from './file-commune.js';
@@ -88,6 +89,11 @@ export const RAISON_PLACE_DISQUE = 'Place disque insuffisante';
 
 export function attendPlace(resultat: Bilan): boolean {
   return resultat.conclusion === 'action_required' && resultat.raison === RAISON_PLACE_DISQUE;
+}
+
+/** Une annulation n'est pas une terminaison : la clé reste à juger si la branche y revient. */
+function estAnnule(resultat: Bilan): boolean {
+  return resultat.conclusion === 'cancelled';
 }
 
 const executer = promisify(execFile);
@@ -490,6 +496,54 @@ async function lireBilanDepot(
 }
 
 /**
+ * Le résultat stocké d'un job listé par un bilan, s'il est définitif et porte exactement la même
+ * identité que lui. Toute divergence rend `null` : le bilan ne vaut alors plus preuve.
+ */
+async function lireResultatDuBilan(
+  config: ConfigSuperviseur,
+  bilan: BilanDepot,
+  job: string,
+): Promise<ResultatDepot | null> {
+  try {
+    const dossier = join(dossierTeteDepot(config, bilan.depot, bilan.tete), bilan.empreinte);
+    const resultat = validerResultatDepot(
+      JSON.parse(await readFile(join(dossier, `${job}.json`), 'utf8')),
+    );
+    if (
+      resultat?.depot === bilan.depot &&
+      resultat.tete === bilan.tete &&
+      resultat.main === bilan.main &&
+      resultat.empreinte === bilan.empreinte &&
+      resultat.job === job &&
+      resultatDepotDefinitif(resultat)
+    ) {
+      return resultat;
+    }
+  } catch {
+    // Un résultat absent ou illisible invalide le bilan qui le liste.
+  }
+  return null;
+}
+
+/**
+ * Un bilan n'est une preuve de jugement que si chacun des jobs qu'il liste a son résultat
+ * définitif et cohérent sur disque, et que la conclusion recalculée est bien la sienne. Sinon la
+ * clé n'est pas terminée : la tête est jugée de nouveau (les résultats sains sont réutilisés).
+ */
+async function bilanAppuyeParSesResultats(
+  config: ConfigSuperviseur,
+  bilan: BilanDepot,
+): Promise<boolean> {
+  const resultats: ResultatDepot[] = [];
+  for (const job of bilan.jobs) {
+    const resultat = await lireResultatDuBilan(config, bilan, job);
+    if (!resultat) return false;
+    resultats.push(resultat);
+  }
+  return conclusionBilan(resultats) === bilan.conclusion;
+}
+
+/**
  * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
  * puis le bilan de tête dès que tous les résultats sont définitifs.
  */
@@ -613,6 +667,8 @@ interface TourCommun {
   readonly actions: readonly (Candidat & { readonly type: 'annuler' | 'juger' })[];
   /** Les têtes de dépôt inscrit à juger, par clé de file. */
   readonly tetes: ReadonlyMap<string, TeteDepot>;
+  /** Les clés candidates de ce tour, toutes voies confondues. */
+  readonly cles: ReadonlySet<string>;
   /** Les têtes courantes d'aidboard, ou `null` si sa découverte a échoué ce tour. */
   readonly tetesAidboard: ReadonlySet<string> | null;
   /** Les têtes courantes de chaque dépôt inscrit découvert sans panne ce tour. */
@@ -709,7 +765,9 @@ async function tourCommun(
               empreinte: resultat.empreinte,
             }
           : { mainVu, jobs: null, main: resultat.main, empreinte: '' };
-      cache.set(depot.id, lecture);
+      // Le SHA vraiment lu peut différer de celui vu par `ls-remote` (merge entre les deux) :
+      // n'indexer la lecture que si les deux coïncident, sinon relire au tour suivant.
+      if (resultat.main === mainVu) cache.set(depot.id, lecture);
       // Un seul avertissement par SHA de main, et jamais le contenu du fichier lu.
       if (!lecture.jobs) console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.id}`);
     }
@@ -744,7 +802,8 @@ async function tourCommun(
   }
 
   const decision = deciderCommun(etat, candidats, (config.maintenant ?? Date.now)());
-  return { ...decision, tetes, tetesAidboard, tetesParDepot };
+  const cles = new Set(candidats.map(({ cle }) => cle));
+  return { ...decision, tetes, cles, tetesAidboard, tetesParDepot };
 }
 
 /** Vrai si le dossier ne contient que des fichiers, tous antérieurs à la limite. */
@@ -834,7 +893,8 @@ async function reprendreDepots(config: ConfigSuperviseur): Promise<string[]> {
       for (const entreeEmpreinte of empreintes) {
         const empreinte = entreeEmpreinte.name;
         if (!entreeEmpreinte.isDirectory() || !SHA_RE.test(empreinte)) continue;
-        if (await lireBilanDepot(config, depot, tete, empreinte)) {
+        const bilan = await lireBilanDepot(config, depot, tete, empreinte);
+        if (bilan && (await bilanAppuyeParSesResultats(config, bilan))) {
           cles.push(`${depot}:${tete}:${empreinte}`);
         }
       }
@@ -913,7 +973,10 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
           }
         }
         if (signalBoucle.aborted) break;
-        const { terminees, aReessayerApres } = etat;
+        // La mémoire du tour ne garde que les clés encore candidates, plus celle en jugement.
+        const clesDuTour = new Set(decision.cles);
+        if (avant.active) clesDuTour.add(avant.active.cle);
+        const { terminees, aReessayerApres } = restreindre(etat, clesDuTour);
         etat = { ...decision.etat, terminees, aReessayerApres };
         for (const action of decision.actions) {
           if (action.type !== 'juger') continue;
@@ -925,6 +988,9 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
             : jugerTete(action.cle, config, signalJugement);
           const fin = juge
             .then((resultats: readonly Bilan[]) => {
+              // Annulée par un nouveau push : l'actif est libéré par le tour, mais la clé n'est
+              // pas terminée — la branche qui y revient doit être jugée.
+              if (resultats.some(estAnnule)) return;
               etat = resultats.some(attendPlace)
                 ? reporter(
                     etat,

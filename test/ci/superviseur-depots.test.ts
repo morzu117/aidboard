@@ -188,6 +188,16 @@ async function pousserNouveauCommit(depot: DepotFixture, branche: string): Promi
   return sha;
 }
 
+/** Ramène une branche existante sur un SHA déjà poussé, sans nouveau commit. */
+function deplacerBranche(depot: DepotFixture, branche: string, sha: string): void {
+  git(depot.chemin, depot.env)(['update-ref', `refs/heads/${branche}`, sha]);
+}
+
+/** Supprime une branche : sa voie disparaît de la file commune au tour suivant. */
+function supprimerBranche(depot: DepotFixture, branche: string): void {
+  git(depot.chemin, depot.env)(['update-ref', '-d', `refs/heads/${branche}`]);
+}
+
 async function avancerMainSansChangerDeclaration(depot: DepotFixture): Promise<string> {
   const g = git(depot.chemin, depot.env);
   g(['checkout', '--quiet', 'main']);
@@ -1127,6 +1137,235 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
       controleur.abort();
       await boucle;
     }
+  }, 20_000);
+
+  // Cas 16 (review Codex, M1) : une annulation n'est pas une terminaison. La tête A, annulée par
+  // un push B, est jugée quand la branche revient sur elle, sans redémarrage du superviseur.
+  it('rejuge une tête annulée par un push quand la branche y revient, sans redémarrage', async () => {
+    const id = 'depot-retour';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'retour', image: 'node22', etapes: ['echo retour'], delaiMinutes: 1 }],
+    });
+    const sha1 = await creerBranche(depot, 'aid/retour');
+    const empreinte = await empreinteDeclaration(depot);
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+
+    const unite = (tete: string) =>
+      nomUniteDepot(nomInstanceDepot({ depot: id, tete, main: depot.shaMain, job: 'retour' }));
+    const unite1 = unite(sha1);
+    // A reste en cours tant que B n'est pas poussée : elle sera annulée.
+    await scenariser(outils, { unites: { [unite1]: [enCours] } });
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        const demarrage = (await appels(outils)).find(
+          ({ unite: nom, verbe }) => nom === unite1 && verbe === 'start',
+        );
+        expect(demarrage).toBeDefined();
+      }, 8000);
+      await attendreCondition(async () => {
+        const lectures = (await appels(outils)).filter(
+          ({ unite: nom, proprietes }) => nom === unite1 && proprietes?.SubState === 'running',
+        );
+        expect(lectures.length).toBeGreaterThanOrEqual(1);
+      }, 8000);
+
+      const sha2 = await pousserNouveauCommit(depot, 'aid/retour');
+      // A reste bloquée en cours : son seul bilan possible viendra de son nouveau jugement.
+      await scenariser(outils, {
+        unites: { [unite1]: [enCours], [unite(sha2)]: [enCours, succes] },
+      });
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha2, empreinte))).toBe(true),
+        8000,
+      );
+      expect(await existe(cheminBilan(config, id, sha1, empreinte))).toBe(false);
+
+      // La branche revient sur A : sa clé n'a jamais été terminée, elle doit être jugée.
+      await scenariser(outils, { unites: { [unite1]: [enCours, succes] } });
+      deplacerBranche(depot, 'aid/retour', sha1);
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha1, empreinte))).toBe(true),
+        8000,
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+
+    expect(await lireJSON<Bilan>(cheminBilan(config, id, sha1, empreinte))).toMatchObject({
+      tete: sha1,
+      conclusion: 'success',
+    });
+  }, 20_000);
+
+  // Cas 17 (review Codex, M3) : un bilan n'est une preuve que s'il est appuyé par les résultats
+  // des jobs qu'il liste. Un résultat manquant fait rejuger la tête.
+  it('rejuge au démarrage une tête dont le bilan liste un job sans résultat sur disque', async () => {
+    const id = 'depot-bilan-sans-preuve';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'preuve', image: 'node22', etapes: ['echo preuve'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/preuve');
+    const empreinte = await empreinteDeclaration(depot);
+    const dossier = dossierEmpreinte(config, id, sha, empreinte);
+    await mkdir(dossier, { recursive: true, mode: 0o700 });
+    const bilanStocke: Bilan = {
+      schema: 'aid-ci-bilan-depot/1',
+      depot: id,
+      tete: sha,
+      main: depot.shaMain,
+      empreinte,
+      jobs: ['preuve'],
+      conclusion: 'success',
+    };
+    await writeFile(join(dossier, 'bilan.json'), JSON.stringify(bilanStocke), { mode: 0o600 });
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    const uniteJob = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: sha, main: depot.shaMain, job: 'preuve' }),
+    );
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(
+        async () =>
+          expect(await existe(cheminResultatJob(config, id, sha, empreinte, 'preuve'))).toBe(true),
+        8000,
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+    expect(demarrages(await appels(outils)).some(({ unite }) => unite === uniteJob)).toBe(true);
+    const resultat = await lireResultatJobValide(config, id, sha, empreinte, 'preuve');
+    expect(resultat).toMatchObject({ job: 'preuve', conclusion: 'success' });
+  }, 15_000);
+
+  // Cas 18 (review Codex, M3) : une conclusion de bilan qui ne correspond pas à ses résultats
+  // n'est pas une preuve non plus — ici un bilan vert sur un job rouge.
+  it('rejuge au démarrage une tête dont le bilan vert contredit un résultat en échec', async () => {
+    const id = 'depot-bilan-menteur';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'rouge', image: 'node22', etapes: ['echo rouge'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/rouge');
+    const empreinte = await empreinteDeclaration(depot);
+    const dossier = dossierEmpreinte(config, id, sha, empreinte);
+    await mkdir(dossier, { recursive: true, mode: 0o700 });
+    const resultatStocke: ResultatDepot = {
+      schema: 'aid-ci-resultat-depot/1',
+      depot: id,
+      tete: sha,
+      main: depot.shaMain,
+      empreinte,
+      job: 'rouge',
+      conclusion: 'failure',
+      raison: 'Sortie 1',
+      debut: new Date().toISOString(),
+      fin: new Date().toISOString(),
+      invocation: invocationAvant,
+      journal: 'job en échec',
+    };
+    await writeFile(join(dossier, 'rouge.json'), JSON.stringify(resultatStocke), { mode: 0o600 });
+    await writeFile(
+      join(dossier, 'bilan.json'),
+      JSON.stringify({
+        schema: 'aid-ci-bilan-depot/1',
+        depot: id,
+        tete: sha,
+        main: depot.shaMain,
+        empreinte,
+        jobs: ['rouge'],
+        conclusion: 'success',
+      }),
+      { mode: 0o600 },
+    );
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    const uniteJob = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: sha, main: depot.shaMain, job: 'rouge' }),
+    );
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        const bilan = await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte));
+        expect(bilan.conclusion).toBe('failure');
+      }, 8000);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+    // Le résultat rouge est définitif : la tête est rejugée sans relancer l'unité.
+    expect(demarrages(await appels(outils)).some(({ unite }) => unite === uniteJob)).toBe(false);
+    expect(
+      await lireJSON<ResultatDepot>(cheminResultatJob(config, id, sha, empreinte, 'rouge')),
+    ).toMatchObject({ conclusion: 'failure' });
+  }, 15_000);
+
+  // Cas 19 (review Codex, M4) : la mémoire du tour ne garde que les clés encore candidates. Une
+  // tête qui disparaît puis réapparaît est jugée de nouveau, sans redémarrage, et réutilise ses
+  // résultats définitifs encore sur disque.
+  it('rejuge une tête terminée qui disparaît puis réapparaît, sans relancer ses unités', async () => {
+    const id = 'depot-reapparition';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'cycle', image: 'node22', etapes: ['echo cycle'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/cycle');
+    const empreinte = await empreinteDeclaration(depot);
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    const uniteJob = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: sha, main: depot.shaMain, job: 'cycle' }),
+    );
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true),
+        8000,
+      );
+      expect(
+        demarrages(await appels(outils)).filter(({ unite }) => unite === uniteJob),
+      ).toHaveLength(1);
+
+      // Le bilan est retiré : seule une nouvelle instruction de jugement peut le réécrire.
+      await rm(cheminBilan(config, id, sha, empreinte));
+      supprimerBranche(depot, 'aid/cycle');
+      // Plusieurs tours sans la branche : sa clé doit sortir des terminées.
+      await attendre(500);
+      deplacerBranche(depot, 'aid/cycle', sha);
+
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true),
+        8000,
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+
+    // Le résultat du job est resté définitif sur disque : aucune unité n'est relancée.
+    expect(demarrages(await appels(outils)).filter(({ unite }) => unite === uniteJob)).toHaveLength(
+      1,
+    );
+    expect(await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte))).toMatchObject({
+      tete: sha,
+      conclusion: 'success',
+    });
   }, 20_000);
 });
 
