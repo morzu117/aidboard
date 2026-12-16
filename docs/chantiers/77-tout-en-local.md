@@ -98,6 +98,14 @@ Acté par Julien le 15 décembre 2026. Le lab en est averti, sans relecture pré
 - **Le verdict note l'empreinte de la déclaration** (le blob de `.aid/ci.json`). Au merge, le VPS refuse si la déclaration du `main` courant n'a plus la même empreinte. Une branche jugée avant l'ajout d'un job est donc jugée de nouveau avant d'entrer.
 - `aidboard` garde sa table `ci/jobs.ts` (DM152). Pour lui, l'empreinte est celle de la table installée.
 
+### DM158. Le VPS juge toutes les branches d'un dépôt inscrit, sauf `main`
+
+Acté par Julien le 16 décembre 2026, sur la mesure faite au 77.2. Elle révise le préfixe `aid/` de DM150.
+
+- **La mesure.** AID ne nomme pas ses branches `aid/…` mais `<type>/<slug>`, avec un type parmi `feat`, `fix`, `chore` et `spike` (`src/daemon/routes/topics.ts`).
+- **La règle.** Avec le ruleset de DM149, toute personne qui veut merger passe par le VPS, y compris Julien, le lab ou le commandant sur le dépôt A. Le VPS juge donc toute branche du dépôt, quel que soit son auteur, sauf `main`. Un dépôt peut encore restreindre la découverte à un préfixe dans sa configuration d'inscription. Par défaut, il n'y en a aucun.
+- **Le plafond.** Au plus 50 branches par dépôt, dans l'ordre des noms, avec un avertissement au-delà. À l'inscription d'un dépôt, cell-gestion fait relever ses branches mortes, sans quoi elles passeraient toutes une première fois dans la file commune.
+
 ## 4. Points
 
 ### 77.1 Le plan
