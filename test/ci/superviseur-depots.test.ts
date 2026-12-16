@@ -45,7 +45,7 @@ const jourMs = 24 * 60 * 60 * 1000;
 interface DepotEntree {
   id: string;
   url: string;
-  prefixe: string;
+  prefixe?: string;
 }
 
 interface Config {
@@ -1367,6 +1367,34 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
       conclusion: 'success',
     });
   }, 20_000);
+
+  // Cas 20 (DM158) : un dépôt inscrit sans préfixe déclaré juge toutes ses branches, ici feat/x.
+  it('juge la branche d’un dépôt inscrit sans préfixe déclaré (DM158)', async () => {
+    const id = 'depot-sans-prefixe';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'seul', image: 'node22', etapes: ['echo un'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'feat/x');
+    const empreinte = await empreinteDeclaration(depot);
+    config.depots = [{ id, url: depot.chemin }];
+    config.maxBranchesParDepot = 5;
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true),
+        8000,
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+
+    const bilan = await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte));
+    expect(bilan.conclusion).toBe('success');
+  }, 15_000);
 });
 
 async function attendreCondition(

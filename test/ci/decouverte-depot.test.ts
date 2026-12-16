@@ -87,4 +87,20 @@ describe('têtes à juger d’un dépôt inscrit (D77.4-j)', () => {
     ].join('\n');
     expect(tetesDepot(sortie, 'aid/')).toEqual({ main: a, branches: [] });
   }, 1000);
+
+  it('avec un préfixe vide, rend toutes les branches valides sauf main (DM158)', () => {
+    const sortie = [
+      `${a}\trefs/heads/main`,
+      `${b}\trefs/heads/feat/x`,
+      `${c}\trefs/heads/fix/y`,
+      `${d}\trefs/tags/v1`,
+    ].join('\n');
+    expect(tetesDepot(sortie, '')).toEqual({
+      main: a,
+      branches: [
+        { branche: 'feat/x', sha: b },
+        { branche: 'fix/y', sha: c },
+      ],
+    });
+  }, 1000);
 });

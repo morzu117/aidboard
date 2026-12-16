@@ -58,8 +58,13 @@ function depots(valeur: unknown, nomDepotPrincipal: string) {
     const nomDepot = nomDepotDe(urlDepot);
     if (noms.has(nomDepot)) throw new Error();
     noms.add(nomDepot);
-    const prefixeDepot = prefixe === undefined ? 'aid/' : prefixe;
-    if (typeof prefixeDepot !== 'string' || !PREFIXE_DEPOT_RE.test(prefixeDepot)) throw new Error();
+    let prefixeDepot: string;
+    if (prefixe === undefined) {
+      prefixeDepot = '';
+    } else {
+      if (typeof prefixe !== 'string' || !PREFIXE_DEPOT_RE.test(prefixe)) throw new Error();
+      prefixeDepot = prefixe;
+    }
     return { id, url: urlDepot.href, nomDepot, prefixe: prefixeDepot };
   });
 }

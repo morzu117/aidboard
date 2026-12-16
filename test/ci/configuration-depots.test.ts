@@ -61,7 +61,7 @@ describe('inscription des dépôts dans la configuration (DM157, D77.4-b)', () =
         id: 'exemple',
         url: 'https://example.com/autre/depot',
         nomDepot: 'autre/depot',
-        prefixe: 'aid/',
+        prefixe: '',
       },
     ]);
   }, 1000);

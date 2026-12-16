@@ -57,8 +57,8 @@ interface BilanDepot {
   readonly conclusion: ConclusionBilanDepot;
 }
 
-const PREFIXE_DEPOT_DEFAUT = 'aid/';
-const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 20;
+const PREFIXE_DEPOT_DEFAUT = '';
+const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 50;
 const AVERTISSEMENT_DECLARATION = 'Déclaration de CI absente ou invalide sur main du dépôt';
 const AVERTISSEMENT_PLAFOND = 'Branches au-delà du plafond ignorées pour le dépôt';
 
