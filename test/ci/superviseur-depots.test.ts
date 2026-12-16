@@ -10,6 +10,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as attendre } from 'node:timers/promises';
@@ -39,6 +40,7 @@ const echecJob = {
   ExecMainStatus: '1',
 };
 const panneHote = { ...echecJob, ExecMainStatus: '86' };
+const jourMs = 24 * 60 * 60 * 1000;
 
 interface DepotEntree {
   id: string;
@@ -60,6 +62,7 @@ interface Config {
   delaiReessaiDisqueMs?: number;
   sondageMs: number;
   margeDelaiMs: number;
+  maintenant?: () => number;
 }
 
 interface TeteDepot {
@@ -938,6 +941,193 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     const apres = demarrages(await appels(outils)).length;
     expect(apres).toBe(avant);
   }, 10_000);
+
+  // Cas 12 (review 1) : une panne de découverte d’un dépôt n’annule pas le jugement en cours ;
+  // la voie garde ses derniers candidats connus et le jugement va à son terme.
+  it('garde les candidats d’un dépôt dont le ls-remote tombe en panne pendant le jugement', async () => {
+    const id = 'depot-panne-git';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'longue', image: 'node22', etapes: ['echo longue'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/panne');
+    const empreinte = await empreinteDeclaration(depot);
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.sondageMs = 200;
+
+    const unite = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: sha, main: depot.shaMain, job: 'longue' }),
+    );
+    await scenariser(outils, {
+      unites: { [unite]: [...Array<unknown>(10).fill(enCours), succes] },
+    });
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        expect(demarrages(await appels(outils)).some(({ unite: u }) => u === unite)).toBe(true);
+      }, 8000);
+      // L’URL inscrite devient injoignable : la découverte de ce dépôt tombe en panne.
+      await rename(depot.chemin, `${depot.chemin}-deplace`);
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true),
+        8000,
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+
+    const bilan = await lireJSON<Bilan>(cheminBilan(config, id, sha, empreinte));
+    expect(bilan.conclusion).toBe('success');
+    const resultat = await lireResultatJobValide(config, id, sha, empreinte, 'longue');
+    expect(resultat.conclusion).toBe('success');
+    expect(demarrages(await appels(outils)).filter(({ unite: u }) => u === unite)).toHaveLength(1);
+  }, 20_000);
+
+  // Cas 13 (review 1) : une panne de découverte d’aidboard ne lui fait pas perdre ses fils, et ne
+  // retire pas non plus les candidats d’un dépôt inscrit.
+  it('garde les candidats d’aidboard dont le ls-remote tombe en panne pendant un jugement', async () => {
+    // L’identifiant trie avant « aidboard# » : la branche du dépôt est jugée la première.
+    const id = 'aaa-depot';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'longue', image: 'node22', etapes: ['echo longue'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/premier');
+    const empreinte = await empreinteDeclaration(depot);
+    const aidboard = await creerDepotAidboardAvecPR(racine);
+    config.depot = aidboard;
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.sondageMs = 200;
+
+    const unite = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: sha, main: depot.shaMain, job: 'longue' }),
+    );
+    await scenariser(outils, {
+      unites: { [unite]: [...Array<unknown>(10).fill(enCours), succes] },
+    });
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        expect(demarrages(await appels(outils)).some(({ unite: u }) => u === unite)).toBe(true);
+      }, 8000);
+      await rename(aidboard, `${aidboard}-deplace`);
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true),
+        8000,
+      );
+      // La tête de PR d’aidboard reste dans la file malgré la panne : elle est jugée ensuite.
+      await attendreCondition(async () => {
+        const dossierPr = (await readdir(config.resultats)).find((nom) => nom.length === 40);
+        expect(dossierPr).toBeDefined();
+        expect(await readdir(join(config.resultats, dossierPr!))).toHaveLength(JOBS.length);
+      }, 15000);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+  }, 30_000);
+
+  // Cas 14 (review 2) : les purges sont découplées — celle d’un dépôt inscrit ne dépend que de sa
+  // propre découverte, pas de celle d’aidboard.
+  it('purge un dépôt inscrit même quand la découverte d’aidboard est en panne', async () => {
+    const id = 'depot-purge-seule';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'bref', image: 'node22', etapes: ['echo bref'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/purge');
+    const empreinte = await empreinteDeclaration(depot);
+    // Aucun dépôt à cette URL : la découverte d’aidboard est en panne à tous les tours.
+    config.depot = join(racine, 'aidboard-absent');
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+
+    const vieilleTete = '9'.repeat(40);
+    const dossierVieux = dossierEmpreinte(config, id, vieilleTete, '8'.repeat(40));
+    await mkdir(dossierVieux, { recursive: true });
+    const fichierVieux = join(dossierVieux, 'vieux.json');
+    await writeFile(fichierVieux, '{}');
+    const instantVieux = (Date.now() - 40 * jourMs) / 1000;
+    await utimes(fichierVieux, instantVieux, instantVieux);
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(
+        async () =>
+          expect(await existe(join(config.resultats, 'depots', id, vieilleTete))).toBe(false),
+        8000,
+      );
+      await attendreCondition(
+        async () => expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true),
+        8000,
+      );
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+  }, 20_000);
+
+  // Cas 15 (review 3) : la tête inscrite en cours de jugement est protégée de la purge, même
+  // quand sa branche vient de disparaître.
+  it('ne purge pas la tête d’un dépôt en cours de jugement', async () => {
+    const id = 'depot-tete-active';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'longue', image: 'node22', etapes: ['echo longue'], delaiMinutes: 1 }],
+    });
+    const sha = await creerBranche(depot, 'aid/active');
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.sondageMs = 200;
+    let date = Date.now();
+    config.maintenant = () => date;
+    // Le saut d’un jour, nécessaire à la cadence de purge, ne doit pas périmer le job en cours.
+    config.margeDelaiMs = 5 * jourMs;
+
+    const dossierVieux = dossierEmpreinte(config, id, sha, '7'.repeat(40));
+    await mkdir(dossierVieux, { recursive: true });
+    const fichierVieux = join(dossierVieux, 'vieux.json');
+    await writeFile(fichierVieux, '{}');
+    const instantVieux = (date - 40 * jourMs) / 1000;
+    await utimes(fichierVieux, instantVieux, instantVieux);
+
+    const unite = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: sha, main: depot.shaMain, job: 'longue' }),
+    );
+    await scenariser(outils, {
+      unites: { [unite]: [...Array<unknown>(60).fill(enCours), succes] },
+    });
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        expect(demarrages(await appels(outils)).some(({ unite: u }) => u === unite)).toBe(true);
+      }, 8000);
+      // La branche disparaît : la tête n’est plus courante, mais elle est encore jugée.
+      git(depot.chemin, depot.env)(['branch', '-D', 'aid/active']);
+      date += jourMs + 1000;
+      // L’arrêt de l’unité suit la purge du même tour : l’observer, c’est l’avoir laissée passer.
+      await attendreCondition(async () => {
+        const traces = (await appels(outils)).filter(({ unite: u }) => u === unite);
+        const demarrage = traces.findIndex(({ verbe }) => verbe === 'start');
+        expect(demarrage).toBeGreaterThanOrEqual(0);
+        expect(traces.slice(demarrage + 1).some(({ verbe }) => verbe === 'stop')).toBe(true);
+      }, 8000);
+      expect(await existe(dossierVieux)).toBe(true);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+  }, 20_000);
 });
 
 async function attendreCondition(

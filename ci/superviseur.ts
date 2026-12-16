@@ -59,6 +59,7 @@ interface BilanDepot {
 const PREFIXE_DEPOT_DEFAUT = 'aid/';
 const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 20;
 const AVERTISSEMENT_DECLARATION = 'Déclaration de CI absente ou invalide sur main du dépôt';
+const AVERTISSEMENT_PLAFOND = 'Branches au-delà du plafond ignorées pour le dépôt';
 
 interface ConfigSuperviseur {
   depot: string;
@@ -540,7 +541,10 @@ export async function jugerTeteDepot(
       jobs: resultats.map(({ job }) => job),
       conclusion: conclusionBilan(resultats),
     };
-    await ecrireAtomique(dossierEmpreinteDepot(config, tete), 'bilan.json', bilan);
+    // Même discipline que `ecrireResultat` : un bilan invalide ne s'écrit pas, il échoue fort.
+    const valide = validerBilanDepot(bilan);
+    if (!valide) throw new Error('Bilan de CI invalide');
+    await ecrireAtomique(dossierEmpreinteDepot(config, tete), 'bilan.json', valide);
   }
   return resultats;
 }
@@ -575,6 +579,35 @@ interface CacheDeclaration {
   readonly empreinte: string;
 }
 
+/**
+ * Les derniers candidats connus d'une voie de découverte (aidboard ou un dépôt inscrit). Une panne
+ * de découverte les reprend tels quels pour le tour : la voie garde ses fils au lieu de
+ * disparaître, et le jugement actif n'est pas annulé.
+ */
+interface VoieMemorisee {
+  readonly candidats: readonly Candidat[];
+  readonly tetes: ReadonlyMap<string, TeteDepot>;
+  /** Vrai si le plafond de branches tronquait déjà au dernier tour découvert sans panne. */
+  readonly tronquee: boolean;
+}
+
+const VOIE_AIDBOARD = 'aidboard';
+const VOIE_VIDE: VoieMemorisee = { candidats: [], tetes: new Map(), tronquee: false };
+
+/** Reprend les derniers candidats connus d'une voie dont la découverte est en panne ce tour. */
+function reprendreVoie(
+  derniers: ReadonlyMap<string, VoieMemorisee>,
+  voie: string,
+  candidats: Candidat[],
+  tetes: Map<string, TeteDepot>,
+): void {
+  const memoire = derniers.get(voie);
+  // Une voie jamais découverte n'apporte rien.
+  if (!memoire) return;
+  candidats.push(...memoire.candidats);
+  for (const [cle, tete] of memoire.tetes) tetes.set(cle, tete);
+}
+
 interface TourCommun {
   readonly etat: EtatCommun;
   readonly actions: readonly (Candidat & { readonly type: 'annuler' | 'juger' })[];
@@ -594,6 +627,7 @@ async function tourCommun(
   etat: EtatCommun,
   config: ConfigSuperviseur,
   cache: Map<string, CacheDeclaration>,
+  derniers: Map<string, VoieMemorisee>,
   signal?: AbortSignal,
 ): Promise<TourCommun> {
   const candidats: Candidat[] = [];
@@ -610,14 +644,19 @@ async function tourCommun(
     );
     const decouvertes = tetesAJuger(sortie);
     tetesAidboard = new Set(decouvertes.map(({ sha }) => sha));
-    for (const { pr, sha } of decouvertes) candidats.push({ fil: `aidboard#${pr}`, cle: sha });
+    const siens = decouvertes.map(({ pr, sha }) => ({ fil: `aidboard#${pr}`, cle: sha }));
+    candidats.push(...siens);
+    derniers.set(VOIE_AIDBOARD, { candidats: siens, tetes: new Map(), tronquee: false });
   } catch {
-    // Une panne de la découverte d'aidboard ne bloque pas les dépôts inscrits.
+    // Une panne de la découverte d'aidboard ne bloque pas les dépôts inscrits, et ne lui fait pas
+    // perdre ses fils : elle reprend ses derniers candidats connus pour ce tour.
+    reprendreVoie(derniers, VOIE_AIDBOARD, candidats, tetes);
   }
 
   for (const depot of config.depots ?? []) {
     if (signal?.aborted) break;
     const prefixe = depot.prefixe ?? PREFIXE_DEPOT_DEFAUT;
+    const voie = `depot:${depot.id}`;
     let decouverte;
     try {
       const sortie = await outil(
@@ -628,12 +667,17 @@ async function tourCommun(
       );
       decouverte = tetesDepot(sortie, prefixe);
     } catch {
-      // Une panne de git saute ce dépôt pour ce tour.
+      // Panne de découverte : la voie garde ses derniers candidats connus, et n'est pas purgée
+      // ce tour-ci faute de connaître ses têtes courantes.
+      reprendreVoie(derniers, voie, candidats, tetes);
       continue;
     }
     const { main: mainVu, branches } = decouverte;
-    if (!mainVu) continue;
-    tetesParDepot.set(depot.id, new Set(branches.map(({ sha }) => sha)));
+    if (!mainVu) {
+      // Lecture réussie : sans main, il n'y a plus de déclaration, donc plus de candidat.
+      derniers.set(voie, VOIE_VIDE);
+      continue;
+    }
 
     let lecture = cache.get(depot.id);
     if (lecture?.mainVu !== mainVu) {
@@ -648,7 +692,9 @@ async function tourCommun(
           signal,
         );
       } catch {
-        // Une panne de git saute ce dépôt pour ce tour, sans rien retenir.
+        // Panne de lecture : la voie garde ses derniers candidats connus, sans rien retenir
+        // en cache, et sans purge faute d'une vue sûre de ses têtes.
+        reprendreVoie(derniers, voie, candidats, tetes);
         continue;
       }
       lecture =
@@ -667,13 +713,24 @@ async function tourCommun(
       // Un seul avertissement par SHA de main, et jamais le contenu du fichier lu.
       if (!lecture.jobs) console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.id}`);
     }
-    if (!lecture.jobs) continue;
+    // La découverte de ce dépôt a abouti : sa purge peut avoir lieu, quoi qu'il arrive ailleurs.
+    tetesParDepot.set(depot.id, new Set(branches.map(({ sha }) => sha)));
+    if (!lecture.jobs) {
+      derniers.set(voie, VOIE_VIDE);
+      continue;
+    }
 
     const plafond = config.maxBranchesParDepot ?? MAX_BRANCHES_PAR_DEPOT_DEFAUT;
+    const ignorees = Math.max(0, branches.length - plafond);
+    // Un seul avertissement par dépôt tant que le dépassement dure, et jamais un nom de branche.
+    if (ignorees > 0 && !derniers.get(voie)?.tronquee)
+      console.warn(`${AVERTISSEMENT_PLAFOND} ${depot.id} : ${ignorees}`);
+    const siens: Candidat[] = [];
+    const siennes = new Map<string, TeteDepot>();
     for (const { branche, sha } of branches.slice(0, plafond)) {
       const cle = `${depot.id}:${sha}:${lecture.empreinte}`;
-      candidats.push({ fil: `${depot.id}:${branche}`, cle });
-      tetes.set(cle, {
+      siens.push({ fil: `${depot.id}:${branche}`, cle });
+      siennes.set(cle, {
         depot: depot.id,
         tete: sha,
         main: lecture.main,
@@ -681,6 +738,9 @@ async function tourCommun(
         jobs: lecture.jobs,
       });
     }
+    candidats.push(...siens);
+    for (const [cle, tete] of siennes) tetes.set(cle, tete);
+    derniers.set(voie, { candidats: siens, tetes: siennes, tronquee: ignorees > 0 });
   }
 
   const decision = deciderCommun(etat, candidats, (config.maintenant ?? Date.now)());
@@ -696,7 +756,18 @@ async function dossierDepotPurgeable(dossier: string, limite: number): Promise<b
     vu = true;
     if ((await lstat(join(entree.parentPath, entree.name))).mtimeMs >= limite) return false;
   }
+  // Un dossier sans fichier se juge sur son propre âge, sinon il ne partirait jamais.
+  if (!vu) return (await lstat(dossier)).mtimeMs < limite;
   return vu;
+}
+
+/** Décompose une clé de file de dépôt inscrit, `<id>:<tête>:<empreinte>` ; `null` pour aidboard. */
+function decomposerCleDepot(cle: string): { depot: string; tete: string } | null {
+  const morceaux = cle.split(':');
+  if (morceaux.length !== 3) return null;
+  const [depot, tete, empreinte] = morceaux as [string, string, string];
+  if (!SHA_RE.test(tete) || !SHA_RE.test(empreinte)) return null;
+  return { depot, tete };
 }
 
 /**
@@ -707,10 +778,13 @@ async function purgerDepots(
   config: ConfigSuperviseur,
   tetesParDepot: ReadonlyMap<string, ReadonlySet<string>>,
   maintenant: number,
+  cleActive?: string,
   jours = 30,
 ): Promise<void> {
   const limite = maintenant - jours * JOUR_MS;
   if (!Number.isFinite(limite) || jours < 0) throw new Error('Durée de rétention invalide');
+  // La tête en cours de jugement est protégée, comme `avant.active` l'est pour aidboard.
+  const active = cleActive ? decomposerCleDepot(cleActive) : null;
   for (const [id, tetesActuelles] of tetesParDepot) {
     const racine = join(config.resultats, 'depots', id);
     let entrees;
@@ -722,6 +796,7 @@ async function purgerDepots(
     for (const entree of entrees) {
       const tete = entree.name;
       if (!entree.isDirectory() || !SHA_RE.test(tete) || tetesActuelles.has(tete)) continue;
+      if (active?.depot === id && active.tete === tete) continue;
       const dossier = join(racine, tete);
       if (await dossierDepotPurgeable(dossier, limite)) await rm(dossier, { recursive: true });
     }
@@ -792,26 +867,41 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
   const signalBoucle = AbortSignal.any([signal, arret.signal]);
   let echec: { erreur: unknown } | undefined;
   const cacheDeclarations = new Map<string, CacheDeclaration>();
+  const derniersCandidats = new Map<string, VoieMemorisee>();
+  const prochainePurgeDepot = new Map<string, number>();
   try {
     while (!signalBoucle.aborted) {
       const avant = etat;
-      const decision = await tourCommun(avant, config, cacheDeclarations, signalBoucle);
-      if (decision.tetesAidboard) {
-        const date = maintenant();
-        if (date >= prochainePurge) {
-          prochainePurge = date + JOUR_MS;
-          const aConserver = new Set(decision.tetesAidboard);
-          if (avant.active && SHA_RE.test(avant.active.cle)) aConserver.add(avant.active.cle);
-          try {
-            await purger(config.resultats, aConserver, date);
-          } catch {
-            console.warn('Purge des résultats de CI en échec');
-          }
-          try {
-            await purgerDepots(config, decision.tetesParDepot, date);
-          } catch {
-            console.warn('Purge des résultats de CI en échec');
-          }
+      const decision = await tourCommun(
+        avant,
+        config,
+        cacheDeclarations,
+        derniersCandidats,
+        signalBoucle,
+      );
+      // Chaque voie purge à son propre rythme, selon la seule réussite de SA découverte.
+      const date = maintenant();
+      if (decision.tetesAidboard && date >= prochainePurge) {
+        prochainePurge = date + JOUR_MS;
+        const aConserver = new Set(decision.tetesAidboard);
+        if (avant.active && SHA_RE.test(avant.active.cle)) aConserver.add(avant.active.cle);
+        try {
+          await purger(config.resultats, aConserver, date);
+        } catch {
+          console.warn('Purge des résultats de CI en échec');
+        }
+      }
+      const depotsAPurger = new Map<string, ReadonlySet<string>>();
+      for (const [id, tetesActuelles] of decision.tetesParDepot) {
+        if (date < (prochainePurgeDepot.get(id) ?? -Infinity)) continue;
+        prochainePurgeDepot.set(id, date + JOUR_MS);
+        depotsAPurger.set(id, tetesActuelles);
+      }
+      if (depotsAPurger.size > 0) {
+        try {
+          await purgerDepots(config, depotsAPurger, date, avant.active?.cle);
+        } catch {
+          console.warn('Purge des résultats de CI en échec');
         }
       }
       if (signalBoucle.aborted) break;
