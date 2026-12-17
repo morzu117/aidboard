@@ -302,7 +302,11 @@ if (outil === 'journalctl') {
         proprietes.length === 0 ||
         proprietes.some((nom) => ['ActiveState', 'SubState'].includes(nom));
       const etat = execution ? { ...etapes[execution.index] } : ancienne;
-      if (execution && litEtat && !execution.terminee) {
+      // La progression d'une unité peut être retenue tant qu'un fichier n'existe pas : le test
+      // synchronise ainsi son décor avec le jugement en cours, sans dépendre de la charge.
+      const porte = (scenario.attendFichier ?? {})[unite];
+      const bloque = Boolean(porte) && !fs.existsSync(porte);
+      if (execution && litEtat && !execution.terminee && !bloque) {
         execution.terminee =
           ['failed', 'inactive'].includes(etat.ActiveState) ||
           (etat.ActiveState === 'active' && etat.SubState === 'exited');
@@ -1556,8 +1560,13 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     const uniteUn = nomUniteDepot(
       nomInstanceDepot({ depot: id, tete: shaUn, main: depot.shaMain, job: 'long' }),
     );
+    // La première unité ne peut pas finir avant que la seconde branche existe : le faux
+    // systemctl reste sur `enCours` tant que la porte est absente. Le test ne dépend donc plus
+    // de la vitesse à laquelle la machine crée la branche.
+    const porte = join(racine, 'seconde-branche-creee');
     await scenariser(outils, {
-      unites: { [uniteUn]: [enCours, enCours, enCours, enCours, enCours, succes] },
+      unites: { [uniteUn]: [enCours, succes] },
+      attendFichier: { [uniteUn]: porte },
     });
 
     config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
@@ -1577,6 +1586,8 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
       uniteDeux = nomUniteDepot(
         nomInstanceDepot({ depot: id, tete: shaDeux, main: depot.shaMain, job: 'long' }),
       );
+      // Branche en place : la première unité a le droit de se terminer.
+      await writeFile(porte, '');
 
       await attendreCondition(async () => {
         expect(demarrages(await appels(outils)).some(({ unite }) => unite === uniteDeux)).toBe(
@@ -1597,6 +1608,42 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     expect(demarrageDeux).toBeDefined();
     expect(demarrageDeux!.instant - arretFinalUn!.instant).toBeLessThan(8000);
     verifierSequentiel(liste);
+  }, 20_000);
+
+  // Review Codex (77.4 suite) : un jugement reporté faute de place disque rend la main aussitôt.
+  // Le réveil de la boucle ne vaut que pour une terminaison ou une annulation : sur un report,
+  // avec un délai de réessai court, il enchaînerait les découvertes git sans la moindre pause.
+  it('M3.3 : un jugement reporté pour place disque ne réveille pas la boucle', async () => {
+    const id = 'depot-report';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'seul', image: 'node22', etapes: ['echo seul'], delaiMinutes: 1 }],
+    });
+    await creerBranche(depot, 'aid/reportee');
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    // Un tour spontané ne peut pas tomber dans la fenêtre d'observation.
+    config.intervalleMs = 5000;
+    // La clé est réessayable aussitôt : seule la pause de la boucle la retient encore.
+    config.delaiReessaiDisqueMs = 0;
+    let mesures = 0;
+    config.placeLibre = () => {
+      mesures += 1;
+      return 0;
+    };
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => expect(mesures).toBeGreaterThan(0), 8000);
+      await attendre(1500);
+      expect(mesures).toBe(1);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+    expect(demarrages(await appels(outils))).toHaveLength(0);
   }, 20_000);
 
   // Alarme du lab : une tête candidate qui attend (une autre tête de la file étant active)
@@ -1649,6 +1696,71 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     const pertinents = avertissements.filter((ligne) => ligne.includes(fil));
     expect(pertinents).toHaveLength(1);
     expect(avertissements.some((ligne) => ligne.includes(marqueur))).toBe(false);
+  }, 20_000);
+
+  // Review Codex (77.4 suite) : une file longue met toutes ses clés au-delà du seuil au même
+  // tour. L'alarme n'en signale alors qu'une — la plus anciennement vue — au lieu de noyer le
+  // journal du lab. L'horloge est pilotée par le test : les instants de première vue sont donc
+  // exacts, quelle que soit la charge de la machine.
+  it('ne signale que la plus ancienne des têtes en attente au-delà du seuil', async () => {
+    const id = 'depot-alarme-plus-ancienne';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'long', image: 'node22', etapes: ['echo long'], delaiMinutes: 1 }],
+    });
+    const shaActive = await creerBranche(depot, 'aid/active');
+    await creerBranche(depot, 'aid/attend-1');
+    const uniteActive = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: shaActive, main: depot.shaMain, job: 'long' }),
+    );
+    // Une seule étape « en cours » : l'unité active ne finit jamais, les autres têtes attendent.
+    await scenariser(outils, { unites: { [uniteActive]: [enCours] } });
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.intervalleMs = 50;
+    config.sondageMs = 80;
+    const t0 = Date.now();
+    let horloge = t0;
+    config.maintenant = () => horloge;
+    const configAlarme = { ...config, alarmeAttenteMs: 5000 };
+
+    const avertissements: string[] = [];
+    const controleur = new AbortController();
+    const original = console.warn;
+    // L'arrêt au premier avertissement borne l'observation à un seul tour : tout ce qui est
+    // collecté vient de la même passe d'alarme.
+    console.warn = (...args: unknown[]) => {
+      avertissements.push(args.map((arg) => String(arg)).join(' '));
+      controleur.abort();
+    };
+
+    const boucle = api.superviser(configAlarme, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        expect(demarrages(await appels(outils)).some(({ unite }) => unite === uniteActive)).toBe(
+          true,
+        );
+      }, 8000);
+      // `attend-1` est vue à `t0`. La seconde attente ne paraît qu'à `t0 + 1000` : elle est
+      // strictement moins ancienne, quel que soit le tour qui la découvre.
+      horloge = t0 + 1000;
+      await creerBranche(depot, 'aid/attend-2');
+      await attendre(250);
+      // Les deux attentes franchissent le seuil au même tour ; une seule doit être signalée.
+      horloge = t0 + 10_000;
+      await attendreCondition(async () => {
+        expect(avertissements.length).toBeGreaterThan(0);
+      }, 10_000);
+    } finally {
+      console.warn = original;
+      controleur.abort();
+      await boucle;
+    }
+
+    expect(avertissements).toHaveLength(1);
+    expect(avertissements[0]).toContain(`${id}:aid/attend-1`);
+    expect(avertissements[0]).not.toContain('attend-2');
   }, 20_000);
 });
 

@@ -874,14 +874,22 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
         }
       }
       const seuilAlarme = config.alarmeAttenteMs ?? ALARME_ATTENTE_MS_DEFAUT;
+      // Une file longue mettrait toutes ses clés au-delà du seuil d'un coup : on n'en signale
+      // que la plus ancienne par tour, les suivantes viendront aux tours d'après si elles
+      // attendent encore. Une clé déjà signalée ne l'est jamais deux fois.
+      let plusAncienne: { fil: string; cle: string; depuis: number } | undefined;
       for (const [fil, { cle, depuis }] of decision.etat.vus) {
         if (alarmees.has(cle) || etat.terminees.has(cle)) continue;
         if (etat.active?.cle === cle || decision.etat.active?.cle === cle) continue;
         if (date - depuis <= seuilAlarme) continue;
-        alarmees.add(cle);
+        if (!plusAncienne || depuis < plusAncienne.depuis) plusAncienne = { fil, cle, depuis };
+      }
+      if (plusAncienne) {
+        alarmees.add(plusAncienne.cle);
         // Texte fixe : la voie et l'attente, jamais un contenu venu du dépôt.
         console.warn(
-          `${AVERTISSEMENT_ATTENTE} ${fil} : ${Math.floor((date - depuis) / 60_000)} min`,
+          `${AVERTISSEMENT_ATTENTE} ${plusAncienne.fil} : ` +
+            `${Math.floor((date - plusAncienne.depuis) / 60_000)} min`,
         );
       }
       for (const cle of alarmees) if (!decision.cles.has(cle)) alarmees.delete(cle);
@@ -909,17 +917,25 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
             : jugerTete(action.cle, config, signalJugement);
           const fin = juge
             .then((resultats: readonly Bilan[]) => {
-              reveiller();
               // Annulée par un nouveau push : l'actif est libéré par le tour, mais la clé n'est
               // pas terminée — la branche qui y revient doit être jugée.
-              if (resultats.some(estAnnule)) return;
-              etat = resultats.some(attendPlace)
-                ? reporter(
-                    etat,
-                    action.cle,
-                    maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
-                  )
-                : terminer(etat, action.cle);
+              if (resultats.some(estAnnule)) {
+                reveiller();
+                return;
+              }
+              if (resultats.some(attendPlace)) {
+                // Report : surtout pas de réveil. Le jugement a rendu la main aussitôt, et un
+                // délai de réessai court relancerait la découverte git sans la moindre pause —
+                // le tour suivant attend `intervalleMs`, comme avant.
+                etat = reporter(
+                  etat,
+                  action.cle,
+                  maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                );
+                return;
+              }
+              etat = terminer(etat, action.cle);
+              reveiller();
             })
             .catch((erreur: unknown) => {
               reveiller();
