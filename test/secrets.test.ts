@@ -171,3 +171,15 @@ test('deux jetons de longueur fixe accolés sont masqués en un seul appel (B2)'
     expect(maskSecrets(masque), texte).toBe(masque);
   }
 });
+
+// Vérification Codex de 42b6962 : le plafond de huit passes laissait visible le neuvième jeton accolé.
+test('une longue suite de jetons accolés est masquée entièrement, sans plafond de passes', () => {
+  for (const texte of [
+    `prefix_${`swck_${'a'.repeat(43)}`.repeat(12)}`,
+    `prefix_${`AIza${'a'.repeat(35)}`.repeat(12)}`,
+  ]) {
+    const masque = maskSecrets(texte);
+    expect(masque, texte).not.toMatch(/a{20}/);
+    expect(maskSecrets(masque), texte).toBe(masque);
+  }
+});
