@@ -3,6 +3,7 @@ import { runInNewContext } from 'node:vm';
 import { expect, it } from 'vitest';
 import { UNITE_RE } from '../../ci/instance.js';
 import { JOBS } from '../../ci/jobs.js';
+import { UNITE_DEPOT_RE } from '../../ci/instance.js';
 
 const sha = 'a'.repeat(40);
 const nomUnite = `aid-ci-job@${sha}-gate-22.service`;
@@ -181,6 +182,77 @@ it('accorde uniquement start et stop sur le motif exact de DM123', async () => {
   expect(autorise(nomUnite, 'start', 'aid-ci')).toBe(false);
   expect(
     autorise(nomUnite, 'stop', compteStatut, 'org.freedesktop.systemd1.manage-unit-files'),
+  ).toBe(false);
+});
+
+function configurerPolkitDepot(texte: string) {
+  type Action = { id: string; lookup: (cle: string) => string | null };
+  type Regle = (action: Action, sujet: { user: string }) => unknown;
+  const regles: Regle[] = [];
+  const sources: string[] = [];
+  const Result = { YES: 'yes', NO: 'no', NOT_HANDLED: 'not-handled' };
+  const contexte = {
+    polkit: { Result, addRule: (regle: Regle) => regles.push(regle) },
+    sources,
+  };
+  runInNewContext(
+    `
+    const tester = RegExp.prototype.test;
+    const executer = RegExp.prototype.exec;
+    RegExp.prototype.test = function (valeur) {
+      sources.push(this.source);
+      return tester.call(this, valeur);
+    };
+    RegExp.prototype.exec = function (valeur) {
+      sources.push(this.source);
+      return executer.call(this, valeur);
+    };
+    ${texte}
+  `,
+    contexte,
+    { timeout: 1000 },
+  );
+  function autorise(
+    unit: string | null,
+    verb: string | null,
+    user = compteStatut,
+    id = actionGestion,
+  ) {
+    const action = {
+      id,
+      lookup: (cle: string) => ({ unit, verb })[cle as 'unit' | 'verb'] ?? null,
+    };
+    return regles.some((regle) => regle(action, { user }) === Result.YES);
+  }
+  return { autorise, sources };
+}
+
+it('accorde aussi start et stop sur le motif des dépôts inscrits de DM157, borné à 166 caractères', async () => {
+  const texte = await lire('ci/polkit/50-aid-ci.rules');
+  const { autorise, sources } = configurerPolkitDepot(texte);
+  const teteDepot = 'a'.repeat(40);
+  const mainDepot = 'b'.repeat(40);
+  const nomUniteDepot = `aid-ci-job@mon-depot-${teteDepot}-${mainDepot}-gate-22.service`;
+
+  expect(autorise(nomUniteDepot, 'start')).toBe(true);
+  expect(autorise(nomUniteDepot, 'stop')).toBe(true);
+  expect(sources).toContain(UNITE_DEPOT_RE.source);
+
+  const uniteTropLongue = `aid-ci-job@${'d'.repeat(32)}-${teteDepot}-${mainDepot}-${'j'.repeat(33)}.service`;
+  expect(uniteTropLongue.length).toBeGreaterThan(166);
+
+  for (const unite of [
+    uniteTropLongue,
+    nomUniteDepot.replace('.service', '.timer'),
+    `${nomUniteDepot} ${nomUniteDepot}`,
+    nomUniteDepot.replace(teteDepot, teteDepot.toUpperCase()),
+  ]) {
+    for (const verbe of ['start', 'stop']) expect(autorise(unite, verbe)).toBe(false);
+  }
+  expect(autorise(nomUniteDepot, 'restart')).toBe(false);
+  expect(autorise(nomUniteDepot, 'start', 'aid-ci')).toBe(false);
+  expect(
+    autorise(nomUniteDepot, 'stop', compteStatut, 'org.freedesktop.systemd1.manage-unit-files'),
   ).toBe(false);
 });
 

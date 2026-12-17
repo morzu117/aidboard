@@ -63,7 +63,7 @@ Aucun nouveau port ni service réseau sur le VPS (`aid-ci-statut` n'écoute rien
 
 - Un fichier versionné, par exemple `.aid/ci.json`, liste les jobs : nom, image, étapes, délai. Il est validé par un schéma.
 - **Il est toujours lu sur `main`, jamais sur la branche jugée** (DM131). Une branche ne peut pas changer la façon dont elle est jugée. Une modification de ce fichier entre en vigueur après son merge.
-- Les images viennent d'une **liste fermée**, construite par le VPS depuis `aidboard` : Node 20, 22 et 24 avec pnpm (par corepack), Python 3.10 à 3.13 avec `uv`. Un dépôt ne fournit pas son propre `Containerfile`. Ses dépendances sont installées dans les étapes.
+- Les images viennent d'une **liste fermée**, construite par le VPS depuis `aidboard` : Node 20, 22 et 24 avec pnpm (par corepack), Python 3.10 à 3.14 avec `uv` (3.14 ajouté le 16 décembre, à la demande du lab, accord de Julien). Un dépôt ne fournit pas son propre `Containerfile`. Ses dépendances sont installées dans les étapes.
 - `aidboard` garde sa table actuelle (`ci/jobs.ts`), qui devient sa déclaration.
 
 ### DM153. Ce qui ne change pas du 75
@@ -87,6 +87,24 @@ Un dépôt à la fois, réversible tant que ses workflows de test ne sont pas re
 1. le dépôt déclare ses jobs, et le VPS le juge à blanc, sans merger, à côté de GitHub Actions ;
 2. après une comparaison sur de vraies branches, le ruleset de DM149 est posé, AID passe en mode VPS pour ce dépôt, et les workflows de test sont retirés ;
 3. `aidboard` passe en dernier, puis ses check runs et son ancien ruleset sont retirés.
+
+### DM157. Le lanceur juge avec la déclaration lue par le superviseur
+
+Acté par Julien le 15 décembre 2026. Le lab en est averti, sans relecture préalable : il adapte de son côté ce qui le concerne.
+
+- **Le problème.** Le superviseur lit `.aid/ci.json` sur `main` pour savoir quels jobs lancer, mais le lanceur ne reçoit que le nom de l'unité. Si un merge modifie la déclaration entre les deux lectures, on juge avec un mélange de deux versions. Ce n'est pas une faille, puisque les deux lisent `main` et jamais la branche jugée. C'est une incohérence.
+- **Le SHA de `main` entre dans le nom de l'unité.** L'instance devient `<dépôt>-<sha de la tête>-<sha de main>-<job>`. Le dépôt y entre de toute façon pour le multi-dépôts (77.4). La règle polkit et `UNITE_RE` suivent ce format.
+- **Le lanceur lit la déclaration à ce commit précis.** Dans le clone qu'il fait déjà, il vérifie que ce commit appartient à `main` (ancêtre de la tête de `main`), puis il y lit `.aid/ci.json`, jamais dans le checkout jugé. Aucun fichier ne passe du compte `aid-ci-statut` au compte `aid-ci`.
+- **Le verdict note l'empreinte de la déclaration** (le blob de `.aid/ci.json`). Au merge, le VPS refuse si la déclaration du `main` courant n'a plus la même empreinte. Une branche jugée avant l'ajout d'un job est donc jugée de nouveau avant d'entrer.
+- `aidboard` garde sa table `ci/jobs.ts` (DM152). Pour lui, l'empreinte est celle de la table installée.
+
+### DM158. Le VPS juge toutes les branches d'un dépôt inscrit, sauf `main`
+
+Acté par Julien le 16 décembre 2026, sur la mesure faite au 77.2. Elle révise le préfixe `aid/` de DM150.
+
+- **La mesure.** AID ne nomme pas ses branches `aid/…` mais `<type>/<slug>`, avec un type parmi `feat`, `fix`, `chore` et `spike` (`src/daemon/routes/topics.ts`).
+- **La règle.** Avec le ruleset de DM149, toute personne qui veut merger passe par le VPS, y compris Julien, le lab ou le commandant sur le dépôt A. Le VPS juge donc toute branche du dépôt, quel que soit son auteur, sauf `main`. Un dépôt peut encore restreindre la découverte à un préfixe dans sa configuration d'inscription. Par défaut, il n'y en a aucun.
+- **Le plafond.** Au plus 50 branches par dépôt, dans l'ordre des noms, avec un avertissement au-delà. À l'inscription d'un dépôt, cell-gestion fait relever ses branches mortes, sans quoi elles passeraient toutes une première fois dans la file commune.
 
 ## 4. Points
 

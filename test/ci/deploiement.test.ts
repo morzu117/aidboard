@@ -29,6 +29,8 @@ const fichierDepot = `${depot}/ci/systemd/aid-ci-job@.service.d/${durcissement}`
 const paquet = [
   'Containerfile',
   'Containerfile.labo',
+  'Containerfile.node',
+  'Containerfile.python',
   'docker-imbrique',
   'lanceur.mjs',
   'seccomp.json',

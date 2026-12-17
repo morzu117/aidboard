@@ -77,6 +77,20 @@ it('exclut une vraie entrée dist-ci de npm pack --dry-run', async () => {
   }
 });
 
+it('intègre Containerfile.node et Containerfile.python au paquet construit (D77.4-i)', async () => {
+  const build = npm(['run', 'build:ci'], chantier);
+  expect(build.status, build.stderr || 'npm run build:ci doit produire le paquet').toBe(0);
+  const dist = join(chantier, 'dist-ci');
+  expect(await readdir(dist)).toEqual(
+    expect.arrayContaining(['Containerfile.node', 'Containerfile.python']),
+  );
+  for (const ressource of ['Containerfile.node', 'Containerfile.python']) {
+    expect(await readFile(join(dist, ressource))).toEqual(
+      await readFile(join(racine, 'ci', ressource)),
+    );
+  }
+}, 30_000);
+
 it('construit le paquet autonome et fait refuser hors ligne chaque configuration invalide', async () => {
   const build = npm(['run', 'build:ci'], chantier);
   expect(build.status, build.stderr || 'npm run build:ci doit produire le paquet').toBe(0);

@@ -1,0 +1,12 @@
+ARG NODE_VERSION=22
+FROM docker.io/library/node:${NODE_VERSION}-bookworm
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential python3 git openssh-client ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && corepack enable
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN mkdir -p /run/user/1000 \
+    && chmod 0755 /run/user \
+    && chmod 0700 /run/user/1000 \
+    && chown 1000:1000 /run/user/1000

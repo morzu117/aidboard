@@ -22,27 +22,8 @@ function cheminAbsolu(valeur: unknown): string {
   return valeur;
 }
 
-export async function lireConfiguration() {
-  const chemin = process.env.AID_CI_CONFIG ?? '/etc/aid-ci/config.json';
-  const entree: unknown = JSON.parse(await readFile(chemin, 'utf8'));
-  const champs = ['depot', 'api', 'appId', 'installationId', 'cle', 'travail', 'resultats'];
-  if (
-    !entree ||
-    typeof entree !== 'object' ||
-    Array.isArray(entree) ||
-    Object.keys(entree).some((champ) => champ !== 'essai' && !champs.includes(champ)) ||
-    !champs.every((champ) => Object.hasOwn(entree, champ))
-  ) {
-    throw new Error();
-  }
-
-  const { depot, api, appId, installationId, cle, travail, resultats, essai } = entree as Record<
-    string,
-    unknown
-  >;
-  if (essai !== undefined && typeof essai !== 'boolean') throw new Error();
-  const urlDepot = adresse(depot);
-  const nomDepot = urlDepot.pathname.slice(1).replace(/\.git$/, '');
+function nomDepotDe(url: URL): string {
+  const nomDepot = url.pathname.slice(1).replace(/\.git$/, '');
   const parties = nomDepot.split('/');
   if (
     parties.length !== 2 ||
@@ -50,6 +31,81 @@ export async function lireConfiguration() {
   ) {
     throw new Error();
   }
+  return nomDepot;
+}
+
+const ID_DEPOT_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const PREFIXE_DEPOT_RE = /^[a-z0-9]+([._-][a-z0-9]+)*\/$/;
+const LONGUEUR_MAX_ID_DEPOT = 32;
+const MAX_DEPOTS = 20;
+const CHAMPS_DEPOT = ['id', 'url', 'prefixe'];
+
+function depots(valeur: unknown, nomDepotPrincipal: string) {
+  if (valeur === undefined) return [];
+  if (!Array.isArray(valeur) || valeur.length > MAX_DEPOTS) throw new Error();
+  const ids = new Set<string>();
+  const noms = new Set<string>([nomDepotPrincipal]);
+  return valeur.map((entree) => {
+    if (!entree || typeof entree !== 'object' || Array.isArray(entree)) throw new Error();
+    if (Object.keys(entree).some((champ) => !CHAMPS_DEPOT.includes(champ))) throw new Error();
+    const { id, url, prefixe } = entree as Record<string, unknown>;
+    if (typeof id !== 'string' || id.length > LONGUEUR_MAX_ID_DEPOT || !ID_DEPOT_RE.test(id)) {
+      throw new Error();
+    }
+    if (ids.has(id)) throw new Error();
+    ids.add(id);
+    const urlDepot = adresse(url);
+    const nomDepot = nomDepotDe(urlDepot);
+    if (noms.has(nomDepot)) throw new Error();
+    noms.add(nomDepot);
+    let prefixeDepot: string;
+    if (prefixe === undefined) {
+      prefixeDepot = '';
+    } else {
+      if (typeof prefixe !== 'string' || !PREFIXE_DEPOT_RE.test(prefixe)) throw new Error();
+      prefixeDepot = prefixe;
+    }
+    return { id, url: urlDepot.href, nomDepot, prefixe: prefixeDepot };
+  });
+}
+
+export async function lireConfiguration() {
+  const chemin = process.env.AID_CI_CONFIG ?? '/etc/aid-ci/config.json';
+  const entree: unknown = JSON.parse(await readFile(chemin, 'utf8'));
+  const champs = [
+    'depot',
+    'api',
+    'appId',
+    'installationId',
+    'cle',
+    'travail',
+    'resultats',
+    'depots',
+  ];
+  if (
+    !entree ||
+    typeof entree !== 'object' ||
+    Array.isArray(entree) ||
+    Object.keys(entree).some((champ) => champ !== 'essai' && !champs.includes(champ)) ||
+    !champs.filter((champ) => champ !== 'depots').every((champ) => Object.hasOwn(entree, champ))
+  ) {
+    throw new Error();
+  }
+
+  const {
+    depot,
+    api,
+    appId,
+    installationId,
+    cle,
+    travail,
+    resultats,
+    essai,
+    depots: brutDepots,
+  } = entree as Record<string, unknown>;
+  if (essai !== undefined && typeof essai !== 'boolean') throw new Error();
+  const urlDepot = adresse(depot);
+  const nomDepot = nomDepotDe(urlDepot);
 
   return {
     depot: urlDepot.href,
@@ -61,5 +117,6 @@ export async function lireConfiguration() {
     travail: cheminAbsolu(travail),
     resultats: cheminAbsolu(resultats),
     essai,
+    depots: depots(brutDepots, nomDepot),
   };
 }

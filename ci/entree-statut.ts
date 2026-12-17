@@ -18,7 +18,16 @@ async function principal(): Promise<void> {
   try {
     const { depot, nomDepot, travail, resultats, api, appId, installationId, cle, essai } = config;
     const boucles = [
-      superviser({ depot, travail, resultats, chemin: CHEMIN_OUTILS }, controleur.signal),
+      superviser(
+        {
+          depot,
+          travail,
+          resultats,
+          chemin: CHEMIN_OUTILS,
+          depots: config.depots.map(({ id, url, prefixe }) => ({ id, url, prefixe })),
+        },
+        controleur.signal,
+      ),
       publieur(
         { depot: nomDepot, api, appId, installationId, cle, resultats, essai },
         controleur.signal,

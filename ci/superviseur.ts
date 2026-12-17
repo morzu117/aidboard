@@ -1,18 +1,66 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, readdir, rename, rm, statfs } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { tetesAJuger } from './decouverte.js';
+import { tetesDepot } from './decouverte.js';
 import { placeSuffisante } from './disque.js';
-import { decider, etatInitial, reporter, terminer } from './file.js';
+import { decider, etatInitial } from './file.js';
+import {
+  decider as deciderCommun,
+  etatInitial as etatInitialCommun,
+  reporter,
+  restreindre,
+  terminer,
+  type Candidat,
+} from './file-commune.js';
 import { nomInstance, nomUnite, SHA_RE } from './instance.js';
+import { nomInstanceDepot, nomUniteDepot } from './instance.js';
 import { JOBS, type CleJob } from './jobs.js';
 import { finJournal } from './journal.js';
+import { lireDeclaration } from './lecture-declaration.js';
 import { JOUR_MS, purger } from './purge.js';
 import { validerResultat, type Resultat } from './resultat.js';
+import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
 import { INVOCATION_RE, verdictUnite } from './verdict.js';
+
+/** Un dépôt inscrit (DM157) : son identifiant court, son URL et le préfixe de ses branches. */
+interface DepotInscrit {
+  readonly id: string;
+  readonly url: string;
+  readonly prefixe?: string;
+}
+
+/** Une tête de dépôt inscrit à juger, avec les jobs de la déclaration lue sur main. */
+export interface TeteDepot {
+  readonly depot: string;
+  readonly tete: string;
+  readonly main: string;
+  readonly empreinte: string;
+  readonly jobs: readonly { readonly nom: string; readonly delaiMinutes: number }[];
+}
+
+type ConclusionBilanDepot = 'success' | 'failure' | 'action_required';
+
+/** Le bilan d'une tête de dépôt inscrit : c'est lui que publiera le 77.4.4. */
+interface BilanDepot {
+  readonly schema: 'aid-ci-bilan-depot/1';
+  readonly depot: string;
+  readonly tete: string;
+  readonly main: string;
+  readonly empreinte: string;
+  readonly jobs: readonly string[];
+  readonly conclusion: ConclusionBilanDepot;
+}
+
+const PREFIXE_DEPOT_DEFAUT = '';
+const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 50;
+const AVERTISSEMENT_DECLARATION = 'Déclaration de CI absente ou invalide sur main du dépôt';
+const AVERTISSEMENT_PLAFOND = 'Branches au-delà du plafond ignorées pour le dépôt';
 
 interface ConfigSuperviseur {
   depot: string;
@@ -26,17 +74,26 @@ interface ConfigSuperviseur {
   sondageMs?: number;
   margeDelaiMs?: number;
   maintenant?: () => number;
+  depots?: readonly DepotInscrit[];
+  travailDeclarations?: string;
+  maxBranchesParDepot?: number;
 }
 
 export { purger } from './purge.js';
 
 type Bilan = Pick<Resultat, 'conclusion' | 'raison'>;
 type Etat = ReturnType<typeof etatInitial>;
+type EtatCommun = ReturnType<typeof etatInitialCommun>;
 
 export const RAISON_PLACE_DISQUE = 'Place disque insuffisante';
 
 export function attendPlace(resultat: Bilan): boolean {
   return resultat.conclusion === 'action_required' && resultat.raison === RAISON_PLACE_DISQUE;
+}
+
+/** Une annulation n'est pas une terminaison : la clé reste à juger si la branche y revient. */
+function estAnnule(resultat: Bilan): boolean {
+  return resultat.conclusion === 'cancelled';
 }
 
 const executer = promisify(execFile);
@@ -114,14 +171,26 @@ async function journalInvocation(config: ConfigSuperviseur, invocation: string):
   return finJournal(sortie);
 }
 
-export async function jugerJob(
-  sha: string,
-  cle: CleJob,
+/** Ce que l'exécution d'une unité de job rend, avant l'écriture du résultat propre au dépôt. */
+interface ExecutionUnite {
+  readonly bilan: Bilan;
+  readonly invocation: string | null;
+  readonly journal: string;
+  readonly arretEnEchec: boolean;
+  readonly debut: string;
+  readonly fin: string;
+}
+
+/**
+ * La mécanique systemd commune à aidboard et aux dépôts inscrits : arrêt de l'ancienne unité,
+ * lecture de l'InvocationID, démarrage, observation jusqu'à la fin ou au délai, journal, arrêt.
+ */
+async function executerUnite(
+  unite: string,
+  delaiMinutes: number,
   config: ConfigSuperviseur,
   signal?: AbortSignal,
-): Promise<Resultat> {
-  const unite = nomUnite(nomInstance(sha, cle));
-  const job = JOBS.find((candidat) => candidat.cle === cle)!;
+): Promise<ExecutionUnite> {
   const maintenant = config.maintenant ?? Date.now;
   const debut = maintenant();
   const systeme = (verbe: 'show' | 'start' | 'stop', options: string[] = []) =>
@@ -159,7 +228,7 @@ export async function jugerJob(
     const avant = (await lire('InvocationID')).InvocationID;
     if (signal?.aborted) return { conclusion: 'cancelled', raison: 'Jugement annulé' };
     phase = 'démarrage de l’unité';
-    const limite = maintenant() + job.delaiMinutes * 60_000 + (config.margeDelaiMs ?? 30 * 60_000);
+    const limite = maintenant() + delaiMinutes * 60_000 + (config.margeDelaiMs ?? 30 * 60_000);
     demarrageDemande = true;
     await systeme('start');
     demarre = true;
@@ -219,14 +288,38 @@ export async function jugerJob(
       raison: 'Arrêt de l’unité en échec',
     };
   }
+  return {
+    bilan,
+    invocation,
+    journal,
+    arretEnEchec,
+    debut: new Date(debut).toISOString(),
+    fin: new Date(Math.max(debut, maintenant())).toISOString(),
+  };
+}
+
+export async function jugerJob(
+  sha: string,
+  cle: CleJob,
+  config: ConfigSuperviseur,
+  signal?: AbortSignal,
+): Promise<Resultat> {
+  const job = JOBS.find((candidat) => candidat.cle === cle)!;
+  const execution = await executerUnite(
+    nomUnite(nomInstance(sha, cle)),
+    job.delaiMinutes,
+    config,
+    signal,
+  );
+  const { bilan, invocation, journal, arretEnEchec, debut, fin } = execution;
   const resultat = await ecrireResultat(config, {
     schema: 'aid-ci-resultat/1',
     sha,
     cle,
     nomCheck: job.nomCheck,
     ...bilan,
-    debut: new Date(debut).toISOString(),
-    fin: new Date(Math.max(debut, maintenant())).toISOString(),
+    debut,
+    fin,
     invocation,
     journal,
   });
@@ -270,6 +363,181 @@ export async function jugerTete(
   return resultats;
 }
 
+function dossierTeteDepot(config: ConfigSuperviseur, depot: string, tete: string): string {
+  return join(config.resultats, 'depots', depot, tete);
+}
+
+function dossierEmpreinteDepot(config: ConfigSuperviseur, tete: TeteDepot): string {
+  return join(dossierTeteDepot(config, tete.depot, tete.tete), tete.empreinte);
+}
+
+/** Écrit un JSON en mode 600 dans un dossier en 700, par fichier temporaire puis renommage. */
+async function ecrireAtomique(dossier: string, nom: string, contenu: unknown): Promise<void> {
+  await mkdir(dossier, { recursive: true, mode: 0o700 });
+  const temporaire = join(dossier, `.${randomUUID()}.json`);
+  const fichier = await open(temporaire, 'wx', 0o600);
+  try {
+    try {
+      await fichier.writeFile(JSON.stringify(contenu) + '\n');
+    } finally {
+      await fichier.close();
+    }
+    await rename(temporaire, join(dossier, nom));
+  } catch (erreur) {
+    await rm(temporaire, { force: true });
+    throw erreur;
+  }
+}
+
+async function ecrireResultatDepot(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+  entree: ResultatDepot,
+): Promise<ResultatDepot> {
+  const resultat = validerResultatDepot(entree);
+  if (!resultat) throw new Error('Résultat de CI invalide');
+  await ecrireAtomique(dossierEmpreinteDepot(config, tete), `${resultat.job}.json`, resultat);
+  return resultat;
+}
+
+/** Un résultat définitif n'est ni annulé ni en attente de place disque : il n'est pas rejugé. */
+function resultatDepotDefinitif(resultat: ResultatDepot): boolean {
+  return resultat.conclusion !== 'cancelled' && !attendPlace(resultat);
+}
+
+async function lireResultatDepotDefinitif(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+  job: string,
+): Promise<ResultatDepot | null> {
+  try {
+    const fichier = join(dossierEmpreinteDepot(config, tete), `${job}.json`);
+    const resultat = validerResultatDepot(JSON.parse(await readFile(fichier, 'utf8')));
+    if (
+      resultat?.depot === tete.depot &&
+      resultat.tete === tete.tete &&
+      resultat.empreinte === tete.empreinte &&
+      resultat.job === job &&
+      resultatDepotDefinitif(resultat)
+    ) {
+      return resultat;
+    }
+  } catch {
+    // Un résultat absent ou illisible doit être rejugé.
+  }
+  return null;
+}
+
+function conclusionBilan(resultats: readonly ResultatDepot[]): ConclusionBilanDepot {
+  if (resultats.some(({ conclusion }) => conclusion === 'failure')) return 'failure';
+  if (resultats.some(({ conclusion }) => conclusion === 'action_required'))
+    return 'action_required';
+  return 'success';
+}
+
+function estConclusionBilan(valeur: unknown): valeur is ConclusionBilanDepot {
+  return valeur === 'success' || valeur === 'failure' || valeur === 'action_required';
+}
+
+const CHAMPS_BILAN = [
+  'schema',
+  'depot',
+  'tete',
+  'main',
+  'empreinte',
+  'jobs',
+  'conclusion',
+] as const satisfies readonly (keyof BilanDepot)[];
+
+function validerBilanDepot(entree: unknown): BilanDepot | null {
+  if (!entree || typeof entree !== 'object' || Array.isArray(entree)) return null;
+  if (
+    Reflect.ownKeys(entree).length !== CHAMPS_BILAN.length ||
+    !CHAMPS_BILAN.every((champ) => Object.hasOwn(entree, champ))
+  )
+    return null;
+  const { schema, depot, tete, main, empreinte, jobs, conclusion } = entree as Record<
+    string,
+    unknown
+  >;
+  if (
+    schema !== 'aid-ci-bilan-depot/1' ||
+    typeof depot !== 'string' ||
+    typeof tete !== 'string' ||
+    !SHA_RE.test(tete) ||
+    typeof main !== 'string' ||
+    !SHA_RE.test(main) ||
+    typeof empreinte !== 'string' ||
+    !SHA_RE.test(empreinte) ||
+    !Array.isArray(jobs) ||
+    jobs.length === 0 ||
+    !jobs.every((job) => typeof job === 'string') ||
+    !estConclusionBilan(conclusion)
+  )
+    return null;
+  return { schema, depot, tete, main, empreinte, jobs: jobs as string[], conclusion };
+}
+
+/**
+ * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
+ * puis le bilan de tête dès que tous les résultats sont définitifs.
+ */
+export async function jugerTeteDepot(
+  tete: TeteDepot,
+  config: ConfigSuperviseur,
+  signal?: AbortSignal,
+): Promise<ResultatDepot[]> {
+  const resultats: ResultatDepot[] = [];
+  for (const job of tete.jobs) {
+    const stocke = await lireResultatDepotDefinitif(config, tete, job.nom);
+    if (stocke) {
+      resultats.push(stocke);
+      continue;
+    }
+    const execution = await executerUnite(
+      nomUniteDepot(
+        nomInstanceDepot({ depot: tete.depot, tete: tete.tete, main: tete.main, job: job.nom }),
+      ),
+      job.delaiMinutes,
+      config,
+      signal,
+    );
+    const { bilan, invocation, journal, arretEnEchec, debut, fin } = execution;
+    const resultat = await ecrireResultatDepot(config, tete, {
+      schema: 'aid-ci-resultat-depot/1',
+      depot: tete.depot,
+      tete: tete.tete,
+      main: tete.main,
+      empreinte: tete.empreinte,
+      job: job.nom,
+      ...bilan,
+      debut,
+      fin,
+      invocation,
+      journal,
+    });
+    // Empêche le prochain démarrage si l’arrêt du job reste incertain.
+    if (arretEnEchec) throw new Error(bilan.raison);
+    resultats.push(resultat);
+  }
+  if (resultats.length === tete.jobs.length && resultats.every(resultatDepotDefinitif)) {
+    const bilan: BilanDepot = {
+      schema: 'aid-ci-bilan-depot/1',
+      depot: tete.depot,
+      tete: tete.tete,
+      main: tete.main,
+      empreinte: tete.empreinte,
+      jobs: resultats.map(({ job }) => job),
+      conclusion: conclusionBilan(resultats),
+    };
+    // Même discipline que `ecrireResultat` : un bilan invalide ne s'écrit pas, il échoue fort.
+    const valide = validerBilanDepot(bilan);
+    if (!valide) throw new Error('Bilan de CI invalide');
+    await ecrireAtomique(dossierEmpreinteDepot(config, tete), 'bilan.json', valide);
+  }
+  return resultats;
+}
+
 export async function tour(
   etat: Etat,
   config: ConfigSuperviseur,
@@ -292,7 +560,244 @@ export async function tour(
   return decider(etat, tetes, (config.maintenant ?? Date.now)());
 }
 
-async function reprendre(config: ConfigSuperviseur): Promise<Etat> {
+/** La lecture de déclaration retenue pour un dépôt, valable tant que le SHA de main vu ne change pas. */
+interface CacheDeclaration {
+  readonly mainVu: string;
+  readonly jobs: readonly { readonly nom: string; readonly delaiMinutes: number }[] | null;
+  readonly main: string;
+  readonly empreinte: string;
+}
+
+/**
+ * Les derniers candidats connus d'une voie de découverte (aidboard ou un dépôt inscrit). Une panne
+ * de découverte les reprend tels quels pour le tour : la voie garde ses fils au lieu de
+ * disparaître, et le jugement actif n'est pas annulé.
+ */
+interface VoieMemorisee {
+  readonly candidats: readonly Candidat[];
+  readonly tetes: ReadonlyMap<string, TeteDepot>;
+  /** Vrai si le plafond de branches tronquait déjà au dernier tour découvert sans panne. */
+  readonly tronquee: boolean;
+}
+
+const VOIE_AIDBOARD = 'aidboard';
+const VOIE_VIDE: VoieMemorisee = { candidats: [], tetes: new Map(), tronquee: false };
+
+/** Reprend les derniers candidats connus d'une voie dont la découverte est en panne ce tour. */
+function reprendreVoie(
+  derniers: ReadonlyMap<string, VoieMemorisee>,
+  voie: string,
+  candidats: Candidat[],
+  tetes: Map<string, TeteDepot>,
+): void {
+  const memoire = derniers.get(voie);
+  // Une voie jamais découverte n'apporte rien.
+  if (!memoire) return;
+  candidats.push(...memoire.candidats);
+  for (const [cle, tete] of memoire.tetes) tetes.set(cle, tete);
+}
+
+interface TourCommun {
+  readonly etat: EtatCommun;
+  readonly actions: readonly (Candidat & { readonly type: 'annuler' | 'juger' })[];
+  /** Les têtes de dépôt inscrit à juger, par clé de file. */
+  readonly tetes: ReadonlyMap<string, TeteDepot>;
+  /** Les clés candidates de ce tour, toutes voies confondues. */
+  readonly cles: ReadonlySet<string>;
+  /** Les têtes courantes d'aidboard, ou `null` si sa découverte a échoué ce tour. */
+  readonly tetesAidboard: ReadonlySet<string> | null;
+  /** Les têtes courantes de chaque dépôt inscrit découvert sans panne ce tour. */
+  readonly tetesParDepot: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/**
+ * Un tour de la file commune (DM153) : les têtes de PR d'aidboard et les branches au préfixe de
+ * chaque dépôt inscrit. Une panne git saute la voie concernée sans bloquer les autres.
+ */
+async function tourCommun(
+  etat: EtatCommun,
+  config: ConfigSuperviseur,
+  cache: Map<string, CacheDeclaration>,
+  derniers: Map<string, VoieMemorisee>,
+  signal?: AbortSignal,
+): Promise<TourCommun> {
+  const candidats: Candidat[] = [];
+  const tetes = new Map<string, TeteDepot>();
+  const tetesParDepot = new Map<string, ReadonlySet<string>>();
+
+  let tetesAidboard: ReadonlySet<string> | null = null;
+  try {
+    const sortie = await outil(
+      config,
+      'git',
+      ['ls-remote', '--', config.depot, 'refs/pull/*/head', 'refs/heads/*'],
+      signal,
+    );
+    const decouvertes = tetesAJuger(sortie);
+    tetesAidboard = new Set(decouvertes.map(({ sha }) => sha));
+    const siens = decouvertes.map(({ pr, sha }) => ({ fil: `aidboard#${pr}`, cle: sha }));
+    candidats.push(...siens);
+    derniers.set(VOIE_AIDBOARD, { candidats: siens, tetes: new Map(), tronquee: false });
+  } catch {
+    // Une panne de la découverte d'aidboard ne bloque pas les dépôts inscrits, et ne lui fait pas
+    // perdre ses fils : elle reprend ses derniers candidats connus pour ce tour.
+    reprendreVoie(derniers, VOIE_AIDBOARD, candidats, tetes);
+  }
+
+  for (const depot of config.depots ?? []) {
+    if (signal?.aborted) break;
+    const prefixe = depot.prefixe ?? PREFIXE_DEPOT_DEFAUT;
+    const voie = `depot:${depot.id}`;
+    let decouverte;
+    try {
+      const sortie = await outil(
+        config,
+        'git',
+        ['ls-remote', '--', depot.url, 'refs/heads/main', `refs/heads/${prefixe}*`],
+        signal,
+      );
+      decouverte = tetesDepot(sortie, prefixe);
+    } catch {
+      // Panne de découverte : la voie garde ses derniers candidats connus, et n'est pas purgée
+      // ce tour-ci faute de connaître ses têtes courantes.
+      reprendreVoie(derniers, voie, candidats, tetes);
+      continue;
+    }
+    const { main: mainVu, branches } = decouverte;
+    if (!mainVu) {
+      // Lecture réussie : sans main, il n'y a plus de déclaration, donc plus de candidat.
+      derniers.set(voie, VOIE_VIDE);
+      continue;
+    }
+
+    let lecture = cache.get(depot.id);
+    if (lecture?.mainVu !== mainVu) {
+      let resultat;
+      try {
+        resultat = await lireDeclaration(
+          {
+            depot: depot.url,
+            chemin: config.chemin,
+            travail: config.travailDeclarations ?? tmpdir(),
+          },
+          signal,
+        );
+      } catch {
+        // Panne de lecture : la voie garde ses derniers candidats connus, sans rien retenir
+        // en cache, et sans purge faute d'une vue sûre de ses têtes.
+        reprendreVoie(derniers, voie, candidats, tetes);
+        continue;
+      }
+      lecture =
+        resultat.etat === 'valide'
+          ? {
+              mainVu,
+              jobs: resultat.declaration.jobs.map(({ nom, delaiMinutes }) => ({
+                nom,
+                delaiMinutes,
+              })),
+              main: resultat.main,
+              empreinte: resultat.empreinte,
+            }
+          : { mainVu, jobs: null, main: resultat.main, empreinte: '' };
+      // Le SHA vraiment lu peut différer de celui vu par `ls-remote` (merge entre les deux) :
+      // n'indexer la lecture que si les deux coïncident, sinon relire au tour suivant.
+      if (resultat.main === mainVu) cache.set(depot.id, lecture);
+      // Un seul avertissement par SHA de main, et jamais le contenu du fichier lu.
+      if (!lecture.jobs) console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.id}`);
+    }
+    // La découverte de ce dépôt a abouti : sa purge peut avoir lieu, quoi qu'il arrive ailleurs.
+    tetesParDepot.set(depot.id, new Set(branches.map(({ sha }) => sha)));
+    if (!lecture.jobs) {
+      derniers.set(voie, VOIE_VIDE);
+      continue;
+    }
+
+    const plafond = config.maxBranchesParDepot ?? MAX_BRANCHES_PAR_DEPOT_DEFAUT;
+    const ignorees = Math.max(0, branches.length - plafond);
+    // Un seul avertissement par dépôt tant que le dépassement dure, et jamais un nom de branche.
+    if (ignorees > 0 && !derniers.get(voie)?.tronquee)
+      console.warn(`${AVERTISSEMENT_PLAFOND} ${depot.id} : ${ignorees}`);
+    const siens: Candidat[] = [];
+    const siennes = new Map<string, TeteDepot>();
+    for (const { branche, sha } of branches.slice(0, plafond)) {
+      const cle = `${depot.id}:${sha}:${lecture.empreinte}`;
+      siens.push({ fil: `${depot.id}:${branche}`, cle });
+      siennes.set(cle, {
+        depot: depot.id,
+        tete: sha,
+        main: lecture.main,
+        empreinte: lecture.empreinte,
+        jobs: lecture.jobs,
+      });
+    }
+    candidats.push(...siens);
+    for (const [cle, tete] of siennes) tetes.set(cle, tete);
+    derniers.set(voie, { candidats: siens, tetes: siennes, tronquee: ignorees > 0 });
+  }
+
+  const decision = deciderCommun(etat, candidats, (config.maintenant ?? Date.now)());
+  const cles = new Set(candidats.map(({ cle }) => cle));
+  return { ...decision, tetes, cles, tetesAidboard, tetesParDepot };
+}
+
+/** Vrai si le dossier ne contient que des fichiers, tous antérieurs à la limite. */
+async function dossierDepotPurgeable(dossier: string, limite: number): Promise<boolean> {
+  let vu = false;
+  for (const entree of await readdir(dossier, { withFileTypes: true, recursive: true })) {
+    if (entree.isDirectory()) continue;
+    if (!entree.isFile()) return false;
+    vu = true;
+    if ((await lstat(join(entree.parentPath, entree.name))).mtimeMs >= limite) return false;
+  }
+  // Un dossier sans fichier se juge sur son propre âge, sinon il ne partirait jamais.
+  if (!vu) return (await lstat(dossier)).mtimeMs < limite;
+  return vu;
+}
+
+/** Décompose une clé de file de dépôt inscrit, `<id>:<tête>:<empreinte>` ; `null` pour aidboard. */
+function decomposerCleDepot(cle: string): { depot: string; tete: string } | null {
+  const morceaux = cle.split(':');
+  if (morceaux.length !== 3) return null;
+  const [depot, tete, empreinte] = morceaux as [string, string, string];
+  if (!SHA_RE.test(tete) || !SHA_RE.test(empreinte)) return null;
+  return { depot, tete };
+}
+
+/**
+ * Purge des résultats des dépôts inscrits (D77.4-t) : une tête qui n'est plus courante et dont
+ * tous les fichiers ont plus de 30 jours. Les têtes actives sont conservées.
+ */
+async function purgerDepots(
+  config: ConfigSuperviseur,
+  tetesParDepot: ReadonlyMap<string, ReadonlySet<string>>,
+  maintenant: number,
+  cleActive?: string,
+  jours = 30,
+): Promise<void> {
+  const limite = maintenant - jours * JOUR_MS;
+  if (!Number.isFinite(limite) || jours < 0) throw new Error('Durée de rétention invalide');
+  // La tête en cours de jugement est protégée, comme `avant.active` l'est pour aidboard.
+  const active = cleActive ? decomposerCleDepot(cleActive) : null;
+  for (const [id, tetesActuelles] of tetesParDepot) {
+    const racine = join(config.resultats, 'depots', id);
+    let entrees;
+    try {
+      entrees = await readdir(racine, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entree of entrees) {
+      const tete = entree.name;
+      if (!entree.isDirectory() || !SHA_RE.test(tete) || tetesActuelles.has(tete)) continue;
+      if (active?.depot === id && active.tete === tete) continue;
+      const dossier = join(racine, tete);
+      if (await dossierDepotPurgeable(dossier, limite)) await rm(dossier, { recursive: true });
+    }
+  }
+}
+
+async function reprendre(config: ConfigSuperviseur): Promise<EtatCommun> {
   await mkdir(config.resultats, { recursive: true, mode: 0o700 });
   const terminees = new Set<string>();
   for (const entree of await readdir(config.resultats, { withFileTypes: true })) {
@@ -303,7 +808,9 @@ async function reprendre(config: ConfigSuperviseur): Promise<Etat> {
     );
     if (complets.every(Boolean)) terminees.add(sha);
   }
-  return { ...etatInitial(), terminees };
+  // Aucune clé de dépôt n'est terminée d'office (D77.4-x) : chaque tête courante est jugée de
+  // nouveau, et `jugerTeteDepot` réutilise ses résultats définitifs sans relancer d'unité.
+  return { ...etatInitialCommun(), terminees };
 }
 
 export async function superviser(config: ConfigSuperviseur, signal: AbortSignal): Promise<void> {
@@ -314,21 +821,44 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
   const arret = new AbortController();
   const signalBoucle = AbortSignal.any([signal, arret.signal]);
   let echec: { erreur: unknown } | undefined;
+  const cacheDeclarations = new Map<string, CacheDeclaration>();
+  const derniersCandidats = new Map<string, VoieMemorisee>();
+  const prochainePurgeDepot = new Map<string, number>();
   try {
     while (!signalBoucle.aborted) {
       const avant = etat;
-      const decision = await tour(avant, config, signalBoucle, async (tetes) => {
-        const date = maintenant();
-        if (date < prochainePurge) return;
+      const decision = await tourCommun(
+        avant,
+        config,
+        cacheDeclarations,
+        derniersCandidats,
+        signalBoucle,
+      );
+      // Chaque voie purge à son propre rythme, selon la seule réussite de SA découverte.
+      const date = maintenant();
+      if (decision.tetesAidboard && date >= prochainePurge) {
         prochainePurge = date + JOUR_MS;
-        const aConserver = new Set(tetes);
-        if (avant.active) aConserver.add(avant.active.sha);
+        const aConserver = new Set(decision.tetesAidboard);
+        if (avant.active && SHA_RE.test(avant.active.cle)) aConserver.add(avant.active.cle);
         try {
           await purger(config.resultats, aConserver, date);
         } catch {
           console.warn('Purge des résultats de CI en échec');
         }
-      });
+      }
+      const depotsAPurger = new Map<string, ReadonlySet<string>>();
+      for (const [id, tetesActuelles] of decision.tetesParDepot) {
+        if (date < (prochainePurgeDepot.get(id) ?? -Infinity)) continue;
+        prochainePurgeDepot.set(id, date + JOUR_MS);
+        depotsAPurger.set(id, tetesActuelles);
+      }
+      if (depotsAPurger.size > 0) {
+        try {
+          await purgerDepots(config, depotsAPurger, date, avant.active?.cle);
+        } catch {
+          console.warn('Purge des résultats de CI en échec');
+        }
+      }
       if (signalBoucle.aborted) break;
       if (etat === avant) {
         for (const action of decision.actions) {
@@ -338,24 +868,31 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
           }
         }
         if (signalBoucle.aborted) break;
-        const { terminees, aReessayerApres } = etat;
+        // La mémoire du tour ne garde que les clés encore candidates, plus celle en jugement.
+        const clesDuTour = new Set(decision.cles);
+        if (avant.active) clesDuTour.add(avant.active.cle);
+        const { terminees, aReessayerApres } = restreindre(etat, clesDuTour);
         etat = { ...decision.etat, terminees, aReessayerApres };
         for (const action of decision.actions) {
           if (action.type !== 'juger') continue;
           const controleur = new AbortController();
-          const fin = jugerTete(
-            action.sha,
-            config,
-            AbortSignal.any([signalBoucle, controleur.signal]),
-          )
-            .then((resultats) => {
+          const signalJugement = AbortSignal.any([signalBoucle, controleur.signal]);
+          const teteDepot = decision.tetes.get(action.cle);
+          const juge = teteDepot
+            ? jugerTeteDepot(teteDepot, config, signalJugement)
+            : jugerTete(action.cle, config, signalJugement);
+          const fin = juge
+            .then((resultats: readonly Bilan[]) => {
+              // Annulée par un nouveau push : l'actif est libéré par le tour, mais la clé n'est
+              // pas terminée — la branche qui y revient doit être jugée.
+              if (resultats.some(estAnnule)) return;
               etat = resultats.some(attendPlace)
                 ? reporter(
                     etat,
-                    action.sha,
+                    action.cle,
                     maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
                   )
-                : terminer(etat, action.sha);
+                : terminer(etat, action.cle);
             })
             .catch((erreur: unknown) => {
               echec = { erreur };
