@@ -1491,6 +1491,165 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     );
     expect(lint).toMatchObject({ main: vue.mainInitial, journal: 'lint déjà jugé' });
   }, 20_000);
+
+  // M3.3 : un jugement satisfait par des résultats déjà stockés se termine en quelques
+  // millisecondes ; une file de plusieurs têtes complètes se vide donc en tours rapprochés,
+  // sans attendre `intervalleMs` entre chacune, et sans démarrer la moindre unité.
+  it('M3.3 : écrit les bilans de plusieurs têtes déjà jugées en bien moins d’un intervalle, sans démarrer d’unité', async () => {
+    const id = 'depot-rattrapage';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'seul', image: 'node22', etapes: ['echo seul'], delaiMinutes: 1 }],
+    });
+    const empreinte = await empreinteDeclaration(depot);
+    const shas: string[] = [];
+    for (const branche of ['aid/un', 'aid/deux', 'aid/trois']) {
+      const sha = await creerBranche(depot, branche);
+      shas.push(sha);
+      const dossier = dossierEmpreinte(config, id, sha, empreinte);
+      await mkdir(dossier, { recursive: true, mode: 0o700 });
+      const resultat: ResultatDepot = {
+        schema: 'aid-ci-resultat-depot/1',
+        depot: id,
+        tete: sha,
+        main: depot.shaMain,
+        empreinte,
+        job: 'seul',
+        conclusion: 'success',
+        raison: 'Sortie 0',
+        debut: new Date().toISOString(),
+        fin: new Date().toISOString(),
+        invocation: invocationAvant,
+        journal: 'déjà jugé',
+      };
+      await writeFile(join(dossier, 'seul.json'), JSON.stringify(resultat), { mode: 0o600 });
+    }
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.intervalleMs = 60_000;
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        for (const sha of shas) {
+          expect(await existe(cheminBilan(config, id, sha, empreinte))).toBe(true);
+        }
+      }, 5000);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+    expect(demarrages(await appels(outils))).toHaveLength(0);
+  }, 10_000);
+
+  // M3.3 : une nouvelle tête apparue pendant un jugement en cours est jugée dès la fin de celui-ci,
+  // sans attendre `intervalleMs` (choisi long pour que l’attente, si elle avait lieu, soit visible).
+  it('M3.3 : juge une tête apparue pendant un jugement dès la fin de celui-ci, sans attendre intervalleMs', async () => {
+    const id = 'depot-reveil';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'long', image: 'node22', etapes: ['echo long'], delaiMinutes: 1 }],
+    });
+    const shaUn = await creerBranche(depot, 'aid/premiere');
+    const uniteUn = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: shaUn, main: depot.shaMain, job: 'long' }),
+    );
+    await scenariser(outils, {
+      unites: { [uniteUn]: [enCours, enCours, enCours, enCours, enCours, succes] },
+    });
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.intervalleMs = 60_000;
+    config.sondageMs = 80;
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    let uniteDeux = '';
+    try {
+      await attendreCondition(async () => {
+        expect(demarrages(await appels(outils)).some(({ unite }) => unite === uniteUn)).toBe(true);
+      }, 8000);
+
+      const shaDeux = await creerBranche(depot, 'aid/seconde');
+      uniteDeux = nomUniteDepot(
+        nomInstanceDepot({ depot: id, tete: shaDeux, main: depot.shaMain, job: 'long' }),
+      );
+
+      await attendreCondition(async () => {
+        expect(demarrages(await appels(outils)).some(({ unite }) => unite === uniteDeux)).toBe(
+          true,
+        );
+      }, 10_000);
+    } finally {
+      controleur.abort();
+      await boucle;
+    }
+
+    const liste = await appels(outils);
+    const arretFinalUn = [...liste]
+      .reverse()
+      .find(({ verbe, unite }) => verbe === 'stop' && unite === uniteUn);
+    const demarrageDeux = demarrages(liste).find(({ unite }) => unite === uniteDeux);
+    expect(arretFinalUn).toBeDefined();
+    expect(demarrageDeux).toBeDefined();
+    expect(demarrageDeux!.instant - arretFinalUn!.instant).toBeLessThan(8000);
+    verifierSequentiel(liste);
+  }, 20_000);
+
+  // Alarme du lab : une tête candidate qui attend (une autre tête de la file étant active)
+  // au-delà de `config.alarmeAttenteMs` déclenche un avertissement, une seule fois par clé même
+  // sur plusieurs tours, et sans jamais recopier le contenu du dépôt dans le message.
+  it('avertit une fois par clé quand une tête candidate attend au-delà du seuil d’alarme, sans contenu du dépôt', async () => {
+    const marqueur = 'MARQUEUR-SECRET-ATTENTE-7C2D-NE-DOIT-JAMAIS-APPARAITRE';
+    const id = 'depot-alarme';
+    const depot = await creerDepot(racine, id, {
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'long', image: 'node22', etapes: [`echo ${marqueur}`], delaiMinutes: 1 }],
+    });
+    const shaActive = await creerBranche(depot, 'aid/active');
+    await creerBranche(depot, 'aid/attend');
+    const empreinte = await empreinteDeclaration(depot);
+    const uniteActive = nomUniteDepot(
+      nomInstanceDepot({ depot: id, tete: shaActive, main: depot.shaMain, job: 'long' }),
+    );
+    await scenariser(outils, {
+      unites: { [uniteActive]: [enCours, enCours, enCours, enCours, enCours, succes] },
+    });
+
+    config.depots = [{ id, url: depot.chemin, prefixe: 'aid/' }];
+    config.maxBranchesParDepot = 5;
+    config.intervalleMs = 50;
+    config.sondageMs = 80;
+    let horloge = Date.now();
+    config.maintenant = () => (horloge += 500);
+    const configAlarme = { ...config, alarmeAttenteMs: 1 };
+
+    const avertissements: string[] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => {
+      avertissements.push(args.map((arg) => String(arg)).join(' '));
+    };
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(configAlarme, controleur.signal);
+    try {
+      await attendreCondition(async () => {
+        expect(await existe(cheminBilan(config, id, shaActive, empreinte))).toBe(true);
+      }, 10_000);
+    } finally {
+      console.warn = original;
+      controleur.abort();
+      await boucle;
+    }
+
+    const fil = `${id}:aid/attend`;
+    const pertinents = avertissements.filter((ligne) => ligne.includes(fil));
+    expect(pertinents).toHaveLength(1);
+    expect(avertissements.some((ligne) => ligne.includes(marqueur))).toBe(false);
+  }, 20_000);
 });
 
 async function attendreCondition(
