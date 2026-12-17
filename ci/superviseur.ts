@@ -47,7 +47,7 @@ export interface TeteDepot {
 type ConclusionBilanDepot = 'success' | 'failure' | 'action_required';
 
 /** Le bilan d'une tête de dépôt inscrit : c'est lui que publiera le 77.4.4. */
-interface BilanDepot {
+export interface BilanDepot {
   readonly schema: 'aid-ci-bilan-depot/1';
   readonly depot: string;
   readonly tete: string;
@@ -431,7 +431,7 @@ async function lireResultatDepotDefinitif(
   return null;
 }
 
-function conclusionBilan(resultats: readonly ResultatDepot[]): ConclusionBilanDepot {
+export function conclusionBilan(resultats: readonly ResultatDepot[]): ConclusionBilanDepot {
   if (resultats.some(({ conclusion }) => conclusion === 'failure')) return 'failure';
   if (resultats.some(({ conclusion }) => conclusion === 'action_required'))
     return 'action_required';
@@ -452,7 +452,7 @@ const CHAMPS_BILAN = [
   'conclusion',
 ] as const satisfies readonly (keyof BilanDepot)[];
 
-function validerBilanDepot(entree: unknown): BilanDepot | null {
+export function validerBilanDepot(entree: unknown): BilanDepot | null {
   if (!entree || typeof entree !== 'object' || Array.isArray(entree)) return null;
   if (
     Reflect.ownKeys(entree).length !== CHAMPS_BILAN.length ||
