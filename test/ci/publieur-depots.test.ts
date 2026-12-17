@@ -1,0 +1,588 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { inspect } from 'node:util';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MASK } from '../../src/daemon/secrets.js';
+
+interface DepotInscrit {
+  id: string;
+  nomDepot: string;
+}
+
+interface Config {
+  api: string;
+  appId: number;
+  cle: string;
+  installationId: number;
+  resultats: string;
+  depots: DepotInscrit[];
+  intervalleMs?: number;
+  maintenant?: () => number;
+}
+
+interface PublieurDepots {
+  publierDepots(config: Config, signal?: AbortSignal): Promise<number>;
+  publieurDepots(config: Config, signal: AbortSignal): Promise<void>;
+}
+
+interface Requete {
+  methode: string | undefined;
+  chemin: string | undefined;
+  corps: unknown;
+  statut: number;
+  numeroJeton: number;
+  instant: number;
+}
+
+const idA = 'depot-a';
+const idB = 'depot-b';
+const nomDepotA = 'exemple/depot-a';
+const nomDepotB = 'exemple/depot-b';
+const teteA = 'a'.repeat(40);
+const mainA = 'b'.repeat(40);
+const empreinteA = 'c'.repeat(40);
+const jobNom = 'gate-24';
+const debut = Date.UTC(2026, 11, 7, 12);
+const heure = 3_600_000;
+const marge = 300_000;
+const delaiTest = 10_000;
+const delaiObservation = 3_000;
+const routeJeton = '/app/installations/23/access_tokens';
+const publieurModule = '../../ci/publieur-depots.js';
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+let api: PublieurDepots;
+let racine: string;
+let serveur: Server | undefined;
+let config: Config;
+let maintenant: number;
+let pem: string;
+let requetes: Requete[];
+let jetons: string[];
+let statutJetonParDepot: Map<string, number>;
+let refsExistants: Set<string>;
+let compteurBlob: number;
+let compteurTree: number;
+let compteurCommit: number;
+
+function cheminEmpreinte(id: string, tete: string, empreinte: string): string {
+  return join(config.resultats, 'depots', id, tete, empreinte);
+}
+
+async function ecrireBilan(id: string, tete: string, empreinte: string, bilan: object) {
+  const dossier = cheminEmpreinte(id, tete, empreinte);
+  await mkdir(dossier, { recursive: true, mode: 0o700 });
+  await writeFile(join(dossier, 'bilan.json'), JSON.stringify(bilan), { mode: 0o600 });
+}
+
+async function ecrireResultatJob(
+  id: string,
+  tete: string,
+  empreinte: string,
+  job: string,
+  resultat: object,
+) {
+  const dossier = cheminEmpreinte(id, tete, empreinte);
+  await mkdir(dossier, { recursive: true, mode: 0o700 });
+  await writeFile(join(dossier, `${job}.json`), JSON.stringify(resultat), { mode: 0o600 });
+}
+
+async function publierTeteValide(
+  options: {
+    id?: string;
+    tete?: string;
+    main?: string;
+    empreinte?: string;
+    finJob?: string;
+    jobConclusion?: 'success' | 'failure' | 'cancelled' | 'action_required';
+    bilanConclusion?: 'success' | 'failure' | 'action_required';
+    raison?: string;
+    journal?: string;
+    invocation?: string | null;
+  } = {},
+) {
+  const {
+    id = idA,
+    tete = teteA,
+    main = mainA,
+    empreinte = empreinteA,
+    finJob = iso(debut + 1_000),
+    jobConclusion = 'success',
+    bilanConclusion = 'success',
+    raison = 'Sortie 0',
+    journal = 'journal ok',
+    invocation = 'd'.repeat(32),
+  } = options;
+  await ecrireBilan(id, tete, empreinte, {
+    schema: 'aid-ci-bilan-depot/1',
+    depot: id,
+    tete,
+    main,
+    empreinte,
+    jobs: [jobNom],
+    conclusion: bilanConclusion,
+  });
+  await ecrireResultatJob(id, tete, empreinte, jobNom, {
+    schema: 'aid-ci-resultat-depot/1',
+    depot: id,
+    tete,
+    main,
+    empreinte,
+    job: jobNom,
+    conclusion: jobConclusion,
+    raison,
+    debut: iso(debut),
+    fin: finJob,
+    invocation,
+    journal,
+  });
+}
+
+function routeGit(nomDepot: string, suffixe: string): string {
+  return `/repos/${nomDepot}/${suffixe}`;
+}
+
+async function ouvrirServeur(port = 0): Promise<string> {
+  const instance = createServer((req, res) => {
+    const traiter = async () => {
+      let texte = '';
+      for await (const morceau of req) texte += String(morceau);
+      const autorisation = req.headers.authorization ?? '';
+      const jeton = autorisation.startsWith('Bearer ') ? autorisation.slice(7) : '';
+      const corps: unknown = texte ? JSON.parse(texte) : undefined;
+      const url = req.url ?? '';
+
+      let statut = 404;
+      let reponse: unknown = {};
+
+      let correspondance: RegExpMatchArray | null;
+      if (req.method === 'POST' && url === routeJeton) {
+        const depots = (corps as { repositories?: string[] }).repositories ?? [];
+        const cible = depots[0];
+        const override = cible ? statutJetonParDepot.get(cible) : undefined;
+        if (override && override !== 201) {
+          statut = override;
+          reponse = { message: `Détail interne sensible et confidentiel pour ${cible}` };
+        } else {
+          const nouveau = ['ghs', randomBytes(20).toString('hex')].join('_');
+          jetons.push(nouveau);
+          statut = 201;
+          reponse = { token: nouveau, expires_at: iso(maintenant + heure) };
+        }
+      } else if (
+        req.method === 'POST' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs$/))
+      ) {
+        if (jeton !== jetons.at(-1)) {
+          statut = 401;
+          reponse = { message: jeton };
+        } else {
+          statut = 201;
+          reponse = { sha: `blob-${++compteurBlob}` };
+        }
+      } else if (
+        req.method === 'POST' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/trees$/))
+      ) {
+        statut = 201;
+        reponse = { sha: `tree-${++compteurTree}` };
+      } else if (
+        req.method === 'POST' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/commits$/))
+      ) {
+        statut = 201;
+        reponse = { sha: `commit-${++compteurCommit}` };
+      } else if (
+        req.method === 'POST' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs$/))
+      ) {
+        const depotCible = correspondance[1]!;
+        const refDemande = (corps as { ref?: string }).ref ?? '';
+        const cle = `${depotCible}#${refDemande}`;
+        if (refsExistants.has(cle)) {
+          statut = 422;
+          reponse = { message: 'Reference already exists' };
+        } else {
+          refsExistants.add(cle);
+          statut = 201;
+          reponse = { ref: refDemande, object: { sha: (corps as { sha?: string }).sha } };
+        }
+      } else if (
+        req.method === 'PATCH' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs\/(aid-ci\/[0-9a-f]{40})$/))
+      ) {
+        statut = 200;
+        reponse = {
+          ref: `refs/${correspondance[2]}`,
+          object: { sha: (corps as { sha?: string }).sha },
+        };
+      }
+
+      requetes.push({
+        methode: req.method,
+        chemin: url,
+        corps,
+        statut,
+        numeroJeton: jetons.indexOf(jeton) + 1,
+        instant: performance.now(),
+      });
+      res.statusCode = statut;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(reponse));
+    };
+    void traiter().catch(() => {
+      res.statusCode = 400;
+      res.end('{}');
+    });
+  });
+  instance.requestTimeout = delaiObservation;
+  instance.headersTimeout = delaiObservation;
+  serveur = instance;
+  await new Promise<void>((resolve, reject) => {
+    instance.once('error', reject);
+    instance.listen(port, '127.0.0.1', resolve);
+  });
+  const adresse = instance.address();
+  if (!adresse || typeof adresse === 'string') throw new Error('Adresse de test absente');
+  return `http://127.0.0.1:${adresse.port}`;
+}
+
+async function fermerServeur() {
+  const instance = serveur;
+  serveur = undefined;
+  if (!instance?.listening) return;
+  await new Promise<void>((resolve, reject) => {
+    instance.close((erreur) => (erreur ? reject(erreur) : resolve()));
+    instance.closeAllConnections();
+  });
+}
+
+beforeAll(async () => {
+  api = await import(publieurModule);
+  const paire = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  pem = paire.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+}, delaiTest);
+
+beforeEach(async () => {
+  racine = await mkdtemp(join(tmpdir(), 'aid-ci-publieur-depots-'));
+  requetes = [];
+  jetons = [];
+  statutJetonParDepot = new Map();
+  refsExistants = new Set();
+  compteurBlob = 0;
+  compteurTree = 0;
+  compteurCommit = 0;
+  maintenant = debut;
+  const cle = join(racine, 'app.pem');
+  await writeFile(cle, pem, { mode: 0o600 });
+  config = {
+    api: await ouvrirServeur(),
+    appId: 17,
+    installationId: 23,
+    cle,
+    resultats: join(racine, 'resultats'),
+    depots: [
+      { id: idA, nomDepot: nomDepotA },
+      { id: idB, nomDepot: nomDepotB },
+    ],
+    intervalleMs: 50,
+    maintenant: () => maintenant,
+  };
+  await mkdir(config.resultats);
+}, delaiTest);
+
+afterEach(async () => {
+  try {
+    await fermerServeur();
+    if (racine) await rm(racine, { recursive: true, force: true });
+  } finally {
+    vi.restoreAllMocks();
+  }
+}, delaiTest);
+
+describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, () => {
+  it('crée la ref par blob, tree, commit sans parent, puis POST /git/refs', async () => {
+    await publierTeteValide();
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const git = requetes.filter(({ chemin }) => chemin?.startsWith(`/repos/${nomDepotA}/git/`));
+    expect(git.map(({ methode, chemin }) => [methode, chemin])).toEqual([
+      ['POST', routeGit(nomDepotA, 'git/blobs')],
+      ['POST', routeGit(nomDepotA, 'git/trees')],
+      ['POST', routeGit(nomDepotA, 'git/commits')],
+      ['POST', routeGit(nomDepotA, 'git/refs')],
+    ]);
+    const [blob, tree, commit, ref] = git;
+    assert(blob && tree && commit && ref, 'séquence Git Data incomplète');
+
+    expect(blob.corps).toMatchObject({ encoding: 'utf-8' });
+    const contenu = (blob.corps as { content: string }).content;
+    const verdictPublie = JSON.parse(contenu);
+    expect(verdictPublie).toMatchObject({
+      schema: 'aid-ci-verdict/1',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      conclusion: 'success',
+    });
+
+    expect(tree.corps).toEqual({
+      tree: [{ path: 'verdict.json', mode: '100644', type: 'blob', sha: 'blob-1' }],
+    });
+    expect(commit.corps).toEqual({
+      message: `aid-ci success ${teteA}`,
+      tree: 'tree-1',
+      parents: [],
+    });
+    expect(ref.corps).toEqual({ ref: `refs/aid-ci/${teteA}`, sha: 'commit-1' });
+  });
+
+  it('écrase la ref existante par un PATCH forcé sur un nouveau jugement de la même tête', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const nouvelleMain = 'f'.repeat(40);
+    const nouvelleEmpreinte = '1'.repeat(40);
+    await publierTeteValide({
+      main: nouvelleMain,
+      empreinte: nouvelleEmpreinte,
+      finJob: iso(debut + 5_000),
+    });
+    requetes.length = 0;
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const git = requetes.filter(({ chemin }) => chemin?.startsWith(`/repos/${nomDepotA}/git/`));
+    expect(git.map(({ methode, chemin, statut }) => [methode, chemin, statut])).toEqual([
+      ['POST', routeGit(nomDepotA, 'git/blobs'), 201],
+      ['POST', routeGit(nomDepotA, 'git/trees'), 201],
+      ['POST', routeGit(nomDepotA, 'git/commits'), 201],
+      ['POST', routeGit(nomDepotA, 'git/refs'), 422],
+      ['PATCH', routeGit(nomDepotA, `git/refs/aid-ci/${teteA}`), 200],
+    ]);
+    const patch = git.find(({ methode }) => methode === 'PATCH');
+    expect(patch?.corps).toMatchObject({ force: true });
+  });
+
+  it('ne republie pas un verdict identique au passage suivant', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+
+    requetes.length = 0;
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(requetes).toHaveLength(0);
+  });
+
+  it('republie quand le verdict change (nouvelle fin de job)', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+
+    await publierTeteValide({ finJob: iso(debut + 9_000) });
+    expect(await api.publierDepots(config)).toBe(1);
+  });
+
+  it('ne publie que le bilan le plus récent d’une tête (D77.4-z)', async () => {
+    const mainVieille = '3'.repeat(40);
+    const empreinteVieille = '2'.repeat(40);
+    await publierTeteValide({
+      main: mainVieille,
+      empreinte: empreinteVieille,
+      finJob: iso(debut + 1_000),
+    });
+    await publierTeteValide({ finJob: iso(debut + 5_000) });
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const refsCrees = requetes.filter(
+      ({ methode, chemin }) => methode === 'POST' && chemin === routeGit(nomDepotA, 'git/refs'),
+    );
+    expect(refsCrees).toHaveLength(1);
+
+    const blob = requetes.find(({ chemin }) => chemin === routeGit(nomDepotA, 'git/blobs'));
+    assert(blob, 'blob du verdict absent');
+    const verdictPublie = JSON.parse((blob.corps as { content: string }).content);
+    expect(verdictPublie.main).toBe(mainA);
+    expect(verdictPublie.empreinte).toBe(empreinteA);
+  });
+
+  it('ne publie jamais un bilan invalide (aucune requête d’écriture)', async () => {
+    await ecrireBilan(idA, teteA, empreinteA, {
+      schema: 'aid-ci-bilan-depot/falsifie',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      jobs: [jobNom],
+      conclusion: 'success',
+    });
+    await ecrireResultatJob(idA, teteA, empreinteA, jobNom, {
+      schema: 'aid-ci-resultat-depot/1',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      job: jobNom,
+      conclusion: 'success',
+      raison: 'Sortie 0',
+      debut: iso(debut),
+      fin: iso(debut + 1_000),
+      invocation: 'd'.repeat(32),
+      journal: 'journal ok',
+    });
+
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(requetes).toHaveLength(0);
+  });
+
+  it('ne publie jamais un bilan dont le verdict ne se construit pas (résultat hors identité)', async () => {
+    await ecrireBilan(idA, teteA, empreinteA, {
+      schema: 'aid-ci-bilan-depot/1',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      jobs: [jobNom],
+      conclusion: 'success',
+    });
+    await ecrireResultatJob(idA, teteA, empreinteA, jobNom, {
+      schema: 'aid-ci-resultat-depot/1',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      job: 'autre-job',
+      conclusion: 'success',
+      raison: 'Sortie 0',
+      debut: iso(debut),
+      fin: iso(debut + 1_000),
+      invocation: 'd'.repeat(32),
+      journal: 'journal ok',
+    });
+
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(requetes).toHaveLength(0);
+  });
+
+  it('demande un jeton restreint au dépôt et à l’écriture du contenu', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const demandes = requetes.filter(({ chemin }) => chemin === routeJeton);
+    expect(demandes).toHaveLength(1);
+    expect(demandes[0]?.corps).toEqual({
+      repositories: ['depot-a'],
+      permissions: { contents: 'write' },
+    });
+  });
+
+  it('met le jeton en cache par dépôt jusqu’à l’expiration moins la marge', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(requetes.filter(({ chemin }) => chemin === routeJeton)).toHaveLength(1);
+
+    maintenant = debut + heure - marge - 1_000;
+    const teteB = 'e'.repeat(40);
+    await publierTeteValide({ tete: teteB, finJob: iso(debut + 2_000) });
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(requetes.filter(({ chemin }) => chemin === routeJeton)).toHaveLength(1);
+
+    maintenant = debut + heure - marge;
+    const teteC = 'f'.repeat(40);
+    await publierTeteValide({ tete: teteC, finJob: iso(debut + 3_000) });
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(requetes.filter(({ chemin }) => chemin === routeJeton)).toHaveLength(2);
+  });
+
+  it('un dépôt absent de l’installation avertit à texte fixe sans fuite, et ne bloque pas les autres', async () => {
+    statutJetonParDepot.set('depot-b', 404);
+    await publierTeteValide({ id: idA });
+    await publierTeteValide({ id: idB });
+
+    const avertissements: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      avertissements.push(args.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' '));
+    });
+    const sorties: string[] = [];
+    for (const flux of [process.stdout, process.stderr]) {
+      vi.spyOn(flux, 'write').mockImplementation(
+        (octets: string | Uint8Array, encodageOuRappel?: unknown, rappel?: () => void) => {
+          sorties.push(typeof octets === 'string' ? octets : Buffer.from(octets).toString());
+          if (typeof encodageOuRappel === 'function') encodageOuRappel();
+          else rappel?.();
+          return true;
+        },
+      );
+    }
+
+    let compte: number;
+    try {
+      compte = await api.publierDepots(config);
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(compte).toBe(1);
+    const refsA = requetes.filter(
+      ({ methode, chemin }) => methode === 'POST' && chemin === routeGit(nomDepotA, 'git/refs'),
+    );
+    expect(refsA).toHaveLength(1);
+    const gitB = requetes.filter(({ chemin }) => chemin?.startsWith(`/repos/${nomDepotB}/git/`));
+    expect(gitB).toHaveLength(0);
+
+    const texteAvertissement = avertissements.join('\n');
+    expect(texteAvertissement).toContain('depot-b');
+    expect(texteAvertissement).toContain('404');
+    expect(texteAvertissement).not.toContain('sensible');
+    expect(texteAvertissement).not.toContain('confidentiel');
+
+    const sortie = [...sorties, ...avertissements].join('');
+    expect(jetons.every((jeton) => !sortie.includes(jeton))).toBe(true);
+  });
+
+  it('masque un secret connu dans le journal et la raison avant de publier verdict.json', async () => {
+    const secret = 'AKIAIOSFODNN7EXAMPLE';
+    await publierTeteValide({ raison: `voir ${secret}`, journal: `log ${secret} fin` });
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const blob = requetes.find(({ chemin }) => chemin === routeGit(nomDepotA, 'git/blobs'));
+    assert(blob, 'blob du verdict absent');
+    const contenu = (blob.corps as { content: string }).content;
+    expect(contenu).not.toContain(secret);
+    expect(contenu).toContain(MASK);
+  });
+
+  it('la boucle publie à l’intervalle configuré et s’arrête sur abandon', async () => {
+    await publierTeteValide();
+    const arret = new AbortController();
+    const signal = AbortSignal.any([arret.signal, AbortSignal.timeout(delaiObservation + 1_000)]);
+    const boucle = api.publieurDepots(config, signal);
+    const fin = boucle.then(
+      () => 'résolue',
+      () => 'rejetée',
+    );
+
+    try {
+      await vi.waitFor(
+        () =>
+          expect(
+            requetes.some(
+              ({ methode, chemin }) =>
+                methode === 'POST' && chemin === routeGit(nomDepotA, 'git/refs'),
+            ),
+          ).toBe(true),
+        { timeout: delaiObservation },
+      );
+    } finally {
+      arret.abort();
+      expect(await fin).toBe('résolue');
+    }
+  });
+});
