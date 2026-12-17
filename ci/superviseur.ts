@@ -61,6 +61,8 @@ const PREFIXE_DEPOT_DEFAUT = '';
 const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 50;
 const AVERTISSEMENT_DECLARATION = 'Déclaration de CI absente ou invalide sur main du dépôt';
 const AVERTISSEMENT_PLAFOND = 'Branches au-delà du plafond ignorées pour le dépôt';
+const AVERTISSEMENT_ATTENTE = 'Tête candidate en attente de jugement depuis trop longtemps';
+const ALARME_ATTENTE_MS_DEFAUT = 2 * 60 * 60_000;
 
 interface ConfigSuperviseur {
   depot: string;
@@ -77,6 +79,7 @@ interface ConfigSuperviseur {
   depots?: readonly DepotInscrit[];
   travailDeclarations?: string;
   maxBranchesParDepot?: number;
+  alarmeAttenteMs?: number;
 }
 
 export { purger } from './purge.js';
@@ -824,6 +827,17 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
   const cacheDeclarations = new Map<string, CacheDeclaration>();
   const derniersCandidats = new Map<string, VoieMemorisee>();
   const prochainePurgeDepot = new Map<string, number>();
+  // M3.3 : la fin du jugement actif réveille la pause pour enchaîner aussitôt le tour suivant.
+  // Le contrôleur est réarmé à chaque tour ; un réveil arrivé hors pause est retenu par le
+  // drapeau, sinon il serait perdu et la boucle attendrait un intervalle entier pour rien.
+  let reveilCourant: AbortController | undefined;
+  let reveilEnAttente = false;
+  const reveiller = (): void => {
+    reveilEnAttente = true;
+    reveilCourant?.abort();
+  };
+  // Clés déjà signalées par l'alarme d'attente, bornées aux clés candidates de chaque tour.
+  const alarmees = new Set<string>();
   try {
     while (!signalBoucle.aborted) {
       const avant = etat;
@@ -859,6 +873,26 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
           console.warn('Purge des résultats de CI en échec');
         }
       }
+      const seuilAlarme = config.alarmeAttenteMs ?? ALARME_ATTENTE_MS_DEFAUT;
+      // On ne signale que la plus ancienne attente (lab) : elle est choisie parmi toutes les clés
+      // au-delà du seuil, PUIS dédupliquée. Tant qu'elle reste la plus ancienne, rien d'autre
+      // n'est signalé ; une clé déjà signalée ne l'est jamais deux fois (review Codex).
+      let plusAncienne: { fil: string; cle: string; depuis: number } | undefined;
+      for (const [fil, { cle, depuis }] of decision.etat.vus) {
+        if (etat.terminees.has(cle)) continue;
+        if (etat.active?.cle === cle || decision.etat.active?.cle === cle) continue;
+        if (date - depuis <= seuilAlarme) continue;
+        if (!plusAncienne || depuis < plusAncienne.depuis) plusAncienne = { fil, cle, depuis };
+      }
+      if (plusAncienne && !alarmees.has(plusAncienne.cle)) {
+        alarmees.add(plusAncienne.cle);
+        // Texte fixe : la voie et l'attente, jamais un contenu venu du dépôt.
+        console.warn(
+          `${AVERTISSEMENT_ATTENTE} ${plusAncienne.fil} : ` +
+            `${Math.floor((date - plusAncienne.depuis) / 60_000)} min`,
+        );
+      }
+      for (const cle of alarmees) if (!decision.cles.has(cle)) alarmees.delete(cle);
       if (signalBoucle.aborted) break;
       if (etat === avant) {
         for (const action of decision.actions) {
@@ -885,23 +919,43 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
             .then((resultats: readonly Bilan[]) => {
               // Annulée par un nouveau push : l'actif est libéré par le tour, mais la clé n'est
               // pas terminée — la branche qui y revient doit être jugée.
-              if (resultats.some(estAnnule)) return;
-              etat = resultats.some(attendPlace)
-                ? reporter(
-                    etat,
-                    action.cle,
-                    maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
-                  )
-                : terminer(etat, action.cle);
+              if (resultats.some(estAnnule)) {
+                reveiller();
+                return;
+              }
+              if (resultats.some(attendPlace)) {
+                // Report : surtout pas de réveil. Le jugement a rendu la main aussitôt, et un
+                // délai de réessai court relancerait la découverte git sans la moindre pause —
+                // le tour suivant attend `intervalleMs`, comme avant.
+                etat = reporter(
+                  etat,
+                  action.cle,
+                  maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                );
+                return;
+              }
+              etat = terminer(etat, action.cle);
+              reveiller();
             })
             .catch((erreur: unknown) => {
+              reveiller();
               echec = { erreur };
               arret.abort();
             });
           jugement = { controleur, fin };
         }
       }
-      await pause(config.intervalleMs ?? 60_000, signalBoucle);
+      if (reveilEnAttente) {
+        reveilEnAttente = false;
+      } else {
+        reveilCourant = new AbortController();
+        await pause(
+          config.intervalleMs ?? 60_000,
+          AbortSignal.any([signalBoucle, reveilCourant.signal]),
+        );
+        reveilCourant = undefined;
+        reveilEnAttente = false;
+      }
     }
   } finally {
     jugement?.controleur.abort();
