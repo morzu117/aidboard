@@ -131,10 +131,7 @@ test('jetons collés à un séparateur : underscore, tiret, point, barre', () =>
     [`v1/ghs_${a40}`, `v1/ghs_${MASK}`],
     [`jeton.ghs_${a40}`, `jeton.ghs_${MASK}`],
     [`-ghs_${a40}`, `-ghs_${MASK}`],
-    [
-      '_github_pat_11ABCDEFG0123456789_abcdefghijklmnop',
-      `_github_pat_${MASK}`,
-    ],
+    ['_github_pat_11ABCDEFG0123456789_abcdefghijklmnop', `_github_pat_${MASK}`],
     [`npm_${a36}_x`, `npm_${MASK}_x`],
     [`_npm_${a36}`, `_npm_${MASK}`],
     ['hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123_x', `hf_${MASK}_x`],
@@ -156,4 +153,21 @@ test('jetons collés à un séparateur : underscore, tiret, point, barre', () =>
   // les faux positifs tiennent toujours : la frontière reste refusée sur un alphanumérique
   for (const ordinaire of ['work_test_AbCdEfGhIjKlMnOp', 'xghp_court', `0ghs_${a40}`])
     expect(maskSecrets(ordinaire), ordinaire).toBe(ordinaire);
+});
+
+/**
+ * B2 de la vérification Codex du re-dev 1 : deux jetons de longueur fixe accolés n'étaient
+ * masqués qu'au second appel, et le verdict d'un dépôt inscrit est public.
+ */
+test('deux jetons de longueur fixe accolés sont masqués en un seul appel (B2)', () => {
+  const cas = [
+    `prefix_${`swck_${'a'.repeat(43)}`.repeat(2)}`,
+    `prefix_${`AIza${'a'.repeat(35)}`.repeat(2)}`,
+  ];
+  for (const texte of cas) {
+    const masque = maskSecrets(texte);
+    // plus aucun jeton : il ne reste aucune suite assez longue du corps du secret
+    expect(masque, texte).not.toMatch(/a{20}/);
+    expect(maskSecrets(masque), texte).toBe(masque);
+  }
 });

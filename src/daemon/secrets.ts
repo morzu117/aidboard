@@ -40,12 +40,22 @@ const TOKENS: readonly RegExp[] = [
  */
 const secretUserinfo = (u: string) => u !== MASK && (u.includes(':') || u.length >= 20);
 
+/** Borne du nombre de passes de `TOKENS` : un texte ordinaire se stabilise à la deuxième. */
+const PASSES_TOKENS = 8;
+
 export function maskSecrets(text: string): string {
   let out = text.replace(PRIVATE_KEY, `clé privée ${MASK}`);
   out = out.replace(USERINFO, (all, scheme: string, user: string) =>
     secretUserinfo(user) ? `${scheme}${MASK}@` : all,
   );
-  for (const re of TOKENS) out = out.replace(re, (_all, prefix: string) => `${prefix}${MASK}`);
+  // Deux jetons de longueur fixe accolés : le second commence sur un caractère alphanumérique du
+  // premier, que la frontière refuse, et n'est vu qu'une fois le premier remplacé. La passe est
+  // donc répétée jusqu'à stabilité, bornée, pour que l'idempotence tienne dès le premier appel.
+  for (let passe = 0; passe < PASSES_TOKENS; passe++) {
+    const avant = out;
+    for (const re of TOKENS) out = out.replace(re, (_all, prefix: string) => `${prefix}${MASK}`);
+    if (out === avant) break;
+  }
   return out;
 }
 

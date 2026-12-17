@@ -45,10 +45,16 @@ interface Candidat {
   mtime: number;
 }
 
-/** Ce qui a déjà été publié pour une tête : l'empreinte du verdict et sa date de jugement. */
+/**
+ * Ce qui a déjà été publié pour une tête : l'empreinte du verdict, sa date de jugement et l'état
+ * de la publication. `publie: false` est une intention persistée avant toute écriture réseau
+ * (D77.4-ab) : elle interdit la régression même après un arrêt brutal, et se republie au passage
+ * suivant, ce qui répare une publication interrompue.
+ */
 interface Publication {
   empreinte: string;
   juge_le: string;
+  publie: boolean;
 }
 
 /** Ce qu'un passage prépare pour une tête, verrou tenu, avant de parler au réseau. */
@@ -71,6 +77,8 @@ const NOM_TRACE = '.verdict-publie';
 const AVERTISSEMENT_TRACE = 'Trace de publication non écrite pour le dépôt inscrit';
 const AVERTISSEMENT_JETON = 'Jeton d’écriture indisponible pour le dépôt inscrit';
 const AVERTISSEMENT_PUBLICATION = 'Publication du verdict impossible pour le dépôt inscrit';
+/** Le passage en cours du publieur des dépôts : les passages se suivent, un seul à la fois (M3). */
+let passagesDepots: Promise<number> = Promise.resolve(0);
 
 /** Une erreur HTTP d'un appel à l'API, réduite à son code : le corps n'est jamais conservé. */
 class ErreurApi extends Error {
@@ -394,13 +402,19 @@ function clePublication(depot: DepotPublie, tete: string): string {
 }
 
 /**
- * La trace est un JSON strict : empreinte du verdict publié et sa date de jugement (B1). Tout
- * autre contenu — ancien format, fichier tronqué ou illisible — vaut « rien publié de connu ».
+ * La trace est un JSON strict : empreinte du verdict, sa date de jugement et l'état de la
+ * publication (B1, D77.4-ab). Une trace sans `publie` est du format précédent, qui ne s'écrivait
+ * qu'après une publication réussie : elle se lit comme publiée. Tout autre contenu — fichier
+ * tronqué ou illisible — vaut « rien publié de connu ».
  */
 function lireTracePubliee(texte: string | null): Publication | null {
   if (texte === null) return null;
   try {
-    const lu = JSON.parse(texte) as { empreinte?: unknown; juge_le?: unknown } | null;
+    const lu = JSON.parse(texte) as {
+      empreinte?: unknown;
+      juge_le?: unknown;
+      publie?: unknown;
+    } | null;
     if (
       !lu ||
       typeof lu !== 'object' ||
@@ -411,10 +425,23 @@ function lireTracePubliee(texte: string | null): Publication | null {
     ) {
       return null;
     }
-    return { empreinte: lu.empreinte, juge_le: lu.juge_le };
+    return {
+      empreinte: lu.empreinte,
+      juge_le: lu.juge_le,
+      publie: typeof lu.publie === 'boolean' ? lu.publie : true,
+    };
   } catch {
     return null;
   }
+}
+
+/** Écrit la trace d'une tête, verrou des résultats tenu le temps du seul remplacement. */
+async function ecrireTracePublication(
+  config: ConfigPublieurDepots,
+  chemin: string,
+  publication: Publication,
+): Promise<void> {
+  await avecResultats(config.resultats, () => ecrireTrace(chemin, JSON.stringify(publication)));
 }
 
 /**
@@ -463,11 +490,24 @@ async function publierDepot(
 
     const cle = clePublication(depot, tete);
     const deja = [connues.get(cle), prepare.lue].filter((v): v is Publication => Boolean(v));
-    if (deja.some(({ empreinte }) => empreinte === prepare.empreinte)) continue;
+    // Une intention restée à `publie: false` pour la même empreinte est republiée : c'est la
+    // réparation d'une publication interrompue (D77.4-ab).
+    if (deja.some(({ empreinte, publie }) => publie && empreinte === prepare.empreinte)) continue;
     // Un verdict antérieur au dernier publié ne reprend jamais la main, même après un
-    // redémarrage : c'est la date gardée dans la trace qui le dit (B1).
+    // redémarrage : c'est la date gardée dans la trace qui le dit, publiée ou seulement
+    // envisagée (B1, D77.4-ab).
     const publieLe = Math.max(...deja.map(({ juge_le }) => Date.parse(juge_le)), -Infinity);
     if (Number.isFinite(publieLe) && Date.parse(prepare.verdict.juge_le) < publieLe) continue;
+
+    const publication = { empreinte: prepare.empreinte, juge_le: prepare.verdict.juge_le };
+    // L'intention est persistée avant toute écriture réseau : sans elle, rien n'est publié pour
+    // cette tête, qui attend le passage suivant (D77.4-ab). Les autres têtes continuent.
+    try {
+      await ecrireTracePublication(config, prepare.trace, { ...publication, publie: false });
+    } catch {
+      console.warn(`${AVERTISSEMENT_TRACE} ${depot.id}`);
+      continue;
+    }
 
     try {
       await ecrireRefVerdict(config, depot, prepare.verdict, prepare.contenu, signal);
@@ -487,16 +527,12 @@ async function publierDepot(
     }
 
     publies++;
-    connues.set(cle, { empreinte: prepare.empreinte, juge_le: prepare.verdict.juge_le });
+    connues.set(cle, { ...publication, publie: true });
     // L'échec d'écriture de la trace est isolé : la mémoire du processus évite la republication,
-    // et les têtes comme les dépôts suivants continuent (M1).
+    // et les têtes comme les dépôts suivants continuent (M1). L'intention reste sur le disque :
+    // au passage suivant d'un autre processus, le même verdict est republié, sans régression.
     try {
-      await avecResultats(config.resultats, () =>
-        ecrireTrace(
-          prepare.trace,
-          JSON.stringify({ empreinte: prepare.empreinte, juge_le: prepare.verdict.juge_le }),
-        ),
-      );
+      await ecrireTracePublication(config, prepare.trace, { ...publication, publie: true });
     } catch {
       console.warn(`${AVERTISSEMENT_TRACE} ${depot.id}`);
     }
@@ -504,17 +540,36 @@ async function publierDepot(
   return publies;
 }
 
-/** Publie le verdict de chaque tête jugée des dépôts inscrits, et rend le nombre de publications. */
-export async function publierDepots(
-  config: ConfigPublieurDepots,
-  signal?: AbortSignal,
-): Promise<number> {
+async function passerDepots(config: ConfigPublieurDepots, signal?: AbortSignal): Promise<number> {
   let publies = 0;
   for (const depot of config.depots) {
     if (signal?.aborted) break;
     publies += await publierDepot(config, depot, signal);
   }
   return publies;
+}
+
+/**
+ * Publie le verdict de chaque tête jugée des dépôts inscrits, et rend le nombre de publications.
+ * Les passages se suivent : deux appels concurrents ne s'entrelacent jamais, sinon un passage
+ * suspendu pendant le réseau écraserait la ref avec un verdict plus ancien (M3). Le verrou est
+ * propre à ce publieur : il n'immobilise ni `avecResultats` ni le publieur d'aidboard.
+ */
+export async function publierDepots(
+  config: ConfigPublieurDepots,
+  signal?: AbortSignal,
+): Promise<number> {
+  const precedent = passagesDepots;
+  const passage = (async () => {
+    await precedent.catch(() => {});
+    return passerDepots(config, signal);
+  })();
+  passagesDepots = passage;
+  try {
+    return await passage;
+  } finally {
+    if (passagesDepots === passage) passagesDepots = Promise.resolve(0);
+  }
 }
 
 export async function publieurDepots(

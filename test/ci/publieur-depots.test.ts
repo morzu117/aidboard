@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,6 +74,12 @@ let compteurBlob: number;
 let pannesBlob: Map<string, { delai: number; statut: number }>;
 /** Les demandes de blob, notées dès l'arrivée : la panne répond trop tard pour `requetes`. */
 let blobsDemandes: string[];
+/** Un blob volontairement lent, mais réussi : il suspend un passage pendant le réseau (M3, B1). */
+let retardBlob: Map<string, number>;
+/** Le contenu suivi du blob à l'arbre puis au commit : il dit ce que la ref porte à la fin. */
+let contenuParObjet: Map<string, string>;
+/** L'état final visible du dépôt : pour chaque ref écrite, le `verdict.json` qu'elle porte. */
+let refsPubliees: Map<string, string>;
 /** Un refus 422 de `POST /git/refs` autre que « Reference already exists » (m1). */
 let refusCreationRef: string | null;
 let compteurTree: number;
@@ -188,6 +194,8 @@ async function ouvrirServeur(port = 0): Promise<string> {
         (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs$/))
       ) {
         blobsDemandes.push(correspondance[1]!);
+        const retard = retardBlob.get(correspondance[1]!);
+        if (retard) await attendre(retard);
         const panne = pannesBlob.get(correspondance[1]!);
         if (panne) {
           await attendre(panne.delai);
@@ -197,21 +205,31 @@ async function ouvrirServeur(port = 0): Promise<string> {
           statut = 401;
           reponse = { message: jeton };
         } else {
+          const sha = `blob-${++compteurBlob}`;
+          contenuParObjet.set(sha, (corps as { content?: string }).content ?? '');
           statut = 201;
-          reponse = { sha: `blob-${++compteurBlob}` };
+          reponse = { sha };
         }
       } else if (
         req.method === 'POST' &&
         (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/trees$/))
       ) {
+        const sha = `tree-${++compteurTree}`;
+        const arbre = (corps as { tree?: { sha?: string }[] }).tree ?? [];
+        contenuParObjet.set(sha, contenuParObjet.get(arbre[0]?.sha ?? '') ?? '');
         statut = 201;
-        reponse = { sha: `tree-${++compteurTree}` };
+        reponse = { sha };
       } else if (
         req.method === 'POST' &&
         (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/commits$/))
       ) {
+        const sha = `commit-${++compteurCommit}`;
+        contenuParObjet.set(
+          sha,
+          contenuParObjet.get((corps as { tree?: string }).tree ?? '') ?? '',
+        );
         statut = 201;
-        reponse = { sha: `commit-${++compteurCommit}` };
+        reponse = { sha };
       } else if (
         req.method === 'POST' &&
         (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs$/))
@@ -227,6 +245,7 @@ async function ouvrirServeur(port = 0): Promise<string> {
           reponse = { message: 'Reference already exists' };
         } else {
           refsExistants.add(cle);
+          refsPubliees.set(cle, contenuParObjet.get((corps as { sha?: string }).sha ?? '') ?? '');
           statut = 201;
           reponse = { ref: refDemande, object: { sha: (corps as { sha?: string }).sha } };
         }
@@ -234,6 +253,11 @@ async function ouvrirServeur(port = 0): Promise<string> {
         req.method === 'PATCH' &&
         (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs\/(aid-ci\/[0-9a-f]{40})$/))
       ) {
+        const vise = (corps as { sha?: string }).sha ?? '';
+        refsPubliees.set(
+          `${correspondance[1]!}#refs/${correspondance[2]}`,
+          contenuParObjet.get(vise) ?? '',
+        );
         statut = 200;
         reponse = {
           ref: `refs/${correspondance[2]}`,
@@ -295,6 +319,9 @@ beforeEach(async () => {
   compteurBlob = 0;
   pannesBlob = new Map();
   blobsDemandes = [];
+  retardBlob = new Map();
+  contenuParObjet = new Map();
+  refsPubliees = new Map();
   refusCreationRef = null;
   compteurTree = 0;
   compteurCommit = 0;
@@ -642,10 +669,12 @@ describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, (
       avertissements.push(args.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' '));
     });
 
-    expect(await api.publierDepots(config)).toBe(2);
+    // l'intention ne s'écrit pas : la tête du premier dépôt n'est pas publiée (D77.4-ab), et le
+    // second dépôt passe quand même
+    expect(await api.publierDepots(config)).toBe(1);
     const refsA = ({ methode, chemin }: Requete) =>
       methode === 'POST' && chemin === routeGit(nomDepotA, 'git/refs');
-    expect(requetes.filter(refsA)).toHaveLength(1);
+    expect(requetes.filter(refsA)).toHaveLength(0);
     expect(
       requetes.filter(
         ({ methode, chemin }) => methode === 'POST' && chemin === routeGit(nomDepotB, 'git/refs'),
@@ -736,6 +765,110 @@ describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, (
     expect(texte).toContain('422');
     expect(texte).not.toContain('Validation Failed');
     expect(texte).not.toContain('ref invalide');
+  });
+
+  it('ne régresse pas quand la trace finale échoue, même après un redémarrage (B1, D77.4-ab)', async () => {
+    config.depots = [{ id: idA, nomDepot: nomDepotA }];
+    const dossierTete = join(config.resultats, 'depots', idA, teteA);
+    const cheminTrace = join(dossierTete, '.verdict-publie');
+    await publierTeteValide({
+      main: '1'.repeat(40),
+      empreinte: '1'.repeat(40),
+      finJob: iso(debut + 1_000),
+    });
+    expect(await api.publierDepots(config)).toBe(1);
+
+    // le bilan le plus récent est publié, mais l'écriture finale de sa trace échoue : le dossier
+    // de la tête devient inécrivable pendant que le passage parle au réseau
+    await publierTeteValide({
+      main: '5'.repeat(40),
+      empreinte: '5'.repeat(40),
+      finJob: iso(debut + 5_000),
+    });
+    const avertissements: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      avertissements.push(args.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' '));
+    });
+    retardBlob.set(nomDepotA, 700);
+    const passage = api.publierDepots(config);
+    await vi.waitFor(() => expect(blobsDemandes).toHaveLength(2), { timeout: delaiObservation });
+    retardBlob.delete(nomDepotA);
+    await chmod(dossierTete, 0o500);
+    expect(await passage).toBe(1);
+    await chmod(dossierTete, 0o700);
+    expect(avertissements.join('\n')).toContain(idA);
+
+    // l'intention écrite avant le réseau a survécu : elle porte la date du verdict publié
+    expect(JSON.parse(await readFile(cheminTrace, 'utf8'))).toMatchObject({
+      juge_le: iso(debut + 5_000),
+      publie: false,
+    });
+
+    // redémarrage, et le résultat du bilan le plus récent devient illisible : un bilan antérieur
+    // ne reprend pas la main
+    await publierTeteValide({
+      main: '3'.repeat(40),
+      empreinte: '3'.repeat(40),
+      finJob: iso(debut + 3_000),
+    });
+    await writeFile(
+      join(cheminEmpreinte(idA, teteA, '5'.repeat(40)), `${jobNom}.json`),
+      '{ tronqué',
+      { mode: 0o600 },
+    );
+    requetes.length = 0;
+    blobsDemandes.length = 0;
+    expect(await api.publierDepots({ ...config })).toBe(0);
+    expect(blobsDemandes).toHaveLength(0);
+    expect(requetes.filter(({ chemin }) => chemin?.startsWith(`/repos/${nomDepotA}/git/`))).toEqual(
+      [],
+    );
+  });
+
+  it('republie une intention restée non publiée, puis la marque publiée (B1, D77.4-ab)', async () => {
+    config.depots = [{ id: idA, nomDepot: nomDepotA }];
+    await publierTeteValide({ finJob: iso(debut + 1_000) });
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const cheminTrace = join(config.resultats, 'depots', idA, teteA, '.verdict-publie');
+    const trace = JSON.parse(await readFile(cheminTrace, 'utf8'));
+    expect(trace.publie).toBe(true);
+    // une publication interrompue : l'intention est sur le disque, la ref n'a peut-être rien reçu
+    await writeFile(cheminTrace, JSON.stringify({ ...trace, publie: false }), { mode: 0o600 });
+
+    requetes.length = 0;
+    // une configuration neuve : rien en mémoire, comme après un redémarrage du service
+    expect(await api.publierDepots({ ...config })).toBe(1);
+    expect(JSON.parse(await readFile(cheminTrace, 'utf8'))).toEqual({ ...trace, publie: true });
+  });
+
+  it('sérialise deux passages concurrents : la ref garde le verdict le plus récent (M3)', async () => {
+    config.depots = [{ id: idA, nomDepot: nomDepotA }];
+    await publierTeteValide({
+      main: '1'.repeat(40),
+      empreinte: '1'.repeat(40),
+      finJob: iso(debut + 1_000),
+    });
+
+    // le premier passage est suspendu pendant le réseau
+    retardBlob.set(nomDepotA, 700);
+    const premier = api.publierDepots(config);
+    await vi.waitFor(() => expect(blobsDemandes).toHaveLength(1), { timeout: delaiObservation });
+    retardBlob.delete(nomDepotA);
+
+    // pendant ce temps, un bilan plus récent arrive et un second passage démarre
+    await publierTeteValide({
+      main: '5'.repeat(40),
+      empreinte: '5'.repeat(40),
+      finJob: iso(debut + 5_000),
+    });
+    const second = api.publierDepots(config);
+
+    expect(await premier).toBe(1);
+    expect(await second).toBe(1);
+    const porte = refsPubliees.get(`${nomDepotA}#refs/aid-ci/${teteA}`);
+    assert(porte, 'ref de verdict absente');
+    expect(JSON.parse(porte)).toMatchObject({ juge_le: iso(debut + 5_000) });
   });
 
   it('la boucle publie à l’intervalle configuré et s’arrête sur abandon', async () => {
