@@ -17,21 +17,21 @@ const USERINFO = /([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/]+)@/gi;
  * par famille écarte les mots ordinaires (`task-list`, `sk-learn`).
  */
 const TOKENS: readonly RegExp[] = [
-  /\b(swck_)[A-Za-z0-9_-]{43}/g,
-  /\b(gh[pousr]_)[A-Za-z0-9]{36,}\b/g,
-  /\b(github_pat_)[A-Za-z0-9_]{22,}/g,
-  /\b(glpat-)[A-Za-z0-9_-]{20,}/g,
-  /\b(xox[abposr]-)[A-Za-z0-9-]{10,}/g,
-  /\b(AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /(?<![A-Za-z0-9])(swck_)[A-Za-z0-9_-]{43}/g,
+  /(?<![A-Za-z0-9])(gh[pousr]_)[A-Za-z0-9]{36,}(?![A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9])(github_pat_)[A-Za-z0-9_]{22,}/g,
+  /(?<![A-Za-z0-9])(glpat-)[A-Za-z0-9_-]{20,}/g,
+  /(?<![A-Za-z0-9])(xox[abposr]-)[A-Za-z0-9-]{10,}/g,
+  /(?<![A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g,
   // Anthropic avant OpenAI : `sk-ant-` garde son préfixe complet
-  /\b(sk-ant-)[A-Za-z0-9_-]{20,}/g,
-  /\b(sk-(?:proj-)?)[A-Za-z0-9_-]{20,}/g,
-  /\b([sr]k_(?:live|test)_)[A-Za-z0-9]{16,}/g,
-  /\b(AIza)[0-9A-Za-z_-]{35}/g,
-  /\b(npm_)[A-Za-z0-9]{36}\b/g,
-  /\b(hf_)[A-Za-z0-9]{30,}\b/g,
+  /(?<![A-Za-z0-9])(sk-ant-)[A-Za-z0-9_-]{20,}/g,
+  /(?<![A-Za-z0-9])(sk-(?:proj-)?)[A-Za-z0-9_-]{20,}/g,
+  /(?<![A-Za-z0-9])([sr]k_(?:live|test)_)[A-Za-z0-9]{16,}/g,
+  /(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35}/g,
+  /(?<![A-Za-z0-9])(npm_)[A-Za-z0-9]{36}(?![A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9])(hf_)[A-Za-z0-9]{30,}(?![A-Za-z0-9])/g,
   // JWT : en-tête et charge utile commencent par `{"` encodé
-  /\b()eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /(?<![A-Za-z0-9])()eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ];
 
 /**

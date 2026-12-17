@@ -14,7 +14,7 @@ import {
   type ConfigPublieur,
 } from './publieur.js';
 import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
-import { validerBilanDepot } from './superviseur.js';
+import { validerBilanDepot, type BilanDepot } from './superviseur.js';
 import { construireVerdictDepot, type VerdictDepot } from './verdict-depot.js';
 
 /** Un dépôt inscrit, vu du publieur : son identifiant court et son nom GitHub complet. */
@@ -45,9 +45,30 @@ interface Candidat {
   mtime: number;
 }
 
+/** Ce qui a déjà été publié pour une tête : l'empreinte du verdict et sa date de jugement. */
+interface Publication {
+  empreinte: string;
+  juge_le: string;
+}
+
+/** Ce qu'un passage prépare pour une tête, verrou tenu, avant de parler au réseau. */
+interface Prepare {
+  verdict: VerdictDepot;
+  contenu: string;
+  empreinte: string;
+  trace: string;
+  lue: Publication | null;
+}
+
 /** Le jeton d'écriture de contenu, par dépôt inscrit, pour la durée de vie de la configuration. */
 const jetonsParDepot = new WeakMap<ConfigPublieurDepots, Map<string, Jeton>>();
+/**
+ * Les verdicts déjà publiés par ce processus, par (dépôt, tête) : ils survivent à un échec
+ * d'écriture de la trace, qui sinon ferait republier le même verdict au passage suivant (M1).
+ */
+const publicationsParConfig = new WeakMap<ConfigPublieurDepots, Map<string, Publication>>();
 const NOM_TRACE = '.verdict-publie';
+const AVERTISSEMENT_TRACE = 'Trace de publication non écrite pour le dépôt inscrit';
 const AVERTISSEMENT_JETON = 'Jeton d’écriture indisponible pour le dépôt inscrit';
 const AVERTISSEMENT_PUBLICATION = 'Publication du verdict impossible pour le dépôt inscrit';
 
@@ -235,10 +256,19 @@ async function ecrireRefVerdict(
 
       const ref = `refs/aid-ci/${verdict.tete}`;
       const creation = await poster(api, `${base}/refs`, jeton, { ref, sha: commit }, signal);
-      void creation.body?.cancel().catch(() => {});
-      if (creation.ok) return;
+      if (creation.ok) {
+        void creation.body?.cancel().catch(() => {});
+        return;
+      }
       if (creation.status !== 422) {
+        void creation.body?.cancel().catch(() => {});
         throw new ErreurApi(creation.status, `HTTP ${creation.status} /${base}/refs`);
+      }
+      // Seul le refus « la ref existe » autorise l'écrasement forcé (§4.2 du brief). Le corps
+      // n'est lu que pour reconnaître ce message, et n'est jamais journalisé.
+      const refus = (await creation.json().catch(() => null)) as { message?: unknown } | null;
+      if (refus?.message !== 'Reference already exists') {
+        throw new ErreurApi(422, `HTTP 422 /${base}/refs`);
       }
 
       const route = `${base}/refs/aid-ci/${verdict.tete}`;
@@ -268,15 +298,26 @@ async function lireBilanValide(dossier: string, id: string, tete: string, emprei
 
 async function lireResultatsDuBilan(
   dossier: string,
-  jobs: readonly string[],
+  bilan: BilanDepot,
 ): Promise<ResultatDepot[] | null> {
   const resultats: ResultatDepot[] = [];
-  for (const job of jobs) {
+  for (const job of bilan.jobs) {
     try {
       const lu = validerResultatDepot(
         JSON.parse(await readFile(join(dossier, `${job}.json`), 'utf8')),
       );
-      if (!lu) return null;
+      // `<job>.json` doit porter son propre job et l'identité du bilan : deux fichiers
+      // valides intervertis ne sont jamais publiés (M2).
+      if (
+        !lu ||
+        lu.job !== job ||
+        lu.depot !== bilan.depot ||
+        lu.tete !== bilan.tete ||
+        lu.main !== bilan.main ||
+        lu.empreinte !== bilan.empreinte
+      ) {
+        return null;
+      }
       resultats.push(lu);
     } catch {
       return null;
@@ -310,7 +351,7 @@ async function verdictDeLaTete(
 
     const bilan = await lireBilanValide(dossier, id, tete, empreinte);
     if (!bilan) continue;
-    const resultats = await lireResultatsDuBilan(dossier, bilan.jobs);
+    const resultats = await lireResultatsDuBilan(dossier, bilan);
     if (!resultats || resultats.length === 0) continue;
 
     const recence = Math.max(...resultats.map(({ fin }) => Date.parse(fin)));
@@ -339,35 +380,97 @@ function empreinteVerdict(contenu: string): string {
   return createHash('sha256').update(contenu).digest('hex');
 }
 
+function memoirePublications(config: ConfigPublieurDepots): Map<string, Publication> {
+  let connues = publicationsParConfig.get(config);
+  if (!connues) {
+    connues = new Map();
+    publicationsParConfig.set(config, connues);
+  }
+  return connues;
+}
+
+function clePublication(depot: DepotPublie, tete: string): string {
+  return `${depot.id}\u0000${tete}`;
+}
+
+/**
+ * La trace est un JSON strict : empreinte du verdict publié et sa date de jugement (B1). Tout
+ * autre contenu — ancien format, fichier tronqué ou illisible — vaut « rien publié de connu ».
+ */
+function lireTracePubliee(texte: string | null): Publication | null {
+  if (texte === null) return null;
+  try {
+    const lu = JSON.parse(texte) as { empreinte?: unknown; juge_le?: unknown } | null;
+    if (
+      !lu ||
+      typeof lu !== 'object' ||
+      typeof lu.empreinte !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(lu.empreinte) ||
+      typeof lu.juge_le !== 'string' ||
+      !Number.isFinite(Date.parse(lu.juge_le))
+    ) {
+      return null;
+    }
+    return { empreinte: lu.empreinte, juge_le: lu.juge_le };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prépare la publication d'une tête, verrou tenu : lecture des bilans, des résultats et de la
+ * trace. Le verrou n'est jamais tenu pendant les requêtes réseau (M3).
+ */
+async function preparerTete(
+  config: ConfigPublieurDepots,
+  depot: DepotPublie,
+  tete: string,
+): Promise<Prepare | null> {
+  return avecResultats(config.resultats, async (racine) => {
+    const dossierDepot = join(racine, 'depots', depot.id);
+    const verdict = await verdictDeLaTete(dossierDepot, depot.id, tete);
+    if (!verdict) return null;
+    const contenu = `${JSON.stringify(verdict, null, 2)}\n`;
+    const trace = join(dossierDepot, tete, NOM_TRACE);
+    const lue = lireTracePubliee(await readFile(trace, 'utf8').catch(() => null));
+    return { verdict, contenu, empreinte: empreinteVerdict(contenu), trace, lue };
+  });
+}
+
 async function publierDepot(
   config: ConfigPublieurDepots,
-  racine: string,
   depot: DepotPublie,
   signal?: AbortSignal,
 ): Promise<number> {
-  const dossierDepot = join(racine, 'depots', depot.id);
-  let tetes;
-  try {
-    tetes = await readdir(dossierDepot, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
+  const tetes = await avecResultats(config.resultats, async (racine) => {
+    try {
+      const entrees = await readdir(join(racine, 'depots', depot.id), { withFileTypes: true });
+      return entrees
+        .filter((entree) => entree.isDirectory() && SHA_RE.test(entree.name))
+        .map(({ name }) => name);
+    } catch {
+      return [];
+    }
+  });
 
+  const connues = memoirePublications(config);
   let publies = 0;
-  for (const entree of tetes) {
+  for (const tete of tetes) {
     if (signal?.aborted) return publies;
-    if (!entree.isDirectory() || !SHA_RE.test(entree.name)) continue;
 
-    const verdict = await verdictDeLaTete(dossierDepot, depot.id, entree.name);
-    if (!verdict) continue;
+    const prepare = await preparerTete(config, depot, tete);
+    if (!prepare) continue;
 
-    const contenu = `${JSON.stringify(verdict, null, 2)}\n`;
-    const empreinte = empreinteVerdict(contenu);
-    const trace = join(dossierDepot, entree.name, NOM_TRACE);
-    if ((await readFile(trace, 'utf8').catch(() => null)) === empreinte) continue;
+    const cle = clePublication(depot, tete);
+    const deja = [connues.get(cle), prepare.lue].filter((v): v is Publication => Boolean(v));
+    if (deja.some(({ empreinte }) => empreinte === prepare.empreinte)) continue;
+    // Un verdict antérieur au dernier publié ne reprend jamais la main, même après un
+    // redémarrage : c'est la date gardée dans la trace qui le dit (B1).
+    const publieLe = Math.max(...deja.map(({ juge_le }) => Date.parse(juge_le)), -Infinity);
+    if (Number.isFinite(publieLe) && Date.parse(prepare.verdict.juge_le) < publieLe) continue;
 
     try {
-      await ecrireRefVerdict(config, depot, verdict, contenu, signal);
+      await ecrireRefVerdict(config, depot, prepare.verdict, prepare.contenu, signal);
     } catch (erreur) {
       if (signal?.aborted) return publies;
       const message = (erreur as Error).message;
@@ -378,11 +481,25 @@ async function publierDepot(
         return publies;
       }
       console.warn(`${AVERTISSEMENT_PUBLICATION} ${depot.id} : ${message}`);
-      continue;
+      // Après une erreur d'API, les autres têtes de ce dépôt attendent le passage suivant : un
+      // dépôt en panne ne consomme pas le passage des autres (M3).
+      return publies;
     }
 
-    await ecrireTrace(trace, empreinte);
     publies++;
+    connues.set(cle, { empreinte: prepare.empreinte, juge_le: prepare.verdict.juge_le });
+    // L'échec d'écriture de la trace est isolé : la mémoire du processus évite la republication,
+    // et les têtes comme les dépôts suivants continuent (M1).
+    try {
+      await avecResultats(config.resultats, () =>
+        ecrireTrace(
+          prepare.trace,
+          JSON.stringify({ empreinte: prepare.empreinte, juge_le: prepare.verdict.juge_le }),
+        ),
+      );
+    } catch {
+      console.warn(`${AVERTISSEMENT_TRACE} ${depot.id}`);
+    }
   }
   return publies;
 }
@@ -392,14 +509,12 @@ export async function publierDepots(
   config: ConfigPublieurDepots,
   signal?: AbortSignal,
 ): Promise<number> {
-  return avecResultats(config.resultats, async (racine) => {
-    let publies = 0;
-    for (const depot of config.depots) {
-      if (signal?.aborted) break;
-      publies += await publierDepot(config, racine, depot, signal);
-    }
-    return publies;
-  });
+  let publies = 0;
+  for (const depot of config.depots) {
+    if (signal?.aborted) break;
+    publies += await publierDepot(config, depot, signal);
+  }
+  return publies;
 }
 
 export async function publieurDepots(

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { inspect } from 'node:util';
+import { setTimeout as attendre } from 'node:timers/promises';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { publierTout, type ConfigPublieur } from '../../ci/publieur.js';
 import { MASK } from '../../src/daemon/secrets.js';
 
 interface DepotInscrit {
@@ -68,6 +70,12 @@ let jetons: string[];
 let statutJetonParDepot: Map<string, number>;
 let refsExistants: Set<string>;
 let compteurBlob: number;
+/** Panne simulée des blobs d'un dépôt : un délai, puis un code d'erreur (M3). */
+let pannesBlob: Map<string, { delai: number; statut: number }>;
+/** Les demandes de blob, notées dès l'arrivée : la panne répond trop tard pour `requetes`. */
+let blobsDemandes: string[];
+/** Un refus 422 de `POST /git/refs` autre que « Reference already exists » (m1). */
+let refusCreationRef: string | null;
 let compteurTree: number;
 let compteurCommit: number;
 
@@ -179,7 +187,13 @@ async function ouvrirServeur(port = 0): Promise<string> {
         req.method === 'POST' &&
         (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/blobs$/))
       ) {
-        if (jeton !== jetons.at(-1)) {
+        blobsDemandes.push(correspondance[1]!);
+        const panne = pannesBlob.get(correspondance[1]!);
+        if (panne) {
+          await attendre(panne.delai);
+          statut = panne.statut;
+          reponse = { message: 'Détail interne sensible et confidentiel de la panne' };
+        } else if (jeton !== jetons.at(-1)) {
           statut = 401;
           reponse = { message: jeton };
         } else {
@@ -205,7 +219,10 @@ async function ouvrirServeur(port = 0): Promise<string> {
         const depotCible = correspondance[1]!;
         const refDemande = (corps as { ref?: string }).ref ?? '';
         const cle = `${depotCible}#${refDemande}`;
-        if (refsExistants.has(cle)) {
+        if (refusCreationRef) {
+          statut = 422;
+          reponse = { message: refusCreationRef };
+        } else if (refsExistants.has(cle)) {
           statut = 422;
           reponse = { message: 'Reference already exists' };
         } else {
@@ -276,6 +293,9 @@ beforeEach(async () => {
   statutJetonParDepot = new Map();
   refsExistants = new Set();
   compteurBlob = 0;
+  pannesBlob = new Map();
+  blobsDemandes = [];
+  refusCreationRef = null;
   compteurTree = 0;
   compteurCommit = 0;
   maintenant = debut;
@@ -557,6 +577,165 @@ describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, (
     const contenu = (blob.corps as { content: string }).content;
     expect(contenu).not.toContain(secret);
     expect(contenu).toContain(MASK);
+  });
+
+  it('ne republie pas un verdict plus ancien quand le bilan récent devient illisible (B1)', async () => {
+    await publierTeteValide({
+      main: '3'.repeat(40),
+      empreinte: '2'.repeat(40),
+      finJob: iso(debut + 1_000),
+    });
+    await publierTeteValide({ finJob: iso(debut + 5_000) });
+
+    expect(await api.publierDepots(config)).toBe(1);
+    const premier = requetes.find(({ chemin }) => chemin === routeGit(nomDepotA, 'git/blobs'));
+    assert(premier, 'blob du verdict absent');
+    expect(JSON.parse((premier.corps as { content: string }).content)).toMatchObject({
+      empreinte: empreinteA,
+      juge_le: iso(debut + 5_000),
+    });
+
+    const trace = JSON.parse(
+      await readFile(join(config.resultats, 'depots', idA, teteA, '.verdict-publie'), 'utf8'),
+    );
+    expect(trace).toMatchObject({ juge_le: iso(debut + 5_000) });
+    expect(trace.empreinte).toMatch(/^[0-9a-f]{64}$/);
+
+    // un résultat du bilan le plus récent devient illisible : le plus ancien redevient candidat
+    await writeFile(join(cheminEmpreinte(idA, teteA, empreinteA), `${jobNom}.json`), '{ tronqué', {
+      mode: 0o600,
+    });
+
+    requetes.length = 0;
+    blobsDemandes.length = 0;
+    // une configuration neuve : rien en mémoire, comme après un redémarrage du service
+    const redemarrage: Config = { ...config };
+    expect(await api.publierDepots(redemarrage)).toBe(0);
+    expect(blobsDemandes).toHaveLength(0);
+    expect(requetes.filter(({ chemin }) => chemin?.startsWith(`/repos/${nomDepotA}/git/`))).toEqual(
+      [],
+    );
+  });
+
+  it('masque un jeton collé à un séparateur dans le journal publié (B2)', async () => {
+    const jeton = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0';
+    await publierTeteValide({ journal: `avant prefix_ghs_${jeton} puis ghs_${jeton}_x fin` });
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const blob = requetes.find(({ chemin }) => chemin === routeGit(nomDepotA, 'git/blobs'));
+    assert(blob, 'blob du verdict absent');
+    const contenu = (blob.corps as { content: string }).content;
+    expect(contenu).not.toContain(jeton);
+    expect(contenu).toContain(`prefix_ghs_${MASK}`);
+    expect(contenu).toContain(`ghs_${MASK}_x`);
+  });
+
+  it('une panne persistante de trace n’arrête ni le dépôt suivant ni le passage suivant (M1)', async () => {
+    await publierTeteValide({ id: idA });
+    await publierTeteValide({ id: idB, finJob: iso(debut + 2_000) });
+    // la trace de la tête du premier dépôt est inécrivable : `rename` échouera à chaque passage
+    await mkdir(join(config.resultats, 'depots', idA, teteA, '.verdict-publie'), { mode: 0o700 });
+
+    const avertissements: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      avertissements.push(args.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' '));
+    });
+
+    expect(await api.publierDepots(config)).toBe(2);
+    const refsA = ({ methode, chemin }: Requete) =>
+      methode === 'POST' && chemin === routeGit(nomDepotA, 'git/refs');
+    expect(requetes.filter(refsA)).toHaveLength(1);
+    expect(
+      requetes.filter(
+        ({ methode, chemin }) => methode === 'POST' && chemin === routeGit(nomDepotB, 'git/refs'),
+      ),
+    ).toHaveLength(1);
+    expect(avertissements.join('\n')).toContain(idA);
+
+    requetes.length = 0;
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(requetes.filter(refsA)).toHaveLength(0);
+    expect(requetes).toHaveLength(0);
+  });
+
+  it('ne publie pas deux fichiers de résultats valides intervertis (M2)', async () => {
+    const autreJob = 'gate-22';
+    await ecrireBilan(idA, teteA, empreinteA, {
+      schema: 'aid-ci-bilan-depot/1',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      jobs: [jobNom, autreJob],
+      conclusion: 'success',
+    });
+    const resultat = (job: string, fin: string) => ({
+      schema: 'aid-ci-resultat-depot/1',
+      depot: idA,
+      tete: teteA,
+      main: mainA,
+      empreinte: empreinteA,
+      job,
+      conclusion: 'success',
+      raison: 'Sortie 0',
+      debut: iso(debut),
+      fin,
+      invocation: 'd'.repeat(32),
+      journal: 'journal ok',
+    });
+    // chaque fichier porte un résultat valide, mais celui de l'autre job
+    await ecrireResultatJob(idA, teteA, empreinteA, jobNom, resultat(autreJob, iso(debut + 2_000)));
+    await ecrireResultatJob(idA, teteA, empreinteA, autreJob, resultat(jobNom, iso(debut + 1_000)));
+
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(requetes).toHaveLength(0);
+  });
+
+  it('ne tient pas le verrou des résultats pendant le réseau, et s’arrête au premier échec d’API (M3)', async () => {
+    await publierTeteValide({ finJob: iso(debut + 1_000) });
+    await publierTeteValide({ tete: '9'.repeat(40), finJob: iso(debut + 2_000) });
+    config.depots = [{ id: idA, nomDepot: nomDepotA }];
+    pannesBlob.set(nomDepotA, { delai: 1_500, statut: 500 });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const publication = api.publierDepots(config);
+    await vi.waitFor(() => expect(blobsDemandes).toHaveLength(1), { timeout: delaiObservation });
+
+    const configAidboard: ConfigPublieur = {
+      api: config.api,
+      depot: 'exemple/aidboard',
+      appId: config.appId,
+      installationId: config.installationId,
+      cle: config.cle,
+      resultats: config.resultats,
+      maintenant: () => maintenant,
+    };
+    const avant = performance.now();
+    expect(await publierTout(configAidboard)).toBe(0);
+    const ecoule = performance.now() - avant;
+
+    expect(await publication).toBe(0);
+    expect(ecoule).toBeLessThan(600);
+    // la tête suivante du dépôt en panne attend le passage suivant
+    expect(blobsDemandes).toEqual([nomDepotA]);
+  });
+
+  it('ne force la ref que sur « Reference already exists » (m1)', async () => {
+    refusCreationRef = 'Validation Failed: ref invalide';
+    await publierTeteValide();
+
+    const avertissements: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      avertissements.push(args.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' '));
+    });
+    expect(await api.publierDepots(config)).toBe(0);
+
+    expect(requetes.filter(({ methode }) => methode === 'PATCH')).toHaveLength(0);
+    const texte = avertissements.join('\n');
+    expect(texte).toContain('422');
+    expect(texte).not.toContain('Validation Failed');
+    expect(texte).not.toContain('ref invalide');
   });
 
   it('la boucle publie à l’intervalle configuré et s’arrête sur abandon', async () => {
