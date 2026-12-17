@@ -1708,8 +1708,11 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
       schema: 'aid-ci-declaration/1',
       jobs: [{ nom: 'long', image: 'node22', etapes: ['echo long'], delaiMinutes: 1 }],
     });
-    const shaActive = await creerBranche(depot, 'aid/active');
+    // `aid/a-active` trie en premier : elle est jugée ; les deux autres, vues au même tour,
+    // attendent, et `aid/attend-1` est la plus ancienne par départage de fil.
+    const shaActive = await creerBranche(depot, 'aid/a-active');
     await creerBranche(depot, 'aid/attend-1');
+    await creerBranche(depot, 'aid/attend-2');
     const uniteActive = nomUniteDepot(
       nomInstanceDepot({ depot: id, tete: shaActive, main: depot.shaMain, job: 'long' }),
     );
@@ -1728,11 +1731,8 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     const avertissements: string[] = [];
     const controleur = new AbortController();
     const original = console.warn;
-    // L'arrêt au premier avertissement borne l'observation à un seul tour : tout ce qui est
-    // collecté vient de la même passe d'alarme.
     console.warn = (...args: unknown[]) => {
       avertissements.push(args.map((arg) => String(arg)).join(' '));
-      controleur.abort();
     };
 
     const boucle = api.superviser(configAlarme, controleur.signal);
@@ -1742,25 +1742,22 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
           true,
         );
       }, 8000);
-      // `attend-1` est vue à `t0`. La seconde attente ne paraît qu'à `t0 + 1000` : elle est
-      // strictement moins ancienne, quel que soit le tour qui la découvre.
-      horloge = t0 + 1000;
-      await creerBranche(depot, 'aid/attend-2');
-      await attendre(250);
-      // Les deux attentes franchissent le seuil au même tour ; une seule doit être signalée.
+      // Les deux attentes franchissent le seuil ensemble, puis plusieurs tours passent :
+      // seule la plus ancienne est signalée, et une seule fois (review Codex sur 5d99fee).
       horloge = t0 + 10_000;
       await attendreCondition(async () => {
         expect(avertissements.length).toBeGreaterThan(0);
       }, 10_000);
+      await attendre(800);
     } finally {
       console.warn = original;
       controleur.abort();
       await boucle;
     }
 
-    expect(avertissements).toHaveLength(1);
-    expect(avertissements[0]).toContain(`${id}:aid/attend-1`);
-    expect(avertissements[0]).not.toContain('attend-2');
+    const alarmes = avertissements.filter((texte) => texte.includes(`${id}:`));
+    expect(alarmes).toHaveLength(1);
+    expect(alarmes[0]).toContain(`${id}:aid/attend-1`);
   }, 20_000);
 });
 

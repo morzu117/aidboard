@@ -874,17 +874,17 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
         }
       }
       const seuilAlarme = config.alarmeAttenteMs ?? ALARME_ATTENTE_MS_DEFAUT;
-      // Une file longue mettrait toutes ses clés au-delà du seuil d'un coup : on n'en signale
-      // que la plus ancienne par tour, les suivantes viendront aux tours d'après si elles
-      // attendent encore. Une clé déjà signalée ne l'est jamais deux fois.
+      // On ne signale que la plus ancienne attente (lab) : elle est choisie parmi toutes les clés
+      // au-delà du seuil, PUIS dédupliquée. Tant qu'elle reste la plus ancienne, rien d'autre
+      // n'est signalé ; une clé déjà signalée ne l'est jamais deux fois (review Codex).
       let plusAncienne: { fil: string; cle: string; depuis: number } | undefined;
       for (const [fil, { cle, depuis }] of decision.etat.vus) {
-        if (alarmees.has(cle) || etat.terminees.has(cle)) continue;
+        if (etat.terminees.has(cle)) continue;
         if (etat.active?.cle === cle || decision.etat.active?.cle === cle) continue;
         if (date - depuis <= seuilAlarme) continue;
         if (!plusAncienne || depuis < plusAncienne.depuis) plusAncienne = { fil, cle, depuis };
       }
-      if (plusAncienne) {
+      if (plusAncienne && !alarmees.has(plusAncienne.cle)) {
         alarmees.add(plusAncienne.cle);
         // Texte fixe : la voie et l'attente, jamais un contenu venu du dépôt.
         console.warn(
