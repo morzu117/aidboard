@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -428,5 +429,155 @@ describe('mode gh : rien ne change', () => {
       expect(ci).toMatchObject({ vraie: true, valeur: { headRefOid: montage.tete } });
       expect(ci.valeur).not.toHaveProperty('source');
     }
+  }, 60_000);
+});
+
+// Un git qui échoue sur la seule lecture du verdict : le reste passe au vrai git.
+async function gitDefaillant(montage: Montage, commande: 'ls-remote' | 'fetch', motif: string) {
+  const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(montage.dossier, 'bin-git');
+  const journal = join(montage.dossier, 'git-refuse.log');
+  await mkdir(bin);
+  await writeFile(journal, '');
+  await writeFile(
+    join(bin, 'git'),
+    `#!/bin/sh
+commande=""
+trouve=0
+for arg in "$@"; do
+  case "$arg" in
+    ls-remote|fetch) [ -z "$commande" ] && commande="$arg" ;;
+  esac
+  case "$arg" in
+    *'${motif}'*) trouve=1 ;;
+  esac
+done
+if [ "$commande" = '${commande}' ] && [ "$trouve" = 1 ]; then
+  echo "$commande" >> '${journal}'
+  echo "fatal: unable to access 'origin': Could not resolve host" >&2
+  exit 128
+fi
+exec '${vrai}' "$@"
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+  return async () => (await readFile(journal, 'utf8')).split('\n').filter(Boolean);
+}
+
+const NOMS_CONDITIONS = [
+  'livraison',
+  'gate',
+  'acceptation',
+  'revue',
+  'fournisseurs',
+  'perimetre',
+  'controles',
+  'tetes',
+  'base',
+  'ci',
+  'sources',
+  'arret',
+  'pr',
+  'protection',
+  'isolation',
+];
+
+describe('lecture du verdict en échec : la relecture du merge aboutit (§9 b)', () => {
+  test.each([
+    ['origin injoignable pour refs/aid-ci', 'ls-remote', null],
+    ['fetch du commit de verdict en échec', 'fetch', 'commit'],
+  ] as const)(
+    '%s : ci illisible, les autres conditions évaluées',
+    async (_cas, commande, cible) => {
+      const montage = await preparer({ verdict: 'success', rollup: [] });
+      const commit = sh(montage.origin, 'rev-parse', `refs/aid-ci/${montage.tete}`);
+      const refus = await gitDefaillant(
+        montage,
+        commande,
+        cible === 'commit' ? commit : 'refs/aid-ci/',
+      );
+      const service = creerService(montage, modeVps());
+
+      await expect(service.tic()).resolves.toBeUndefined();
+
+      // Le faux git a bien refusé la lecture du verdict, et elle seule.
+      expect(await refus()).toContain(commande);
+      // Les conditions de la relecture sont persistées, au complet, sans erreur de passage.
+      const etape = lireDerniere(montage.db, sujetId)!.etat.etapes.at(-1)!;
+      expect(etape.type).toBe('merge');
+      const conditions = etape.conditionsMerge ?? [];
+      expect(conditions.map(({ nom }) => nom)).toEqual(NOMS_CONDITIONS);
+      const parNom = Object.fromEntries(conditions.map((condition) => [condition.nom, condition]));
+      expect(parNom.ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { source: 'vps', lecture: 'illisible', verdict: null },
+      });
+      // Les lectures git et gh voisines ont abouti.
+      for (const nom of ['tetes', 'base', 'sources', 'pr', 'protection'])
+        expect(parNom[nom], nom).toMatchObject({ vraie: true });
+      expect(conditionCi(service)).toMatchObject({ raison: 'illisible' });
+      expect(lireDerniere(montage.db, sujetId)!.etat.constats ?? []).toEqual([]);
+    },
+    30_000,
+  );
+});
+
+describe('reprise après un refus du verdict (§9, D77.6-i)', () => {
+  test('verdict rouge puis vert sur la même tête : la tentative suivante lit le nouveau', async () => {
+    const montage = await preparer({ verdict: 'failure', rollup: [] });
+    const modeCi = modeVps();
+    const service = creerService(montage, modeCi);
+
+    await service.tic();
+
+    expect(conditionCi(service)).toMatchObject({
+      vraie: false,
+      valeur: { source: 'vps', lecture: 'lu', verdict: { conclusion: 'failure' } },
+    });
+    expect(service.lire(sujetId)).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: 'merge_refuse' },
+    });
+
+    // Le VPS rejuge la même tête et déplace refs/aid-ci/<tête> vers un verdict vert.
+    const vert = verdictValide({
+      depot: id,
+      tete: montage.tete,
+      main: montage.go,
+      empreinte: montage.empreinte,
+      conclusion: 'success',
+    });
+    const avant = sh(montage.origin, 'rev-parse', `refs/aid-ci/${montage.tete}`);
+    const apres = publierVerdict(montage.origin, montage.tete, JSON.stringify(vert));
+    expect(apres).not.toBe(avant);
+
+    // Aucun geste humain ne ramène aujourd'hui un merge_refuse en livraison_prete :
+    // on remet l'état comme le font les tests de merge, l'historique intact.
+    const boucle = lireDerniere(montage.db, sujetId)!;
+    expect(boucle.etat.etapes.at(-1)).toMatchObject({ type: 'merge', tentative: 1, issue: 'fail' });
+    boucle.etat.phase = 'livraison_prete';
+    delete boucle.etat.escalade;
+    delete boucle.etat.constats;
+    enregistrer(montage.db, boucle);
+
+    await service.tic();
+
+    const etapes = lireDerniere(montage.db, sujetId)!.etat.etapes;
+    const merges = etapes.filter(({ type }) => type === 'merge');
+    expect(merges.map(({ tentative }) => tentative)).toEqual([1, 2]);
+    // La première tentative garde son refus ; la seconde relit le verdict.
+    expect(merges[0]!.conditionsMerge?.find(({ nom }) => nom === 'ci')).toMatchObject({
+      vraie: false,
+      valeur: { verdict: { conclusion: 'failure' } },
+    });
+    expect(merges[1]!.conditionsMerge?.find(({ nom }) => nom === 'ci')).toMatchObject({
+      vraie: true,
+      valeur: { source: 'vps', lecture: 'lu', verdict: resumeAttendu(vert) },
+    });
+    expect(conditionCi(service)).toMatchObject({ vraie: true });
+    // Le mode est résolu à chaque merge_demarre (D77.6-f).
+    expect(modeCi).toHaveBeenCalledTimes(2);
   }, 60_000);
 });

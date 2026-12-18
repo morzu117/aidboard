@@ -24,6 +24,19 @@ const main = 'b'.repeat(40);
 const empreinte = 'c'.repeat(40);
 const UN_MIO = 1024 * 1024;
 
+// §9 a : le format sha256 dépend de la version locale de git.
+const sha256Disponible = (() => {
+  const dossier = mkdtempSync(join(tmpdir(), 'aid-sonde-sha256-'));
+  try {
+    sh(dossier, 'init', '-q', '--object-format=sha256');
+    return sh(dossier, 'rev-parse', '--show-object-format') === 'sha256';
+  } catch {
+    return false;
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
+})();
+
 const nettoyages: Array<() => void> = [];
 afterEach(() => {
   for (const nettoyer of nettoyages.splice(0).reverse()) nettoyer();
@@ -121,12 +134,37 @@ describe('lireVerdictVps (D77.6-b)', () => {
       sh(montage.clone, 'rev-parse', '--git-path', 'FETCH_HEAD'),
     );
     const fetchHeadAvant = existsSync(fetchHead);
+    // §9 c : refs/remotes/* intact, comparé tel que git le liste.
+    const remotes = () => sh(montage.clone, 'for-each-ref', 'refs/remotes');
+    const remotesAvant = remotes();
+    expect(remotesAvant).toContain('refs/remotes/origin/main');
 
     expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
 
     expect(sh(montage.clone, 'for-each-ref', 'refs/aid-ci')).toBe('');
     expect(montage.refsLocales()).toBe(avant);
     expect(existsSync(fetchHead)).toBe(fetchHeadAvant);
+    expect(remotes()).toBe(remotesAvant);
+  });
+
+  test('laisse refs/remotes/* intact, même si un refspec d’origin couvre refs/aid-ci', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    // Un fetch de la ref par son nom la recopierait ici ; le fetch par SHA, non.
+    sh(
+      montage.clone,
+      'config',
+      '--add',
+      'remote.origin.fetch',
+      '+refs/aid-ci/*:refs/remotes/origin/aid-ci/*',
+    );
+    const remotes = () => sh(montage.clone, 'for-each-ref', 'refs/remotes');
+    const avant = remotes();
+
+    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+
+    expect(remotes()).toBe(avant);
+    expect(sh(montage.clone, 'for-each-ref', 'refs/remotes/origin/aid-ci')).toBe('');
   });
 
   test('refuse un commit de verdict qui a un parent', async () => {
@@ -225,6 +263,41 @@ describe('lireVerdictVps (D77.6-b)', () => {
     sh(montage.clone, 'remote', 'remove', 'origin');
     await lireIllisible(montage);
   });
+
+  test.skipIf(!sha256Disponible)(
+    'rend illisible, sans lever, dans un dépôt au format d’objet sha256 (§9 a)',
+    async () => {
+      const dossier = mkdtempSync(join(tmpdir(), 'aid-verdict-vps-sha256-'));
+      nettoyages.push(() => rmSync(dossier, { recursive: true, force: true }));
+      const origin = join(dossier, 'origin.git');
+      const clone = join(dossier, 'clone');
+      mkdirSync(origin);
+      mkdirSync(clone);
+      sh(origin, 'init', '-q', '--bare', '--object-format=sha256', '-b', 'main');
+      sh(clone, 'init', '-q', '--object-format=sha256', '-b', 'main');
+      expect(sh(clone, 'rev-parse', '--show-object-format')).toBe('sha256');
+      sh(clone, 'remote', 'add', 'origin', origin);
+      commitFile(clone, 'README.md', '# dépôt sha256\n', 'initial');
+      sh(clone, 'push', '-q', '-u', 'origin', 'main');
+      const tete = sh(clone, 'rev-parse', 'HEAD');
+      expect(tete).toMatch(/^[0-9a-f]{64}$/);
+      // Un verdict est bien publié pour cette tête : « absent » n'est pas une réponse.
+      // Fabriqué sur une tête SHA-1 (le nom d'unité l'exige), puis porté sur la tête sha256.
+      const verdict = {
+        ...verdictValide({ depot: id, tete: 'a'.repeat(40), main, empreinte }),
+        tete,
+      };
+      publierVerdict(origin, tete, JSON.stringify(verdict));
+      expect(sh(clone, 'ls-remote', 'origin', `refs/aid-ci/${tete}`)).not.toBe('');
+
+      const lecture = await lireVerdictVps(clone, tete, { id });
+      expect(lecture).toMatchObject({ etat: 'illisible' });
+      const { raison } = lecture as { etat: 'illisible'; raison: string };
+      expect(raison.trim()).not.toBe('');
+      expect(raison).not.toContain(dossier);
+      expect(sh(clone, 'for-each-ref', 'refs/aid-ci')).toBe('');
+    },
+  );
 
   test('rend illisible quand origin est injoignable', async () => {
     const montage = preparer();

@@ -90,6 +90,52 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
     );
   });
 
+  // §9 d (D77.6-h) : aidboard est jugé par les check runs, sans refs/aid-ci/.
+  test('refuse aidboard en vps, avec une erreur qui nomme github.depots', () => {
+    // Témoin : la même entrée sous un autre nom passe ; seul le nom aidboard est refusé.
+    expect(
+      depotsDe(parseConfig('github:\n  depots:\n    morzu117/autre: { ci: vps, id: aidboard }\n')),
+    ).toEqual({ 'morzu117/autre': { ci: 'vps', id: 'aidboard' } });
+    expect(() =>
+      parseConfig('github:\n  depots:\n    morzu117/aidboard: { ci: vps, id: aidboard }\n'),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseConfig('github:\n  depots:\n    morzu117/aidboard: { ci: vps, id: aidboard }\n'),
+    ).toThrow(/github\.depots/);
+  });
+
+  test('refuse en vps tout dépôt nommé aidboard, quel que soit le propriétaire', () => {
+    expect(
+      depotsDe(parseConfig('github:\n  depots:\n    exemple/depot: { ci: vps, id: mon-depot }\n')),
+    ).toEqual({ 'exemple/depot': { ci: 'vps', id: 'mon-depot' } });
+    expect(() =>
+      parseConfig('github:\n  depots:\n    exemple/aidboard: { ci: vps, id: mon-depot }\n'),
+    ).toThrow(/github\.depots/);
+  });
+
+  test('refuse aidboard en vps depuis ~/.aid/config.yaml', () => {
+    const paths = resolvePaths(mkdtempSync(join(tmpdir(), 'aid-cfg-aidboard-')));
+    ensureHome(paths);
+    writeFileSync(
+      paths.config,
+      'github:\n  depots:\n    morzu117/autre: { ci: vps, id: aidboard }\n',
+    );
+    expect(depotsDe(loadConfig(paths))).toEqual({
+      'morzu117/autre': { ci: 'vps', id: 'aidboard' },
+    });
+    writeFileSync(
+      paths.config,
+      'github:\n  depots:\n    morzu117/aidboard: { ci: vps, id: aidboard }\n',
+    );
+    expect(() => loadConfig(paths)).toThrow(/github\.depots/);
+  });
+
+  test('accepte aidboard en gh', () => {
+    expect(
+      depotsDe(parseConfig('github:\n  depots:\n    morzu117/aidboard: { ci: gh }\n')),
+    ).toEqual({ 'morzu117/aidboard': { ci: 'gh' } });
+  });
+
   test('une clé inconnue sous github reste refusée', () => {
     expect(() => parseConfig('github:\n  depot: {}\n')).toThrow('github.depot');
   });
