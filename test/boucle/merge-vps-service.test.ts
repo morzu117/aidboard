@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -646,7 +647,7 @@ async function gitJournalise(montage: Montage, refuserPremiere: boolean) {
     join(bin, 'git'),
     `#!/bin/sh
 for arg in "$@"; do
-  if [ "$arg" = remote.origin.url ]; then
+  if [ "$arg" = remote.origin.url ] || [ "$arg" = --local ]; then
     if [ -e '${drapeau}' ]; then
       rm -f '${drapeau}'
       echo refus >> '${journal}'
@@ -679,6 +680,67 @@ describe('identité du dépôt illisible au démarrage du merge (D77.6-m)', () =
     await service.tic();
 
     expect(await journal()).toEqual(['refus']);
+    expect(modeCi).not.toHaveBeenCalled();
+    const apres = lireDerniere(montage.db, sujetId)!.etat;
+    expect(apres.phase).toBe('livraison_prete');
+    expect(apres.etapes.filter(({ type }) => type === 'merge')).toEqual([]);
+
+    await service.tic();
+
+    expect(modeCi).toHaveBeenCalledWith(repo);
+    expect(lireDerniere(montage.db, sujetId)!.etat.etapes.at(-1)).toMatchObject({
+      type: 'merge',
+      tentative: 1,
+      modeCi: { ci: 'vps', id },
+    });
+    expect(conditionCi(service)).toMatchObject({
+      vraie: true,
+      valeur: { source: 'vps', lecture: 'lu' },
+    });
+  }, 60_000);
+});
+
+// Re-dev 2 (review Codex 2, D77.6-m) : un git qui ne peut pas lire la config locale sort en 1
+// avec un avertissement, comme pour une clé absente ; la lecture suivante réussit.
+async function gitConfigIllisibleUneFois(montage: Montage) {
+  const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(montage.dossier, 'bin-git-illisible');
+  const drapeau = join(montage.dossier, 'config-illisible');
+  await mkdir(bin);
+  await writeFile(drapeau, '');
+  await writeFile(
+    join(bin, 'git'),
+    `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = remote.origin.url ] || [ "$arg" = --local ]; then
+    if [ -e '${drapeau}' ]; then
+      rm -f '${drapeau}'
+      echo "warning: unable to access '.git/config': Is a directory" >&2
+      exit 1
+    fi
+    break
+  fi
+done
+exec '${vrai}' "$@"
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+  return () => !existsSync(drapeau);
+}
+
+describe('config locale illisible au démarrage du merge, sortie 1 (D77.6-m)', () => {
+  test('le merge ne démarre pas à ce tic, puis démarre en vps au suivant', async () => {
+    const montage = await preparer({ verdict: 'success', rollup: [] });
+    const refusee = await gitConfigIllisibleUneFois(montage);
+    const modeCi = vi.fn<(depotGitHub: string | null) => ModeCi>((depotGitHub) =>
+      depotGitHub === repo ? { ci: 'vps', id } : { ci: 'gh' },
+    );
+    const service = creerService(montage, modeCi);
+
+    await service.tic();
+
+    expect(refusee()).toBe(true);
     expect(modeCi).not.toHaveBeenCalled();
     const apres = lireDerniere(montage.db, sujetId)!.etat;
     expect(apres.phase).toBe('livraison_prete');

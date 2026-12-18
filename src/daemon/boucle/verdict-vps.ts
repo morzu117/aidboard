@@ -192,14 +192,16 @@ const ADRESSES_GITHUB = [
  */
 export async function depotGitHubLocal(depot: string): Promise<string | null | 'erreur'> {
   try {
-    const valeur = await gitBoucle(depot, [
-      'config',
-      '--local',
-      '--null',
-      '--get',
-      'remote.origin.url',
-    ]);
-    const adresse = valeur.endsWith('\0') ? valeur.slice(0, -1) : valeur;
+    // `--get` sort en 1 pour une clé absente comme pour une config illisible ; `--list`
+    // sort en 128 sur une erreur de lecture (review Codex 2, D77.6-m).
+    const liste = await gitBoucle(depot, ['config', '--local', '--null', '--list']);
+    // La dernière valeur l'emporte, comme pour `--get` ; une clé sans valeur vaut ''.
+    let adresse = '';
+    for (const entree of liste.split('\0')) {
+      const saut = entree.indexOf('\n');
+      if ((saut === -1 ? entree : entree.slice(0, saut)) === 'remote.origin.url')
+        adresse = saut === -1 ? '' : entree.slice(saut + 1);
+    }
     for (const forme of ADRESSES_GITHUB) {
       const [, proprietaire, nom] = forme.exec(adresse) ?? [];
       if (proprietaire && nom) {
@@ -208,8 +210,7 @@ export async function depotGitHubLocal(depot: string): Promise<string | null | '
       }
     }
     return null;
-  } catch (erreur) {
-    // `git config --get` sort en 1 quand la clé est absente : une lecture réussie, sans URL.
-    return (erreur as { code?: unknown }).code === 1 ? null : 'erreur';
+  } catch {
+    return 'erreur';
   }
 }

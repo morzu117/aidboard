@@ -476,4 +476,55 @@ describe('depotGitHubLocal (D77.6-e)', () => {
     const { dossier } = preparer();
     await expect(depotGitHubLocal(join(dossier, 'absent'))).resolves.toBe('erreur');
   });
+
+  // Re-dev 2 (review Codex 2, D77.6-m) : une config illisible n'est pas une clé absente.
+  test('rend erreur, et non null, quand le fichier de config est un dossier', async () => {
+    const { clone } = preparer();
+    const config = join(clone, '.git', 'config');
+    rmSync(config);
+    mkdirSync(config);
+    await expect(depotGitHubLocal(clone)).resolves.toBe('erreur');
+  });
+
+  // Ce que git 2.54 rend pour `--get` sur une config inaccessible : sortie 1 et un avertissement.
+  test('rend erreur, et non null, quand git sort en 1 avec un diagnostic', async () => {
+    const { dossier, clone } = preparer();
+    sh(clone, 'remote', 'set-url', 'origin', 'https://github.com/exemple/depot.git');
+    const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const bin = join(dossier, 'bin-git-config');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = config ]; then
+    echo "warning: unable to access '.git/config': Is a directory" >&2
+    exit 1
+  fi
+done
+exec '${vrai}' "$@"
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    nettoyages.push(() => vi.unstubAllEnvs());
+    await expect(depotGitHubLocal(clone)).resolves.toBe('erreur');
+  });
+
+  test.each([
+    [
+      ['https://gitlab.com/exemple/depot.git', 'https://github.com/exemple/depot.git'],
+      'exemple/depot',
+    ],
+    [['https://github.com/exemple/depot.git', 'https://gitlab.com/exemple/depot.git'], null],
+    [
+      ['https://github.com/premier/depot.git', 'https://github.com/dernier/depot.git'],
+      'dernier/depot',
+    ],
+  ])('plusieurs remote.origin.url %j : la dernière compte (%s)', async (urls, attendu) => {
+    const { clone } = preparer();
+    sh(clone, 'config', '--unset-all', 'remote.origin.url');
+    for (const url of urls) sh(clone, 'config', '--add', 'remote.origin.url', url);
+    expect(await depotGitHubLocal(clone)).toBe(attendu);
+  });
 });
