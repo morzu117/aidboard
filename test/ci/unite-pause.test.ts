@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -34,6 +35,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // - /run/user/ devient <racine>/run/user/ ;
 // - « chown root:root » devient « chown <uid>:<gid> » du test, non root ;
 // - « -u aid-ci » (pkill, pgrep) devient « -u <uid> » du test.
+// Review Codex 2, constat 1 : aucun test ne signale un processus qu'il n'a pas créé. pkill et pgrep
+// sont ceux de <racine>/faux-bin, en tête du PATH : ils n'agissent que sur les pid lancés par la
+// fixture (pid et starttime notés dans <racine>/fixture-pids), jamais sur une vraie pause Podman.
+// Le test vérifie que l'unité les appelle sans chemin, qu'ils sont bien résolus vers les faux, et
+// qu'un témoin hors fixture, de même cmdline, survit.
 // /proc reste le vrai /proc. AID_CI_UID et AID_CI_CATATONIT viennent de l'environnement, comme du
 // drop-in de l'hôte.
 
@@ -106,18 +112,23 @@ describe.skipIf(!linux)(
         .replaceAll(`${racine}/run-aid-ci-pause`, '')
         .replaceAll(`${racine}/run/user/`, '');
       expect(reste).not.toMatch(/\/run\/|root:root|-u aid-ci\b/);
+      // Constat 1 : pkill et pgrep sans chemin, donc résolus vers les faux de la fixture.
+      expect(adapte).not.toMatch(/\/p(?:kill|grep)\b/);
       return adapte;
     }
+
+    const environnementDe = (env: Record<string, string> = {}) => ({
+      PATH: `${join(racine, 'faux-bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      AID_CI_UID: String(uid),
+      AID_CI_CATATONIT: catatonit,
+      FIXTURE: racine,
+      ...env,
+    });
 
     function lancer(cle: string, rang = 0, env: Record<string, string> = {}) {
       const commande = commandes[cle]?.[rang];
       expect(commande, `${cle}[${rang}]`).toBeDefined();
-      const environnement = {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        AID_CI_UID: String(uid),
-        AID_CI_CATATONIT: catatonit,
-        ...env,
-      };
+      const environnement = environnementDe(env);
       if (commande!.script !== undefined) {
         return spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', adapter(commande!.script)], {
           encoding: 'utf8',
@@ -135,7 +146,12 @@ describe.skipIf(!linux)(
     const reperer = () => lancer('ExecStartPre', 2);
     const verifier = (env: Record<string, string> = {}) => lancer('ExecStartPost', 0, env);
 
-    function lancerProcessus(executable: string, args: string[], argv0?: string): ChildProcess {
+    function lancerProcessus(
+      executable: string,
+      args: string[],
+      argv0?: string,
+      fixture = true,
+    ): ChildProcess {
       const enfant = spawn(executable, args, {
         argv0,
         stdio: ['pipe', 'ignore', 'ignore'],
@@ -143,6 +159,10 @@ describe.skipIf(!linux)(
       });
       enfants.push(enfant);
       expect(enfant.pid).toBeGreaterThan(0);
+      // Constat 1 : seuls les pid notés ici sont visibles des faux pkill et pgrep.
+      if (fixture) {
+        appendFileSync(join(racine, 'fixture-pids'), `${enfant.pid} ${debut(enfant.pid!)}\n`);
+      }
       return enfant;
     }
     const fausPause = (executable = catatonit) => lancerProcessus(executable, ['-P'], 'catatonit');
@@ -172,6 +192,69 @@ describe.skipIf(!linux)(
       copyFileSync(realpathSync('/bin/bash'), catatonit);
       chmodSync(catatonit, 0o755);
       enfants = [];
+      // Constat 1 : faux pkill et pgrep, limités aux pid de la fixture (même pid, même starttime,
+      // vivant, uid et cmdline comme le vrai -u et -f). Toute autre option est refusée.
+      mkdirSync(join(racine, 'faux-bin'));
+      writeFileSync(join(racine, 'fixture-pids'), '');
+      const faux = `#!/bin/bash
+set -u
+nom=\${0##*/}
+printf '%s %s\\n' "$nom" "$*" >>"$FIXTURE/appels"
+signal=TERM
+proprietaire=
+motif=
+complet=0
+while (( $# )); do
+    case $1 in
+        -KILL) signal=KILL; shift ;;
+        -u) proprietaire=$2; shift 2 ;;
+        -f) complet=1; shift ;;
+        -*) exit 2 ;;
+        *) motif=$1; shift ;;
+    esac
+done
+[[ $complet == 1 && -n $motif && $proprietaire =~ ^[0-9]+$ ]] || exit 2
+resultat=1
+while read -r pid naissance; do
+    stat=$(cat -- "/proc/$pid/stat" 2>/dev/null) || continue
+    read -r -a champs <<<"\${stat##*) }"
+    [[ \${champs[19]:-} == "$naissance" && \${champs[0]:-} != Z ]] || continue
+    effectif=
+    while read -r cle reel eff _; do
+        if [[ $cle == Uid: ]]; then effectif=$eff; fi
+    done <"/proc/$pid/status"
+    [[ $effectif == "$proprietaire" ]] || continue
+    ligne=$(tr '\\0' ' ' <"/proc/$pid/cmdline")
+    [[ \${ligne% } =~ $motif ]] || continue
+    resultat=0
+    if [[ $nom == pkill ]]; then kill "-$signal" -- "$pid"; fi
+done <"$FIXTURE/fixture-pids"
+exit "$resultat"
+`;
+      for (const nom of ['pkill', 'pgrep']) {
+        writeFileSync(join(racine, 'faux-bin', nom), faux);
+        chmodSync(join(racine, 'faux-bin', nom), 0o755);
+      }
+      // Constat 4 : faux timeout. Avec REMPLACEMENT, il remplace pause.pid une seule fois, juste
+      // avant la lecture, par un lien ou une FIFO : le cas posé après la vérification.
+      const vraiTimeout = spawnSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf8' });
+      writeFileSync(
+        join(racine, 'faux-bin', 'timeout'),
+        `#!/bin/bash
+set -eu
+cible=$FIXTURE/run/user/${uid}/libpod/tmp/pause.pid
+if [[ -n \${REMPLACEMENT:-} && ! -e $FIXTURE/remplace && " $* " == *" $cible "* ]]; then
+    touch -- "$FIXTURE/remplace"
+    rm -f -- "$cible"
+    case $REMPLACEMENT in
+        lien) ln -s -- "$FIXTURE/pid-ailleurs" "$cible" ;;
+        fifo) mkfifo -- "$cible" ;;
+    esac
+fi
+exec ${vraiTimeout.stdout.trim()} "$@"
+`,
+      );
+      chmodSync(join(racine, 'faux-bin', 'timeout'), 0o755);
     });
 
     afterEach(() => {
@@ -328,7 +411,7 @@ describe.skipIf(!linux)(
       const pause = fausPause();
       const commande = adapter(commandes.ExecStartPost![0]!.script!);
       const execution = spawn('/bin/bash', ['-euo', 'pipefail', '-c', commande], {
-        env: { PATH: process.env.PATH, AID_CI_UID: String(uid), AID_CI_CATATONIT: catatonit },
+        env: environnementDe(),
         stdio: 'ignore',
       });
       const fin = new Promise<number | null>((resultat) => execution.once('close', resultat));
@@ -391,6 +474,57 @@ describe.skipIf(!linux)(
       );
     });
 
+    // Review Codex 2, constat 1 : un processus hors fixture, de même exécutable et de même cmdline
+    // qu'une pause, survit au démarrage ; pkill et pgrep sont bien les faux de la fixture.
+    it('ExecStartPre épargne un témoin hors fixture de même cmdline (constat 1)', async () => {
+      const resolus = spawnSync('bash', ['-c', 'command -v pkill pgrep'], {
+        encoding: 'utf8',
+        env: environnementDe(),
+      });
+      expect(resolus.stdout.trim().split('\n')).toEqual([
+        join(racine, 'faux-bin', 'pkill'),
+        join(racine, 'faux-bin', 'pgrep'),
+      ]);
+      const temoin = lancerProcessus(catatonit, ['-P'], 'catatonit', false);
+      const pause = fausPause();
+      await attendreQue(() => {
+        try {
+          return readFileSync(`/proc/${temoin.pid}/cmdline`, 'utf8') === 'catatonit\0-P\0';
+        } catch {
+          return false;
+        }
+      });
+
+      demarrer();
+
+      expect(vivant(pause.pid!)).toBe(false);
+      expect(vivant(temoin.pid!)).toBe(true);
+      const appels = readFileSync(join(racine, 'appels'), 'utf8');
+      expect(appels).toMatch(new RegExp(`^pkill -KILL -u ${uid} -f \\^catatonit -P\\$$`, 'm'));
+      expect(appels).toMatch(new RegExp(`^pgrep -u ${uid} -f \\^catatonit -P\\$$`, 'm'));
+    });
+
+    // Review Codex 2, constat 4 : pause.pid remplacé juste avant sa lecture, après tout contrôle
+    // préalable du chemin. Le lecteur ouvre sans suivre de lien et vérifie le descripteur ouvert.
+    it.each(['lien', 'fifo'])(
+      'refuse un pause.pid remplacé par un %s juste avant la lecture, sans bloquer (constat 4)',
+      (remplacement) => {
+        demarrer();
+        const pause = fausPause();
+        writeFileSync(fichierPid(), `${pause.pid}\n`);
+        writeFileSync(join(racine, 'pid-ailleurs'), `${pause.pid}\n`);
+
+        const debutEssai = Date.now();
+        const execution = verifier({ REMPLACEMENT: remplacement });
+
+        expect(existsSync(join(racine, 'remplace'))).toBe(true);
+        expect(execution.status).not.toBe(0);
+        expect(existsSync(enregistrement())).toBe(false);
+        // Une FIFO ouverte en bloquant coûterait les 5 s du timeout dès le premier essai.
+        expect(Date.now() - debutEssai).toBeLessThan(4_500);
+      },
+    );
+
     it('ExecStop tue le processus enregistré, ExecStopPost supprime l’enregistrement', () => {
       demarrer();
       const pause = fausPause();
@@ -419,6 +553,16 @@ describe.skipIf(!linux)(
         // Le pid 1 appartient à root : le cas d'un pid réutilisé par un processus privilégié, à la
         // même starttime que l'enregistrement. Sans le +, le kill s'exécute sous l'uid du test.
         expect(statSync('/proc/1').uid).not.toBe(uid);
+        // Review Codex 2, constat 1 : le noyau doit refuser ce kill. Aucun des uid du pid 1 n'est
+        // celui du test, et le test n'a pas CAP_KILL (bit 5 de CapEff).
+        const statusUn = readFileSync('/proc/1/status', 'utf8');
+        const uidsUn = /^Uid:\s+(.*)$/m.exec(statusUn)![1]!.split(/\s+/);
+        expect(uidsUn).not.toContain(String(uid));
+        expect(uidsUn).not.toContain(String(process.geteuid?.()));
+        const capacites = /^CapEff:\s+([0-9a-f]+)$/m.exec(
+          readFileSync('/proc/self/status', 'utf8'),
+        );
+        expect(BigInt(`0x${capacites![1]}`) & 32n).toBe(0n);
         mkdirSync(join(racine, 'run-aid-ci-pause'));
         writeFileSync(enregistrement(), `1 ${debut(1)}\n`);
 

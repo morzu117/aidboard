@@ -145,7 +145,7 @@ passage est refusé (`unité-pause-absente`), sans mémoriser la tête : une foi
 l'unité installée par root, la même tête se déploie.
 
 Le déployeur résout aussi le binaire `catatonit` de Podman : le premier fichier
-ordinaire, sans lien, propriété de root et non modifiable par d'autres, parmi
+ordinaire, sans lien, propriété de root, non modifiable par d'autres et exécutable par tous, parmi
 `/usr/libexec/podman/catatonit`, `/usr/lib/podman/catatonit` et `/usr/bin/catatonit`.
 Il l'écrit dans le drop-in de la pause (`AID_CI_CATATONIT`). Sans binaire, le passage
 est refusé (`catatonit-absent`), sans mémoriser la tête. Le marqueur
@@ -153,7 +153,8 @@ est refusé (`catatonit-absent`), sans mémoriser la tête. Le marqueur
 inchangée, une unité ou un drop-in qui en diffère repasse par la bascule et le
 redémarrage, et une unité absente est refusée avant toute sortie anticipée. Le
 marqueur n'est publié qu'une fois les sondes passées et le superviseur relancé ; une
-annulation le laisse tel quel.
+annulation, même par une interruption qui suit sa publication, rétablit l'ancien
+marqueur ou son absence.
 
 Le déployeur se met à jour en relançant l'installateur depuis un clone vérifié
 par l'administrateur. Pour modifier les unités de base `aid-ci-job@.service`
@@ -176,7 +177,7 @@ Le noyau est la dernière barrière entre le code d'une PR et l'hôte (DM130). I
 ## Après un reboot
 
 `aid-ci-podman-pause.service` crée le processus pause de Podman au boot, avant tout
-job. Un job ne le crée jamais. Vérifier en root, avant de compter sur les jobs :
+job. Le lanceur ne le crée pas lui-même : il exige le processus enregistré par l'unité. Vérifier en root, avant de compter sur les jobs :
 
 - `systemctl status aid-ci-podman-pause.service` est `active (exited)`, sans processus : Podman range le processus pause dans un scope `podman-pause-*.scope` du gestionnaire utilisateur d'`aid-ci`, hors de l'unité.
 - `/run/aid-ci-pause/identite`, propriété de root, contient `<PID> <STARTTIME>`, et `/run/user/<UID>/libpod/tmp/pause.pid` contient le même `<PID>`.
@@ -184,9 +185,13 @@ job. Un job ne le crée jamais. Vérifier en root, avant de compter sur les jobs
 - Le champ 22 de `/proc/<PID>/stat` vaut `<STARTTIME>`, la ligne `Uid:` de `/proc/<PID>/status` commence par l'UID d'`aid-ci`, et `/proc/<PID>/root/tmp` existe.
 - Deux jobs à la suite passent pasta.
 
-Si un point manque, chaque job finit en panne de l'hôte, avec « Processus pause de Podman absent, hors de son unité, ou /tmp perdu » dans son journal. Le lanceur ne recrée jamais le processus pause. Arrêter `aid-ci-statut.service`, vérifier qu'aucun job n'est actif, puis `systemctl restart aid-ci-podman-pause.service` et redémarrer le superviseur.
+Si un point manque, chaque job finit en panne de l'hôte, avec « Processus pause de Podman absent, hors de son unité, ou /tmp perdu » dans son journal. Le lanceur ne relance pas le processus pause. Arrêter `aid-ci-statut.service`, vérifier qu'aucun job n'est actif, puis `systemctl restart aid-ci-podman-pause.service` et redémarrer le superviseur.
 
-Le lanceur refait la vérification juste avant chaque appel à `podman`, nettoyage compris. Deux risques résiduels sont admis. Rien n'empêche Podman de recréer la pause si elle disparaît entre la vérification et l'appel : le job suivant tombe alors en panne de l'hôte, ce qui se voit. Et un `aid-ci` compromis qui lancerait le vrai `catatonit -P` entre le repère et la vérification de l'unité serait enregistré ; l'unité ne démarre que sans job actif, au boot ou par le déployeur qui a arrêté le superviseur.
+Le lanceur refait la vérification juste avant chaque appel à `podman`, nettoyage compris. Deux risques résiduels sont admis. Rien n'empêche Podman de recréer la pause si elle disparaît entre la vérification et l'appel : le job suivant tombe alors en panne de l'hôte, ce qui se voit. Et un `aid-ci` compromis qui lancerait le vrai `catatonit -P` entre le repère et la vérification de l'unité serait enregistré.
+
+Règle d'exploitation, et non garantie technique : ne démarrer ou redémarrer `aid-ci-podman-pause.service` que sans job actif. Le déployeur la respecte, puisqu'il arrête le superviseur et revérifie l'absence de job avant le redémarrage. Mais le job et le superviseur ont `Requires=` sur l'unité pause : activer l'un d'eux démarre implicitement l'unité si elle est arrêtée, sans qu'aucun contrôle local à l'unité vérifie l'absence de job.
+
+Deux limites de la vérification sont admises. Le repère de temps a la granularité de `/proc/uptime` et des ticks d'horloge, soit environ 10 ms : un processus né jusqu'à 10 ms avant le repère peut passer la comparaison. Et `pause.pid` appartient à `aid-ci`, qui peut le remplacer à tout moment : chaque lecture, ouverte sans suivre de lien, ne vaut que pour l'instant où elle est faite. Un remplacement après la vérification de l'unité, de la sonde ou de la garde n'est vu qu'à la lecture suivante, où le pid lu doit encore égaler celui de l'enregistrement de root.
 
 ## Migration depuis l'unité provisoire
 
@@ -194,7 +199,7 @@ La réparation du 18 décembre a recréé le processus pause hors d'un job, par 
 
 1. `systemctl stop aid-ci-statut.service`, puis vérifier qu'aucune unité `aid-ci-job@` n'est active.
 2. Copier l'unité pause comme à l'étape 7 de l'installation, puis `systemctl daemon-reload` et `systemctl enable aid-ci-podman-pause.service`, sans encore la démarrer.
-3. Arrêter l'unité provisoire : `systemctl stop aid-ci-pause-provisoire.service`. Son arrêt ne tue pas le processus pause, rangé hors de son cgroup : lire son PID dans `/run/user/<UID>/libpod/tmp/pause.pid`, vérifier dans `/proc/<PID>/status` qu'il s'agit de `catatonit` sous l'UID d'`aid-ci`, puis le tuer. À défaut, l'`ExecStartPre` de l'unité pause le tue au démarrage.
+3. Arrêter l'unité provisoire : `systemctl stop aid-ci-pause-provisoire.service`. Son arrêt ne tue pas le processus pause, rangé hors de son cgroup. Ne pas le tuer à la main en root : c'est l'`ExecStartPre` de l'unité pause, exécuté sous `aid-ci`, qui le tue à son démarrage, à l'étape suivante.
 4. `systemctl start aid-ci-deploie.service` : le déployeur produit le drop-in de la pause, démarre l'unité et la sonde. Si le drop-in existait déjà, `systemctl restart aid-ci-podman-pause.service`.
 5. Faire les vérifications de la section « Après un reboot », puis `systemctl start aid-ci-statut.service`.
 

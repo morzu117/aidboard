@@ -430,8 +430,15 @@ it('enregistre, tue et vérifie le processus pause par des commandes en ligne (D
   expect(post).toMatch(/\/exe\b/);
   expect(post).toMatch(/\/cmdline\b/);
   expect(post).toMatch(/\bUid\b/);
-  // Constat 3 : lecture bornée sous timeout.
-  expect(post).toContain('timeout 5 head -c 32');
+  // Constat 3 : lecture bornée sous timeout. Review Codex 2, constat 4 : par python3 -I, ouverte
+  // sans suivre de lien puis vérifiée sur le descripteur, au lieu de -f, ! -L puis head -c 32.
+  expect(post).toContain('timeout 5 python3 -I -c');
+  expect(post).toContain('os.O_NOFOLLOW');
+  expect(post).toContain('os.O_NONBLOCK');
+  expect(post).toContain('stat.S_ISREG(os.fstat(fd).st_mode)');
+  expect(post).toContain('os.read(fd, 33)');
+  expect(post).toContain('len(d) <= 32');
+  expect(post).not.toMatch(/\bhead -c 32\b/);
   expect(post).toContain('/run/aid-ci-pause');
   expect(post).toContain(identite);
   expect(post).toMatch(/\b0?755\b/);
@@ -518,4 +525,30 @@ it('fait construire les images après le démarrage et la vérification de la pa
   expect(etape(5)).toMatch(/pause démarrée et vérifiée/);
   expect(etape(7)).toMatch(/seulement ensuite la construction des images/);
   expect(etape(7)).toMatch(/ExecStartPre/);
+});
+
+// Review Codex 2, constat 2 : la migration ne prescrit plus de kill à la main en root.
+it('migre depuis l’unité provisoire sans kill à la main : arrêt, puis démarrage de l’unité', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const titre = /^#{1,6}\s+Migration depuis l'unité provisoire.*$/m.exec(guide);
+  expect(titre).not.toBeNull();
+  const suite = guide.slice(titre!.index + titre![0].length);
+  const section = suite.slice(0, suite.search(/^#{1,6}\s/m));
+  expect(section).toContain('systemctl stop aid-ci-pause-provisoire.service');
+  expect(section).not.toMatch(/\bkill\b|puis le tuer|\/proc\/<PID>\/status/);
+  expect(section).toMatch(/ExecStartPre[^.]*sous `aid-ci`[^.]*le tue/);
+});
+
+// Review Codex 2, constat 6 : pas de garantie absolue ; Requires= et les limites documentés.
+it('ne surestime pas les garanties de l’unité pause', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const { commentaires } = await lireSections(`ci/systemd/${unitePause}`);
+  for (const texte of [guide, commentaires]) {
+    expect(texte).not.toMatch(/ne le crée jamais|ne démarre que sans job actif/);
+    expect(texte).toMatch(/Requires=[^.]*implicitement/);
+    expect(texte).toMatch(/10 ms/);
+  }
+  expect(guide).toMatch(/Règle d'exploitation, et non garantie technique/);
+  expect(guide).toMatch(/`pause.pid` appartient à `aid-ci`, qui peut le remplacer à tout moment/);
+  expect(commentaires).toMatch(/Règle d'exploitation, et non garantie/);
 });
