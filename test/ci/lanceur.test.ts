@@ -27,6 +27,10 @@ interface Config {
   seuilDisque: number;
   placeLibre: (dossier: string) => number;
   delaiMinutes?: number;
+  // 77.4.5 (D77.4-ag) : injections de la garde du processus pause.
+  repertoireExecution?: string;
+  proc?: string;
+  lireFichier?: (chemin: string) => Promise<string>;
 }
 
 interface Appel {
@@ -46,6 +50,9 @@ interface Scenario {
 }
 
 const delaiTest = 15_000;
+// 77.4.5 (D77.4-ag) : la raison fixe de la garde et le cgroup de l'unité pause.
+const raisonPause = 'Processus pause de Podman absent, hors de son unité, ou /tmp perdu';
+const cgroupPause = '0::/system.slice/aid-ci-podman-pause.service\n';
 
 function scriptFauxOutils(racine: string, gitSysteme: string): string {
   const parametres = JSON.stringify({ racine, gitSysteme, sha, autreSha, messageConteneur });
@@ -245,6 +252,13 @@ describe('lanceur de CI locale (75.3b)', () => {
       placeLibre: () => seuilDisque,
     };
     await scenariser({});
+    // 77.4.5 : un processus pause sain, tenu par son unité, sous un faux runtime et un faux /proc.
+    config.repertoireExecution = join(racine, 'run');
+    config.proc = join(racine, 'proc');
+    await mkdir(join(racine, 'run', 'libpod', 'tmp'), { recursive: true });
+    await writeFile(join(racine, 'run', 'libpod', 'tmp', 'pause.pid'), '4242');
+    await mkdir(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true });
+    await writeFile(join(racine, 'proc', '4242', 'cgroup'), cgroupPause);
     vi.stubEnv('PATH', config.chemin);
     for (const [nom, valeur] of Object.entries(temoins)) vi.stubEnv(nom, valeur);
   }, delaiTest);
@@ -658,6 +672,130 @@ describe('lanceur de CI locale (75.3b)', () => {
       );
       for (const etape of JOBS.find(({ cle }) => cle === 'gate-22')!.etapes)
         expect(entete).toContain(etape);
+    },
+    delaiTest,
+  );
+
+  // 77.4.5 (D77.4-ag) : avant tout podman, le processus pause doit exister, appartenir à
+  // aid-ci-podman-pause.service et voir son /tmp. Sinon panne de l'hôte, sans jamais le recréer.
+  async function executerGarde(cle = 'gate-22') {
+    const journal: string[] = [];
+    const espion = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      journal.push(args.map(String).join(' '));
+    });
+    try {
+      const code = await executer(cle);
+      return { code, journal: journal.join('\n') };
+    } finally {
+      espion.mockRestore();
+    }
+  }
+
+  const pid = () => join(racine, 'run', 'libpod', 'tmp', 'pause.pid');
+  const cgroup = () => join(racine, 'proc', '4242', 'cgroup');
+
+  it.each([
+    ['pause.pid absent', () => rm(pid())],
+    ['pause.pid vide', () => writeFile(pid(), '')],
+    ['pause.pid non numérique', () => writeFile(pid(), 'self')],
+    ['pause.pid hors de /proc', () => writeFile(pid(), '../4242')],
+    ['processus pause disparu', () => writeFile(pid(), '4243')],
+    [
+      'processus dans une portée utilisateur',
+      () =>
+        writeFile(
+          cgroup(),
+          '0::/user.slice/user-1234.slice/user@1234.service/user.slice/podman-pause-1a2b3c4d.scope\n',
+        ),
+    ],
+    [
+      'processus dans le cgroup d’un job',
+      () =>
+        writeFile(
+          cgroup(),
+          '0::/system.slice/system-aid\\x2dci\\x2djob.slice/aid-ci-job@exemple.service\n',
+        ),
+    ],
+    [
+      'processus dans un cgroup au nom voisin',
+      () => writeFile(cgroup(), '0::/system.slice/aid-ci-podman-pause.service.bak\n'),
+    ],
+    ['cgroup vide', () => writeFile(cgroup(), '')],
+    [
+      '/proc/<pid>/root/tmp absent',
+      () => rm(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true }),
+    ],
+    [
+      '/proc illisible par le lecteur injecté',
+      async () => {
+        const proc = join(racine, 'proc');
+        config.lireFichier = async (chemin: string) => {
+          if (resolve(chemin).startsWith(proc + '/')) {
+            throw Object.assign(new Error(`EACCES: ${chemin}`), { code: 'EACCES' });
+          }
+          return await readFile(chemin, 'utf8');
+        };
+      },
+    ],
+    [
+      'runtime non configuré',
+      async () => {
+        delete config.repertoireExecution;
+      },
+    ],
+  ] as const)(
+    'rend 86 avec la raison fixe, sans clone ni podman, si %s',
+    async (_cas, preparer) => {
+      await preparer();
+      const { code, journal } = await executerGarde();
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal).toContain(raisonPause);
+      const appels = await historique();
+      expect(appels.filter(({ outil }) => outil === 'podman')).toEqual([]);
+      // Choix du testeur : la garde passe avant tout appel externe, clone compris.
+      expect(appels).toEqual([]);
+      expect(await readdir(config.travail)).toEqual([]);
+      // La garde ne recrée jamais le processus pause.
+      if (_cas === 'pause.pid absent') {
+        expect(await readdir(join(racine, 'run', 'libpod', 'tmp'))).toEqual([]);
+      }
+    },
+    delaiTest,
+  );
+
+  it.skipIf(process.getuid?.() === 0)(
+    'rend 86 avec la raison fixe si /proc/<pid> est illisible',
+    async () => {
+      const dossier = join(racine, 'proc', '4242');
+      await chmod(dossier, 0o000);
+      try {
+        const { code, journal } = await executerGarde();
+        expect(code).toBe(CODE_PANNE_HOTE);
+        expect(journal).toContain(raisonPause);
+        expect(await historique()).toEqual([]);
+      } finally {
+        await chmod(dossier, 0o755);
+      }
+    },
+    delaiTest,
+  );
+
+  it(
+    'lance le job quand le processus pause est sain, et lit /proc par le lecteur injecté',
+    async () => {
+      const lus: string[] = [];
+      config.lireFichier = async (chemin: string) => {
+        lus.push(resolve(chemin));
+        return await readFile(chemin, 'utf8');
+      };
+      const { code, journal } = await executerGarde();
+      expect(code).toBe(0);
+      expect(journal).not.toContain(raisonPause);
+      expect(lus).toContain(join(racine, 'proc', '4242', 'cgroup'));
+      expect(lus).toContain(pid());
+      const appels = await historique();
+      expect(appels.some(({ outil, argv }) => outil === 'podman' && argv[0] === 'run')).toBe(true);
+      await verifierNettoyage();
     },
     delaiTest,
   );

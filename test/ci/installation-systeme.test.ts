@@ -305,3 +305,120 @@ it('décrit l’installation, les gestes 4 bis et l’ordre DM129 puis la mise �
   // La garde du dépôt couvre également docs/ dès que le guide est suivi par git.
   verifierNeutralite(guide);
 });
+
+// 77.4.5 : le processus pause de Podman tenu par une unité dédiée (D77.4-ac, ad, ai, aj).
+const unitePause = 'aid-ci-podman-pause.service';
+
+async function lireSections(chemin: string) {
+  const texte = await lire(chemin);
+  const sections = texte.replace(/\\\r?\n/g, ' ').split(/^\s*\[(.+)\]\s*$/m);
+  const valeurs = (section: string, cle: string) =>
+    sections
+      .flatMap((corps, index) =>
+        index % 2 === 0 && sections[index - 1] === section ? [corps] : [],
+      )
+      .flatMap((corps) => corps.split(/\r?\n/))
+      .map((ligne) => ligne.trim())
+      .filter((ligne) => ligne.startsWith(cle + '='))
+      .map((ligne) => ligne.slice(cle.length + 1).trim());
+  // Les dépendances d'unité acceptent une liste séparée par des espaces.
+  const liste = (section: string, cle: string) =>
+    valeurs(section, cle).flatMap((valeur) => valeur.split(/\s+/).filter(Boolean));
+  const commentaires = texte
+    .split('\n')
+    .filter((ligne) => /^\s*[#;]/.test(ligne))
+    .join(' ');
+  return { texte, valeurs, liste, commentaires };
+}
+
+it('crée le processus pause dans une unité oneshot dédiée, sans PrivateTmp ni Restart (D77.4-ac)', async () => {
+  const { texte, valeurs, commentaires } = await lireSections(`ci/systemd/${unitePause}`);
+  expect(valeurs('Service', 'Type')).toEqual(['oneshot']);
+  expect(valeurs('Service', 'RemainAfterExit')).toEqual(['yes']);
+  expect(valeurs('Service', 'User')).toEqual(['aid-ci']);
+  expect(valeurs('Service', 'KillMode')).toEqual(['control-group']);
+  expect(valeurs('Service', 'WorkingDirectory')).toEqual(['/']);
+  expect(valeurs('Service', 'ExecStart')).toEqual(['/usr/bin/podman unshare true']);
+  expect(valeurs('Service', 'ProtectSystem')).toEqual(['strict']);
+  expect(valeurs('Service', 'ProtectHome')).toEqual(['tmpfs']);
+  expect(valeurs('Service', 'ReadWritePaths')).toEqual(['/var/lib/aid-ci']);
+  expect(valeurs('Install', 'WantedBy')).toEqual(['multi-user.target']);
+  // Les conteneurs vivent dans l'espace de montage de cette unité : son /tmp ne doit pas disparaître.
+  expect(texte).not.toMatch(/^\s*PrivateTmp\s*=/m);
+  expect(texte).not.toMatch(/^\s*Restart(?:Sec)?\s*=/m);
+  // Le runtime dépend de l'UID de l'hôte : il vient du drop-in produit par deploie.sh.
+  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/XDG_RUNTIME_DIR/);
+  // DM138 : newuidmap est setuid, comme pour le job.
+  expect(valeurs('Service', 'NoNewPrivileges').join(' ')).not.toMatch(/\b(?:yes|true|on|1)\b/i);
+  expect(valeurs('Service', 'RestrictSUIDSGID').join(' ')).not.toMatch(/\b(?:yes|true|on|1)\b/i);
+  // Condition 4 du lab : redémarrer l'unité tue les conteneurs en cours.
+  expect(commentaires).toMatch(/\brestart\b/i);
+  expect(commentaires).toMatch(/conteneurs?/i);
+  expect(commentaires).toMatch(/\bjobs?\b/i);
+  verifierNeutralite(texte);
+});
+
+it('fait dépendre le job et le statut de l’unité pause (D77.4-ad)', async () => {
+  const job = await lireSections('ci/systemd/aid-ci-job@.service');
+  expect(job.liste('Unit', 'Requires')).toContain(unitePause);
+  expect(job.liste('Unit', 'After')).toContain(unitePause);
+
+  const statut = await lireSections(`ci/systemd/${compteStatut}.service`);
+  expect(statut.liste('Unit', 'Wants')).toContain(unitePause);
+  expect(statut.liste('Unit', 'After')).toContain(unitePause);
+  // Le statut ne doit pas tomber avec la pause : Wants, pas Requires.
+  expect(statut.liste('Unit', 'Requires')).not.toContain(unitePause);
+  expect(statut.liste('Unit', 'BindsTo')).not.toContain(unitePause);
+});
+
+it('garde PrivateTmp au job et dit qu’il ne protège plus que le client Podman (D77.4-ai)', async () => {
+  const { valeurs, commentaires } = await lireSections(
+    'ci/systemd/aid-ci-job@.service.d/50-durcissement.conf',
+  );
+  expect(valeurs('Service', 'PrivateTmp')).toEqual(['yes']);
+  expect(commentaires).toMatch(/client[^#]{0,40}podman/i);
+  expect(commentaires).toMatch(/pause/i);
+});
+
+it('documente l’unité pause, les gestes root et la vérification après un reboot (D77.4-aj)', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  // Une étape court jusqu'à l'étape suivante, sous-puces comprises (première liste numérotée).
+  const etape = (numero: number) =>
+    guide.match(new RegExp(`^${numero}\\.\\s[\\s\\S]*?(?=^\\d+\\.\\s|^#)`, 'm'))?.[0] ?? '';
+
+  // Étape 7 : l'unité pause est copiée avec les autres, puis activée et démarrée.
+  expect(etape(7)).toContain(`ci/systemd/${unitePause}`);
+  expect(etape(7)).toMatch(/systemctl enable --now aid-ci-podman-pause\.service/);
+  // Condition 3 du lab : le linger d'aid-ci reste à l'étape 2.
+  expect(etape(2)).toMatch(/loginctl enable-linger aid-ci\b/);
+
+  // La règle polkit et les unités de base sont des gestes root, que le timer ne déploie pas.
+  const phrases = guide.split(/(?<=[.!?])\s+/);
+  expect(
+    phrases.some(
+      (phrase) =>
+        /gestes? (?:de )?root/i.test(phrase) &&
+        /polkit/i.test(phrase) &&
+        /timer|déployeur/i.test(phrase),
+    ),
+  ).toBe(true);
+  expect(guide).toMatch(/journalctl -u polkit/);
+
+  // Condition 5 du lab : la vérification après un reboot.
+  const titre = /^(#{1,6})\s+Après un (?:reboot|redémarrage)\b.*$/m.exec(guide);
+  expect(titre, 'Section « Après un reboot » attendue').not.toBeNull();
+  const suite = guide.slice(titre!.index + titre![0].length);
+  const fin = suite.search(/^#{1,6}\s/m);
+  const section = fin < 0 ? suite : suite.slice(0, fin);
+  expect(section).toMatch(/pause\.pid/);
+  expect(section).toMatch(/\/run\/user\/[^\s/]+\/libpod\/tmp/);
+  expect(section).toMatch(/\/proc\/[^\s/]+\/root\/tmp/);
+  expect(section).toMatch(/cgroup/i);
+  expect(section).toContain(unitePause);
+
+  // La migration depuis l'unité provisoire de la réparation du 18 décembre.
+  const provisoire = guide.indexOf('aid-ci-pause-provisoire');
+  expect(provisoire, 'Migration depuis aid-ci-pause-provisoire attendue').toBeGreaterThanOrEqual(0);
+  expect(guide.slice(Math.max(0, provisoire - 400), provisoire + 400)).toMatch(/arr[eê]t|stop/i);
+  verifierNeutralite(guide);
+});
