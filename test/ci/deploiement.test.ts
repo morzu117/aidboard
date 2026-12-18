@@ -26,6 +26,11 @@ const depot = `${etat}/depot`;
 const dropIns = 'etc/systemd/system/aid-ci-job@.service.d';
 const durcissement = '50-durcissement.conf';
 const fichierDepot = `${depot}/ci/systemd/aid-ci-job@.service.d/${durcissement}`;
+// 77.4.5 : l'unité pause, geste root, et son drop-in produit par deploie.sh (D77.4-ae).
+const unitePause = 'etc/systemd/system/aid-ci-podman-pause.service';
+const dropInsPause = `${unitePause}.d`;
+const pidPause = 'run/user/1234/libpod/tmp/pause.pid';
+const cgroupPause = '0::/system.slice/aid-ci-podman-pause.service\n';
 const paquet = [
   'Containerfile',
   'Containerfile.labo',
@@ -221,6 +226,18 @@ esac`,
     );
     ecrire('proc/self/mountinfo', '1 0 8:1 / / rw - ext4 /dev/disque rw\n');
     fauxMv();
+    // 77.4.5 : unité pause installée par root, ancien drop-in, processus pause tenu par l'unité.
+    for (const dossier of [dropInsPause, 'run/user/1234/libpod/tmp', 'proc/4242/root/tmp']) {
+      mkdirSync(chemin(dossier), { recursive: true, mode: 0o755 });
+    }
+    ecrire(unitePause, '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n');
+    ecrire(
+      `${dropInsPause}/60-hote.conf`,
+      '[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/1234\n',
+    );
+    ecrire(`${dropInsPause}/40-banc.conf`, '[Service]\nTasksMax=64\n');
+    ecrire(pidPause, '4242');
+    ecrire('proc/4242/cgroup', cgroupPause);
   });
 
   afterEach(() => rmSync(racine, { recursive: true, force: true }));
@@ -490,5 +507,247 @@ esac`,
     expect(passage({ STATUT: 'inactive' }).status).toBe(0);
     expect(lire(`${installation}/VERSION-main`)).toBe(`${tete}\n`);
     expect(lire('trace')).not.toContain('systemctl start');
+  });
+
+  // 77.4.5 : le processus pause de Podman tenu par aid-ci-podman-pause.service.
+  const hoteJob =
+    '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\n' +
+    'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
+    'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n';
+  const hotePause =
+    '[Unit]\nAfter=user-runtime-dir@1234.service\nRequires=user-runtime-dir@1234.service\n' +
+    '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\n' +
+    'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
+    'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n' +
+    'Environment=XDG_RUNTIME_DIR=/run/user/1234\n';
+  const redemarragePause = 'systemctl restart aid-ci-podman-pause.service';
+  const lignesTrace = () => lire('trace').split('\n');
+  const position = (ligne: string) => lignesTrace().indexOf(ligne);
+
+  function instantane() {
+    return {
+      job: Object.fromEntries(
+        readdirSync(chemin(dropIns)).map((nom) => [nom, lire(`${dropIns}/${nom}`)]),
+      ),
+      pause: existsSync(chemin(dropInsPause))
+        ? Object.fromEntries(
+            readdirSync(chemin(dropInsPause)).map((nom) => [nom, lire(`${dropInsPause}/${nom}`)]),
+          )
+        : null,
+      systeme: readdirSync(chemin('etc/systemd/system')).sort(),
+      version: lire(`${installation}/VERSION-main`),
+      lanceur: lire(`${installation}/dist-ci/lanceur.mjs`),
+      precedent: lire(`${installation}/dist-ci.precedent/lanceur.mjs`),
+    };
+  }
+
+  it('produit le drop-in de la pause : lignes du job sans PrivateTmp, runtime et setuid masqués (D77.4-ae)', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${dropIns}/60-hote.conf`)).toBe(hoteJob);
+    // Choix du testeur : le dossier entier est remplacé, comme celui du job.
+    expect(readdirSync(chemin(dropInsPause))).toEqual(['60-hote.conf']);
+    const pause = lire(`${dropInsPause}/60-hote.conf`);
+    expect(pause).toBe(hotePause);
+    expect(pause).not.toMatch(/PrivateTmp/);
+    // Même socle, mêmes montages et mêmes masques que le job, PrivateTmp en moins.
+    const service = pause.split('\n').slice(pause.split('\n').indexOf('[Service]'));
+    expect(service.filter((ligne) => !ligne.startsWith('Environment='))).toEqual(
+      hoteJob.split('\n').filter((ligne) => ligne !== 'PrivateTmp=yes'),
+    );
+    expect(readdirSync(chemin('etc/systemd/system')).sort()).toEqual(
+      [
+        'aid-ci-job@.service.d',
+        'aid-ci-podman-pause.service',
+        'aid-ci-podman-pause.service.d',
+      ].sort(),
+    );
+  });
+
+  it('masque dans la pause les mêmes exécutables setuid que dans le job', () => {
+    ecrire(
+      'proc/self/mountinfo',
+      [
+        '1 0 8:1 / / rw - ext4 /dev/disque rw',
+        '2 1 8:2 / /opt/outils rw,relatime shared:1 - ext4 /dev/disque rw',
+        '3 1 8:1 / /opt/nosuid rw,nosuid - ext4 /dev/disque rw',
+      ].join('\n') + '\n',
+    );
+    for (const [dossier, mode] of [
+      ['opt/outils', 0o2755],
+      ['opt/nosuid', 0o4755],
+    ] as const) {
+      mkdirSync(chemin(dossier), { recursive: true });
+      ecrire(`${dossier}/outil`, '');
+      chmodSync(chemin(`${dossier}/outil`), mode);
+    }
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const masques = (fichier: string) =>
+      lire(fichier)
+        .split('\n')
+        .filter((ligne) => ligne.startsWith('InaccessiblePaths='));
+    expect(masques(`${dropInsPause}/60-hote.conf`)).toEqual([
+      'InaccessiblePaths=/var/lib/aid-ci-statut',
+      'InaccessiblePaths=-/opt/outils/outil',
+      'InaccessiblePaths=-/usr/bin/su',
+    ]);
+    expect(masques(`${dropInsPause}/60-hote.conf`)).toEqual(masques(`${dropIns}/60-hote.conf`));
+  });
+
+  it('redéploie la tête inscrite quand le drop-in de la pause manque', () => {
+    ecrire(`${dropIns}/60-hote.conf`, hoteJob);
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+    rmSync(chemin(dropInsPause), { recursive: true });
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire(`${dropInsPause}/60-hote.conf`)).toBe(hotePause);
+    expect(lignesTrace()).toContain(redemarragePause);
+  });
+
+  it('bascule les deux dossiers de drop-ins dans la même transaction, un seul daemon-reload', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire('trace').match(/systemctl daemon-reload/g)).toHaveLength(1);
+    const arret = position('systemctl stop aid-ci-statut.service');
+    const rechargement = position('systemctl daemon-reload');
+    const redemarrage = position(redemarragePause);
+    const relance = position('systemctl start aid-ci-statut.service');
+    expect(arret).toBeGreaterThanOrEqual(0);
+    expect(rechargement).toBeGreaterThan(arret);
+    // D77.4-af : la pause redémarre après le daemon-reload, sous la garde des jobs.
+    expect(redemarrage).toBeGreaterThan(rechargement);
+    expect(relance).toBeGreaterThan(redemarrage);
+    expect(lignesTrace().filter((ligne) => ligne === redemarragePause)).toHaveLength(1);
+  });
+
+  it.each([
+    ['sonde du job en échec', { SONDE: 'échec' }, () => {}, 'annulé:sonde'],
+    ['pause.pid absent', {}, () => unlinkSync(chemin(pidPause)), 'annulé:sonde'],
+    [
+      'processus pause dans un autre cgroup',
+      {},
+      () =>
+        ecrire(
+          'proc/4242/cgroup',
+          '0::/user.slice/user-1234.slice/user@1234.service/user.slice/podman-pause-1a2b3c4d.scope\n',
+        ),
+      'annulé:sonde',
+    ],
+    [
+      'processus pause dans le cgroup d’un job',
+      {},
+      () =>
+        ecrire(
+          'proc/4242/cgroup',
+          '0::/system.slice/system-aid\\x2dci\\x2djob.slice/aid-ci-job@exemple.service\n',
+        ),
+      'annulé:sonde',
+    ],
+    [
+      '/tmp perdu dans l’espace de montage de la pause',
+      {},
+      () => rmSync(chemin('proc/4242/root/tmp'), { recursive: true }),
+      'annulé:sonde',
+    ],
+    [
+      'processus pause disparu',
+      {},
+      () => rmSync(chemin('proc/4242'), { recursive: true }),
+      'annulé:sonde',
+    ],
+    [
+      'échec de publication de la version',
+      {},
+      () => fauxMv('if [[ ${!#} == */VERSION-main ]]; then exit 1; fi'),
+      'annulé:finalisation',
+    ],
+  ] as const)(
+    'restaure les deux dossiers de drop-ins si %s',
+    (_cas, options, preparer, resultat) => {
+      const avant = instantane();
+      preparer();
+
+      const execution = passage(options);
+
+      expect(execution.status).not.toBe(0);
+      expect(execution.stdout).toContain(resultat);
+      expect(execution.stdout).not.toContain('restauration-incomplète');
+      expect(instantane()).toEqual(avant);
+      expect(lire('trace').match(/systemctl daemon-reload/g)).toHaveLength(2);
+      expect(lire('trace')).toContain('systemctl start aid-ci-statut.service');
+    },
+  );
+
+  it('retire le drop-in de la pause s’il n’existait pas avant un échec de sonde', () => {
+    rmSync(chemin(dropInsPause), { recursive: true });
+    const avant = instantane();
+    unlinkSync(chemin(pidPause));
+
+    const execution = passage();
+
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:sonde');
+    expect(instantane()).toEqual(avant);
+    expect(existsSync(chemin(dropInsPause))).toBe(false);
+  });
+
+  it('ne redémarre pas la pause tant qu’un job est actif', () => {
+    const execution = passage({ JOB_ACTIF: 'oui' });
+
+    expect(execution.stdout).toContain('annulé:jobs-actifs');
+    expect(lire('trace')).not.toMatch(
+      /^systemctl (?:\S+ )*(?:restart|try-restart|reload-or-restart|start|stop|kill) aid-ci-podman-pause/m,
+    );
+    expect(lire(`${dropInsPause}/60-hote.conf`)).toBe(
+      '[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/1234\n',
+    );
+  });
+
+  it('ne redémarre la pause que si son drop-in ou son unité a changé', () => {
+    expect(passage().status).toBe(0);
+    expect(lignesTrace()).toContain(redemarragePause);
+
+    ecrire('trace', '');
+    const memeEtat = passage({ TETE: 'c'.repeat(40) });
+    expect(memeEtat.status, memeEtat.stderr + memeEtat.stdout).toBe(0);
+    expect(memeEtat.stdout).toContain(`${'c'.repeat(40)} installé`);
+    expect(lignesTrace()).not.toContain(redemarragePause);
+
+    ecrire('trace', '');
+    ecrire(
+      unitePause,
+      '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n# modifiée\n',
+    );
+    const uniteChangee = passage({ TETE: 'd'.repeat(40) });
+    expect(uniteChangee.status, uniteChangee.stderr + uniteChangee.stdout).toBe(0);
+    expect(lignesTrace()).toContain(redemarragePause);
+    expect(position(redemarragePause)).toBeGreaterThan(position('systemctl daemon-reload'));
+  });
+
+  it('refuse le déploiement si l’unité pause n’est pas installée, sans rien basculer', () => {
+    unlinkSync(chemin(unitePause));
+    const avant = instantane();
+
+    const refus = passage();
+
+    expect(refus.status).toBe(1);
+    expect(refus.stdout).toContain(`${tete} refusé:unité-pause-absente`);
+    expect(instantane()).toEqual(avant);
+    expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
+
+    // Choix du testeur : un état de l'hôte n'est pas une propriété de la tête, le refus n'est pas
+    // mémorisé. Une fois l'unité installée par root, la même tête se déploie.
+    ecrire(unitePause, '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n');
+    const reprise = passage();
+    expect(reprise.status, reprise.stderr + reprise.stdout).toBe(0);
+    expect(reprise.stdout).toContain(`${tete} installé`);
   });
 });

@@ -9,6 +9,8 @@ import { IMAGES } from '../../ci/images.js';
 // Insertion seule : un second import du même module plutôt que de toucher la ligne existante.
 import { spawnSync } from 'node:child_process';
 import { NOM_PILOTE, PILOTE_ETAPES } from '../../ci/lanceur.js';
+// 77.4.5 : même règle d'insertion seule pour l'espion du journal.
+import { vi } from 'vitest';
 
 const installation = resolve('ci');
 const seuilDisque = 16e9;
@@ -50,6 +52,10 @@ interface ConfigDepot {
   seuilDisque: number;
   placeLibre: (dossier: string) => number;
   depots: readonly { id: string; url: string }[];
+  // 77.4.5 (D77.4-ag) : injections de la garde du processus pause.
+  repertoireExecution?: string;
+  proc?: string;
+  lireFichier?: (chemin: string) => Promise<string>;
 }
 
 interface Appel {
@@ -279,6 +285,16 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
       depots: [{ id: depotId, url: depotSource.chemin }],
     };
     await scenariser({});
+    // 77.4.5 : un processus pause sain, tenu par son unité, sous un faux runtime et un faux /proc.
+    config.repertoireExecution = join(racine, 'run');
+    config.proc = join(racine, 'proc');
+    await mkdir(join(racine, 'run', 'libpod', 'tmp'), { recursive: true });
+    await writeFile(join(racine, 'run', 'libpod', 'tmp', 'pause.pid'), '4242');
+    await mkdir(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true });
+    await writeFile(
+      join(racine, 'proc', '4242', 'cgroup'),
+      '0::/system.slice/aid-ci-podman-pause.service\n',
+    );
   }, delaiTest);
 
   afterEach(async () => {
@@ -519,6 +535,53 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
       expect(await readdir(config.travail)).toEqual([]);
     },
     delaiTestLong,
+  );
+  // 77.4.5 (D77.4-ag) : la garde du processus pause vaut aussi pour les dépôts inscrits.
+  it.each([
+    ['pause.pid absent', () => rm(join(racine, 'run', 'libpod', 'tmp', 'pause.pid'))],
+    [
+      'processus hors de son unité',
+      () =>
+        writeFile(
+          join(racine, 'proc', '4242', 'cgroup'),
+          '0::/user.slice/user-1234.slice/user@1234.service/user.slice/podman-pause-1a2b3c4d.scope\n',
+        ),
+    ],
+    ['/tmp perdu', () => rm(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true })],
+    [
+      '/proc illisible',
+      async () => {
+        const proc = join(racine, 'proc');
+        config.lireFichier = async (chemin: string) => {
+          if (resolve(chemin).startsWith(proc + '/')) {
+            throw Object.assign(new Error(`EACCES: ${chemin}`), { code: 'EACCES' });
+          }
+          return await readFile(chemin, 'utf8');
+        };
+      },
+    ],
+  ] as const)(
+    'rend 86 avec la raison fixe, sans clone ni podman, pour un dépôt inscrit si %s',
+    async (_cas, preparer) => {
+      await preparer();
+      const journal: string[] = [];
+      const espion = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        journal.push(args.map(String).join(' '));
+      });
+      let code: number;
+      try {
+        code = await lancer(instanceHeureuse(), config);
+      } finally {
+        espion.mockRestore();
+      }
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal.join('\n')).toContain(
+        'Processus pause de Podman absent, hors de son unité, ou /tmp perdu',
+      );
+      expect(await historique()).toEqual([]);
+      expect(await readdir(config.travail)).toEqual([]);
+    },
+    delaiTest,
   );
 });
 
