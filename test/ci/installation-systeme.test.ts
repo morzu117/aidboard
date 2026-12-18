@@ -305,3 +305,269 @@ it('décrit l’installation, les gestes 4 bis et l’ordre DM129 puis la mise �
   // La garde du dépôt couvre également docs/ dès que le guide est suivi par git.
   verifierNeutralite(guide);
 });
+
+// 77.4.5 : le processus pause de Podman tenu par une unité dédiée (D77.4-ac, ad, ai, aj).
+const unitePause = 'aid-ci-podman-pause.service';
+
+async function lireSections(chemin: string) {
+  const texte = await lire(chemin);
+  const sections = texte.replace(/\\\r?\n/g, ' ').split(/^\s*\[(.+)\]\s*$/m);
+  const valeurs = (section: string, cle: string) =>
+    sections
+      .flatMap((corps, index) =>
+        index % 2 === 0 && sections[index - 1] === section ? [corps] : [],
+      )
+      .flatMap((corps) => corps.split(/\r?\n/))
+      .map((ligne) => ligne.trim())
+      .filter((ligne) => ligne.startsWith(cle + '='))
+      .map((ligne) => ligne.slice(cle.length + 1).trim());
+  // Les dépendances d'unité acceptent une liste séparée par des espaces.
+  const liste = (section: string, cle: string) =>
+    valeurs(section, cle).flatMap((valeur) => valeur.split(/\s+/).filter(Boolean));
+  const commentaires = texte
+    .split('\n')
+    .filter((ligne) => /^\s*[#;]/.test(ligne))
+    .join(' ');
+  return { texte, valeurs, liste, commentaires };
+}
+
+it('crée le processus pause dans une unité oneshot dédiée, sans PrivateTmp ni Restart (D77.4-ac)', async () => {
+  const { texte, valeurs, commentaires } = await lireSections(`ci/systemd/${unitePause}`);
+  expect(valeurs('Service', 'Type')).toEqual(['oneshot']);
+  expect(valeurs('Service', 'RemainAfterExit')).toEqual(['yes']);
+  expect(valeurs('Service', 'User')).toEqual(['aid-ci']);
+  expect(valeurs('Service', 'KillMode')).toEqual(['control-group']);
+  expect(valeurs('Service', 'WorkingDirectory')).toEqual(['/']);
+  // D77.4-ak : seul ExecStart tourne en aid-ci, sans préfixe.
+  expect(valeurs('Service', 'ExecStart')).toEqual(['/usr/bin/podman unshare true']);
+  expect(valeurs('Service', 'ProtectSystem')).toEqual(['strict']);
+  expect(valeurs('Service', 'ProtectHome')).toEqual(['tmpfs']);
+  expect(valeurs('Service', 'ReadWritePaths')).toEqual(['/var/lib/aid-ci']);
+  expect(valeurs('Install', 'WantedBy')).toEqual(['multi-user.target']);
+  // Les conteneurs vivent dans l'espace de montage de cette unité : son /tmp ne doit pas disparaître.
+  expect(texte).not.toMatch(/^\s*PrivateTmp\s*=/m);
+  expect(texte).not.toMatch(/^\s*Restart(?:Sec)?\s*=/m);
+  // Le runtime et l'UID dépendent de l'hôte : ils viennent du drop-in produit par deploie.sh.
+  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/XDG_RUNTIME_DIR|AID_CI_UID/);
+  // DM138 : newuidmap est setuid, comme pour le job.
+  expect(valeurs('Service', 'NoNewPrivileges').join(' ')).not.toMatch(/\b(?:yes|true|on|1)\b/i);
+  expect(valeurs('Service', 'RestrictSUIDSGID').join(' ')).not.toMatch(/\b(?:yes|true|on|1)\b/i);
+  // Condition 4 du lab : redémarrer l'unité tue les conteneurs en cours.
+  expect(commentaires).toMatch(/\brestart\b/i);
+  expect(commentaires).toMatch(/conteneurs?/i);
+  expect(commentaires).toMatch(/\bjobs?\b/i);
+  // D77.4-ak : KillMode=control-group reste, sans effet sur le processus pause, et le commentaire le dit.
+  expect(commentaires).toMatch(/KillMode/);
+  verifierNeutralite(texte);
+});
+
+// D77.4-ak : l'identité du processus pause écrite par l'unité. Review Codex (D77.4-al, am) :
+// les kill ne tournent plus en root ; seules la suppression et l'écriture de l'enregistrement, et
+// le repère de temps, gardent le « + ».
+it('enregistre, tue et vérifie le processus pause par des commandes en ligne (D77.4-ak, al, am)', async () => {
+  const { valeurs } = await lireSections(`ci/systemd/${unitePause}`);
+  const identite = '/run/aid-ci-pause/identite';
+  const prefixe = (ligne: string) => /^[-+@:!|]*/.exec(ligne)![0];
+  // Choix du testeur, maintenu : écrites en ligne dans l'unité, sans script séparé, et jamais
+  // le « - » qui ignorerait l'échec.
+  const commandes = (cle: string) => {
+    const lignes = valeurs('Service', cle);
+    for (const ligne of lignes) {
+      expect(prefixe(ligne), `${cle} sans préfixe autre que +`).toMatch(/^\+?$/);
+      expect(ligne).not.toMatch(/\.(?:sh|bash|py|mjs|js)\b|\/opt\/aid-ci\b|\/usr\/local\//);
+    }
+    return lignes;
+  };
+  const avant = commandes('ExecStartPre');
+  const apres = commandes('ExecStartPost');
+  const arret = commandes('ExecStop');
+  const apresArret = commandes('ExecStopPost');
+
+  // D77.4-al : aucune commande qui tue ne tourne en root.
+  for (const ligne of [...avant, ...apres, ...arret, ...apresArret]) {
+    if (/\b(?:p?kill)\b/.test(ligne)) expect(prefixe(ligne), ligne.slice(0, 80)).toBe('');
+  }
+
+  // ExecStartPre : supprime l'enregistrement (root), tue tous les processus pause d'aid-ci
+  // (aid-ci), puis écrit le repère de temps (root), dans cet ordre.
+  expect(avant).toHaveLength(3);
+  expect(prefixe(avant[0]!)).toBe('+');
+  expect(avant[0]).toContain(identite);
+  expect(avant[0]).toMatch(/\brm\b/);
+  expect(prefixe(avant[1]!)).toBe('');
+  expect(avant[1]).toContain('pkill -KILL -u aid-ci -f "^catatonit -P$$"');
+  expect(prefixe(avant[2]!)).toBe('+');
+  expect(avant[2]).toContain('/run/aid-ci-pause/repere');
+  expect(avant[2]).toContain('getconf CLK_TCK');
+  expect(avant[2]).toContain('/proc/uptime');
+
+  // ExecStop (aid-ci) : tue le processus enregistré si son pid et sa starttime correspondent
+  // encore. ExecStopPost (root) supprime l'enregistrement.
+  expect(arret).toHaveLength(1);
+  expect(arret[0]).toContain(identite);
+  expect(arret[0]).toMatch(/\/proc\//);
+  expect(arret[0]).toMatch(/\/stat\b/);
+  expect(arret[0]).toMatch(/\bkill\b/);
+  expect(apresArret).toHaveLength(1);
+  expect(prefixe(apresArret[0]!)).toBe('+');
+  expect(apresArret[0]).toContain(identite);
+  expect(apresArret[0]).toMatch(/\brm\b/);
+
+  // ExecStartPost (root) : lit pause.pid sous le runtime d'aid-ci, vérifie la provenance du
+  // processus (D77.4-am), puis écrit `<pid> <starttime>` atomiquement, root en 0644, dossier
+  // root en 0755.
+  expect(apres).toHaveLength(1);
+  const post = apres[0]!;
+  expect(prefixe(post)).toBe('+');
+  expect(post).toMatch(/AID_CI_UID/);
+  expect(post).toMatch(/AID_CI_CATATONIT/);
+  expect(post).toMatch(/\/run\/user\//);
+  expect(post).toContain('/libpod/tmp/pause.pid');
+  expect(post).toContain('/run/aid-ci-pause/repere');
+  expect(post).toMatch(/\/proc\//);
+  expect(post).toMatch(/\/stat\b/);
+  expect(post).toMatch(/\/status\b/);
+  expect(post).toMatch(/\/exe\b/);
+  expect(post).toMatch(/\/cmdline\b/);
+  expect(post).toMatch(/\bUid\b/);
+  // Constat 3 : lecture bornée sous timeout. Review Codex 2, constat 4 : par python3 -I, ouverte
+  // sans suivre de lien puis vérifiée sur le descripteur, au lieu de -f, ! -L puis head -c 32.
+  expect(post).toContain('timeout 5 python3 -I -c');
+  expect(post).toContain('os.O_NOFOLLOW');
+  expect(post).toContain('os.O_NONBLOCK');
+  expect(post).toContain('stat.S_ISREG(os.fstat(fd).st_mode)');
+  expect(post).toContain('os.read(fd, 33)');
+  expect(post).toContain('len(d) <= 32');
+  expect(post).not.toMatch(/\bhead -c 32\b/);
+  expect(post).toContain('/run/aid-ci-pause');
+  expect(post).toContain(identite);
+  expect(post).toMatch(/\b0?755\b/);
+  expect(post).toMatch(/\b0?644\b/);
+  // Écriture atomique : un fichier temporaire renommé sur l'enregistrement.
+  expect(post).toMatch(/\bmv\b/);
+  // Choix du testeur : pas de RuntimeDirectory, que systemd donnerait à User=aid-ci.
+  expect(valeurs('Service', 'RuntimeDirectory')).toEqual([]);
+  // Le chemin de catatonit dépend de l'hôte : il vient du drop-in produit par deploie.sh.
+  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/AID_CI_CATATONIT/);
+});
+
+it('fait dépendre le job et le statut de l’unité pause (D77.4-ad, lab)', async () => {
+  const job = await lireSections('ci/systemd/aid-ci-job@.service');
+  expect(job.liste('Unit', 'Requires')).toContain(unitePause);
+  expect(job.liste('Unit', 'After')).toContain(unitePause);
+
+  // Relecture du lab : Requires= et After= pour le statut, et non Wants=.
+  const statut = await lireSections(`ci/systemd/${compteStatut}.service`);
+  expect(statut.liste('Unit', 'Requires')).toContain(unitePause);
+  expect(statut.liste('Unit', 'After')).toContain(unitePause);
+});
+
+it('garde PrivateTmp au job et dit qu’il ne protège plus que le client Podman (D77.4-ai)', async () => {
+  const { valeurs, commentaires } = await lireSections(
+    'ci/systemd/aid-ci-job@.service.d/50-durcissement.conf',
+  );
+  expect(valeurs('Service', 'PrivateTmp')).toEqual(['yes']);
+  expect(commentaires).toMatch(/client[^#]{0,40}podman/i);
+  expect(commentaires).toMatch(/pause/i);
+});
+
+it('documente l’unité pause, les gestes root et la vérification après un reboot (D77.4-aj)', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  // Une étape court jusqu'à l'étape suivante, sous-puces comprises (première liste numérotée).
+  const etape = (numero: number) =>
+    guide.match(new RegExp(`^${numero}\\.\\s[\\s\\S]*?(?=^\\d+\\.\\s|^#)`, 'm'))?.[0] ?? '';
+
+  // Étape 7 : l'unité pause est copiée avec les autres, puis activée et démarrée.
+  expect(etape(7)).toContain(`ci/systemd/${unitePause}`);
+  expect(etape(7)).toMatch(/systemctl enable --now aid-ci-podman-pause\.service/);
+  // Condition 3 du lab : le linger d'aid-ci reste à l'étape 2.
+  expect(etape(2)).toMatch(/loginctl enable-linger aid-ci\b/);
+
+  // La règle polkit et les unités de base sont des gestes root, que le timer ne déploie pas.
+  const phrases = guide.split(/(?<=[.!?])\s+/);
+  expect(
+    phrases.some(
+      (phrase) =>
+        /gestes? (?:de )?root/i.test(phrase) &&
+        /polkit/i.test(phrase) &&
+        /timer|déployeur/i.test(phrase),
+    ),
+  ).toBe(true);
+  expect(guide).toMatch(/journalctl -u polkit/);
+
+  // Condition 5 du lab : la vérification après un reboot.
+  const titre = /^(#{1,6})\s+Après un (?:reboot|redémarrage)\b.*$/m.exec(guide);
+  expect(titre, 'Section « Après un reboot » attendue').not.toBeNull();
+  const suite = guide.slice(titre!.index + titre![0].length);
+  const fin = suite.search(/^#{1,6}\s/m);
+  const section = fin < 0 ? suite : suite.slice(0, fin);
+  expect(section).toMatch(/pause\.pid/);
+  expect(section).toMatch(/\/run\/user\/[^\s/]+\/libpod\/tmp/);
+  expect(section).toMatch(/\/proc\/[^\s/]+\/root\/tmp/);
+  // D77.4-ak : l'identité se vérifie contre l'enregistrement de l'unité, plus par le cgroup.
+  expect(section).toContain('/run/aid-ci-pause/identite');
+  expect(section).toContain(unitePause);
+
+  // La migration depuis l'unité provisoire de la réparation du 18 décembre.
+  const provisoire = guide.indexOf('aid-ci-pause-provisoire');
+  expect(provisoire, 'Migration depuis aid-ci-pause-provisoire attendue').toBeGreaterThanOrEqual(0);
+  expect(guide.slice(Math.max(0, provisoire - 400), provisoire + 400)).toMatch(/arr[eê]t|stop/i);
+  verifierNeutralite(guide);
+});
+
+// Review Codex, constat 7 : l'unité pause et son drop-in, le démarrage et la vérification de la
+// pause, puis seulement la construction des images.
+it('fait construire les images après le démarrage et la vérification de la pause', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const etape = (numero: number) =>
+    guide.match(new RegExp(`^${numero}\\.\\s[\\s\\S]*?(?=^\\d+\\.\\s|^#)`, 'm'))?.[0] ?? '';
+  expect(etape(5)).toMatch(/après l'étape 7/);
+  expect(etape(5)).toMatch(/pause démarrée et vérifiée/);
+  expect(etape(7)).toMatch(/seulement ensuite la construction des images/);
+  expect(etape(7)).toMatch(/ExecStartPre/);
+});
+
+// Review Codex 2, constat 2 : la migration ne prescrit plus de kill à la main en root.
+it('migre depuis l’unité provisoire sans kill à la main : arrêt, puis démarrage de l’unité', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const titre = /^#{1,6}\s+Migration depuis l'unité provisoire.*$/m.exec(guide);
+  expect(titre).not.toBeNull();
+  const suite = guide.slice(titre!.index + titre![0].length);
+  const section = suite.slice(0, suite.search(/^#{1,6}\s/m));
+  expect(section).toContain('systemctl stop aid-ci-pause-provisoire.service');
+  expect(section).not.toMatch(/\bkill\b|puis le tuer|\/proc\/<PID>\/status/);
+  expect(section).toMatch(/ExecStartPre[^.]*sous `aid-ci`[^.]*le tue/);
+});
+
+// Review Codex 2, constat 6 : pas de garantie absolue ; Requires= et les limites documentés.
+it('ne surestime pas les garanties de l’unité pause', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const { commentaires } = await lireSections(`ci/systemd/${unitePause}`);
+  for (const texte of [guide, commentaires]) {
+    expect(texte).not.toMatch(/ne le crée jamais|ne démarre que sans job actif/);
+    expect(texte).toMatch(/Requires=[^.]*implicitement/);
+    expect(texte).toMatch(/10 ms/);
+  }
+  expect(guide).toMatch(/Règle d'exploitation, et non garantie technique/);
+  expect(guide).toMatch(/`pause.pid` appartient à `aid-ci`, qui peut le remplacer à tout moment/);
+  expect(commentaires).toMatch(/Règle d'exploitation, et non garantie/);
+});
+
+// Review Codex 3, constat 3 : l'échec de dépendance systemd (aucun message du lanceur) se distingue
+// de l'échec de la garde du lanceur (panne de l'hôte, avec message).
+it('distingue l’échec de dépendance systemd de l’échec de la garde du lanceur', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const job = await lireSections('ci/systemd/aid-ci-job@.service');
+  // Les lignes de commentaire, jointes sans leur « # ».
+  const commentairesJob = job.commentaires.replace(/\s*#\s*/g, ' ');
+  for (const texte of [guide, commentairesJob]) {
+    expect(texte).not.toMatch(/jamais dans un job|chaque job finit en panne de l'hôte/);
+    expect(texte).toMatch(
+      /Requires=`? et `?After=`? empêchent le démarrage d[eu]s? jobs?\s*:\s*échec de dépendance systemd, le lanceur ne tourne pas et n'écrit aucun\s+message/,
+    );
+    expect(texte).toMatch(/c'est la garde\s+du lanceur qui échoue\s*:[^.]*panne de l'hôte/);
+  }
+  expect(guide).toMatch(
+    /garde du lanceur qui échoue : le job finit en panne de l'hôte, avec « Processus pause de Podman absent, hors de son unité, ou \/tmp perdu »/,
+  );
+});

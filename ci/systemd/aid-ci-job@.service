@@ -1,5 +1,13 @@
 [Unit]
 Description=Job de CI locale (%i)
+# 77.4.5 : le processus pause de Podman naît dans son unité, avant tout job. Requires=
+# propage au job l'arrêt et le redémarrage de l'unité pause.
+# Deux échecs distincts. Si l'unité pause échoue à démarrer, Requires= et After= empêchent le
+# démarrage du job : échec de dépendance systemd, le lanceur ne tourne pas et n'écrit aucun
+# message. Si l'unité est active mais que sa pause manque ou n'est plus la sienne, c'est la garde
+# du lanceur qui échoue : panne de l'hôte, avec son message dans le journal du job.
+Requires=aid-ci-podman-pause.service
+After=aid-ci-podman-pause.service
 
 [Service]
 Type=exec

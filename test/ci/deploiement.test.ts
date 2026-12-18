@@ -26,6 +26,17 @@ const depot = `${etat}/depot`;
 const dropIns = 'etc/systemd/system/aid-ci-job@.service.d';
 const durcissement = '50-durcissement.conf';
 const fichierDepot = `${depot}/ci/systemd/aid-ci-job@.service.d/${durcissement}`;
+// 77.4.5 : l'unité pause, geste root, et son drop-in produit par deploie.sh (D77.4-ae).
+const unitePause = 'etc/systemd/system/aid-ci-podman-pause.service';
+const dropInsPause = `${unitePause}.d`;
+const pidPause = 'run/user/1234/libpod/tmp/pause.pid';
+// D77.4-ak : l'enregistrement `<pid> <starttime>` écrit par l'unité, relu par la sonde sous la
+// racine, contre /proc/<pid>/stat (starttime au champ 22) et /proc/<pid>/status (Uid: réel).
+const identitePause = 'run/aid-ci-pause/identite';
+const statPause = (pid: string, debut = '987654') =>
+  `${pid} (catatonit) S 1 ${pid} ${pid} 0 -1 4194560 104 0 0 0 0 0 0 0 20 0 1 0 ${debut} 2232320 52\n`;
+const statusPause = (pid: string, uidReel = '1234') =>
+  `Name:\tcatatonit\nPid:\t${pid}\nUid:\t${uidReel}\t1234\t1234\t1234\nGid:\t1234\t1234\t1234\t1234\n`;
 const paquet = [
   'Containerfile',
   'Containerfile.labo',
@@ -88,6 +99,10 @@ function passage(options: Record<string, string> = {}) {
       AID_CI_DEPLOIE_RACINE: racine,
       AID_CI_DEPLOIE_ATTENTE: '0',
       AID_CI_DEPLOIE_UID_PROPRIETAIRE: String(process.getuid?.()),
+      // Propriétaire attendu de l'enregistrement d'identité de la pause (root en production).
+      AID_CI_DEPLOIE_UID_ENREGISTREMENT: String(process.getuid?.()),
+      // Review Codex (D77.4-am) : propriétaire attendu de catatonit (root en production).
+      AID_CI_DEPLOIE_UID_CATATONIT: String(process.getuid?.()),
       PATH: `${chemin('outils')}:${process.env.PATH}`,
       JOB_ACTIF: 'non',
       STATUT: 'active',
@@ -221,6 +236,29 @@ esac`,
     );
     ecrire('proc/self/mountinfo', '1 0 8:1 / / rw - ext4 /dev/disque rw\n');
     fauxMv();
+    // 77.4.5 : unité pause installée par root, ancien drop-in, processus pause enregistré par
+    // l'unité (D77.4-ak).
+    for (const dossier of [
+      dropInsPause,
+      'run/user/1234/libpod/tmp',
+      'proc/4242/root/tmp',
+      'run/aid-ci-pause',
+    ]) {
+      mkdirSync(chemin(dossier), { recursive: true, mode: 0o755 });
+    }
+    ecrire(unitePause, '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n');
+    ecrire(
+      `${dropInsPause}/60-hote.conf`,
+      '[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/1234\n',
+    );
+    ecrire(`${dropInsPause}/40-banc.conf`, '[Service]\nTasksMax=64\n');
+    ecrire(pidPause, '4242');
+    ecrire(identitePause, '4242 987654\n');
+    ecrire('proc/4242/stat', statPause('4242'));
+    ecrire('proc/4242/status', statusPause('4242'));
+    // Review Codex (D77.4-am) : le binaire catatonit de Podman, résolu par deploie.sh.
+    ecrire('usr/bin/catatonit', '');
+    chmodSync(chemin('usr/bin/catatonit'), 0o755);
   });
 
   afterEach(() => rmSync(racine, { recursive: true, force: true }));
@@ -229,6 +267,17 @@ esac`,
     ecrire(
       `${dropIns}/60-hote.conf`,
       '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\nReadWritePaths=/var/lib/aid-ci\n',
+    );
+    // Review Codex, constat 4 : le chemin rapide exige l'unité pause et son drop-in tels que le
+    // marqueur les a appliqués, et le catatonit résolu dans ce drop-in.
+    unlinkSync(chemin(`${dropInsPause}/40-banc.conf`));
+    ecrire(
+      `${dropInsPause}/60-hote.conf`,
+      '[Service]\nEnvironment=AID_CI_CATATONIT=/usr/bin/catatonit\n',
+    );
+    ecrire(
+      `${etat}/unite-pause-appliquee`,
+      lire(unitePause) + lire(`${dropInsPause}/60-hote.conf`),
     );
     ecrire(`${installation}/VERSION-main`, `${tete}\n`);
     const execution = passage();
@@ -491,4 +540,622 @@ esac`,
     expect(lire(`${installation}/VERSION-main`)).toBe(`${tete}\n`);
     expect(lire('trace')).not.toContain('systemctl start');
   });
+
+  // 77.4.5 : le processus pause de Podman tenu par aid-ci-podman-pause.service.
+  const hoteJob =
+    '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\n' +
+    'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
+    'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n';
+  const hotePause =
+    '[Unit]\nAfter=user-runtime-dir@1234.service\nRequires=user-runtime-dir@1234.service\n' +
+    '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\n' +
+    'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
+    'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n' +
+    'Environment=XDG_RUNTIME_DIR=/run/user/1234\nEnvironment=AID_CI_UID=1234\n' +
+    // Review Codex (D77.4-am) : le catatonit résolu au déploiement.
+    'Environment=AID_CI_CATATONIT=/usr/bin/catatonit\n';
+  const redemarragePause = 'systemctl restart aid-ci-podman-pause.service';
+  const marqueurPause = `${etat}/unite-pause-appliquee`;
+  const lignesTrace = () => lire('trace').split('\n');
+  const position = (ligne: string) => lignesTrace().indexOf(ligne);
+
+  function instantane() {
+    return {
+      job: Object.fromEntries(
+        readdirSync(chemin(dropIns)).map((nom) => [nom, lire(`${dropIns}/${nom}`)]),
+      ),
+      pause: existsSync(chemin(dropInsPause))
+        ? Object.fromEntries(
+            readdirSync(chemin(dropInsPause)).map((nom) => [nom, lire(`${dropInsPause}/${nom}`)]),
+          )
+        : null,
+      systeme: readdirSync(chemin('etc/systemd/system')).sort(),
+      version: lire(`${installation}/VERSION-main`),
+      lanceur: lire(`${installation}/dist-ci/lanceur.mjs`),
+      precedent: lire(`${installation}/dist-ci.precedent/lanceur.mjs`),
+      // Review Codex, constat 5 : le marqueur de la pause fait partie de la transaction.
+      marqueur: existsSync(chemin(marqueurPause)) ? lire(marqueurPause) : null,
+    };
+  }
+
+  it('produit le drop-in de la pause : lignes du job sans PrivateTmp, runtime et setuid masqués (D77.4-ae)', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${dropIns}/60-hote.conf`)).toBe(hoteJob);
+    // Choix du testeur : le dossier entier est remplacé, comme celui du job.
+    expect(readdirSync(chemin(dropInsPause))).toEqual(['60-hote.conf']);
+    const pause = lire(`${dropInsPause}/60-hote.conf`);
+    expect(pause).toBe(hotePause);
+    expect(pause).not.toMatch(/PrivateTmp/);
+    // Même socle, mêmes montages et mêmes masques que le job, PrivateTmp en moins.
+    const service = pause.split('\n').slice(pause.split('\n').indexOf('[Service]'));
+    expect(service.filter((ligne) => !ligne.startsWith('Environment='))).toEqual(
+      hoteJob.split('\n').filter((ligne) => ligne !== 'PrivateTmp=yes'),
+    );
+    expect(readdirSync(chemin('etc/systemd/system')).sort()).toEqual(
+      [
+        'aid-ci-job@.service.d',
+        'aid-ci-podman-pause.service',
+        'aid-ci-podman-pause.service.d',
+      ].sort(),
+    );
+  });
+
+  it('masque dans la pause les mêmes exécutables setuid que dans le job', () => {
+    ecrire(
+      'proc/self/mountinfo',
+      [
+        '1 0 8:1 / / rw - ext4 /dev/disque rw',
+        '2 1 8:2 / /opt/outils rw,relatime shared:1 - ext4 /dev/disque rw',
+        '3 1 8:1 / /opt/nosuid rw,nosuid - ext4 /dev/disque rw',
+      ].join('\n') + '\n',
+    );
+    for (const [dossier, mode] of [
+      ['opt/outils', 0o2755],
+      ['opt/nosuid', 0o4755],
+    ] as const) {
+      mkdirSync(chemin(dossier), { recursive: true });
+      ecrire(`${dossier}/outil`, '');
+      chmodSync(chemin(`${dossier}/outil`), mode);
+    }
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const masques = (fichier: string) =>
+      lire(fichier)
+        .split('\n')
+        .filter((ligne) => ligne.startsWith('InaccessiblePaths='));
+    expect(masques(`${dropInsPause}/60-hote.conf`)).toEqual([
+      'InaccessiblePaths=/var/lib/aid-ci-statut',
+      'InaccessiblePaths=-/opt/outils/outil',
+      'InaccessiblePaths=-/usr/bin/su',
+    ]);
+    expect(masques(`${dropInsPause}/60-hote.conf`)).toEqual(masques(`${dropIns}/60-hote.conf`));
+  });
+
+  it('redéploie la tête inscrite quand le drop-in de la pause manque', () => {
+    ecrire(`${dropIns}/60-hote.conf`, hoteJob);
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+    rmSync(chemin(dropInsPause), { recursive: true });
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire(`${dropInsPause}/60-hote.conf`)).toBe(hotePause);
+    expect(lignesTrace()).toContain(redemarragePause);
+  });
+
+  it('bascule les deux dossiers de drop-ins dans la même transaction, un seul daemon-reload', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire('trace').match(/systemctl daemon-reload/g)).toHaveLength(1);
+    const arret = position('systemctl stop aid-ci-statut.service');
+    const rechargement = position('systemctl daemon-reload');
+    const redemarrage = position(redemarragePause);
+    const relance = position('systemctl start aid-ci-statut.service');
+    expect(arret).toBeGreaterThanOrEqual(0);
+    expect(rechargement).toBeGreaterThan(arret);
+    // Relecture du lab : le superviseur, seul à démarrer des jobs, est arrêté, puis l'absence de
+    // job est revérifiée, avant le redémarrage de la pause.
+    expect(
+      lignesTrace().some(
+        (ligne, index) =>
+          index > arret && index < redemarrage && ligne.startsWith('systemctl list-units'),
+      ),
+    ).toBe(true);
+    // D77.4-af : la pause redémarre après le daemon-reload, sous la garde des jobs.
+    expect(redemarrage).toBeGreaterThan(rechargement);
+    expect(relance).toBeGreaterThan(redemarrage);
+    expect(lignesTrace().filter((ligne) => ligne === redemarragePause)).toHaveLength(1);
+  });
+
+  it.each([
+    ['sonde du job en échec', { SONDE: 'échec' }, () => {}, 'annulé:sonde'],
+    ['pause.pid absent', {}, () => unlinkSync(chemin(pidPause)), 'annulé:sonde'],
+    ['enregistrement absent', {}, () => unlinkSync(chemin(identitePause)), 'annulé:sonde'],
+    ['enregistrement illisible', {}, () => chmodSync(chemin(identitePause), 0o000), 'annulé:sonde'],
+    ['enregistrement vide', {}, () => ecrire(identitePause, ''), 'annulé:sonde'],
+    ['enregistrement sans starttime', {}, () => ecrire(identitePause, '4242\n'), 'annulé:sonde'],
+    [
+      // Décision de l'orchestrateur (option a) : le propriétaire attendu de l'enregistrement a sa
+      // propre variable sous une racine de test, AID_CI_DEPLOIE_UID_ENREGISTREMENT (root en
+      // production), distincte de celle de l'inventaire setuid.
+      'enregistrement d’un autre propriétaire que root',
+      { AID_CI_DEPLOIE_UID_ENREGISTREMENT: String((process.getuid?.() ?? 0) + 1) },
+      () => {},
+      'annulé:sonde',
+    ],
+    [
+      'pause.pid différent de l’enregistrement, vers un processus pourtant sain',
+      {},
+      () => {
+        mkdirSync(chemin('proc/4243/root/tmp'), { recursive: true });
+        ecrire('proc/4243/stat', statPause('4243'));
+        ecrire('proc/4243/status', statusPause('4243'));
+        ecrire(pidPause, '4243');
+      },
+      'annulé:sonde',
+    ],
+    [
+      'starttime différente',
+      {},
+      () => ecrire('proc/4242/stat', statPause('4242', '987655')),
+      'annulé:sonde',
+    ],
+    [
+      'starttime enregistrée préfixe de la réelle',
+      {},
+      () => ecrire('proc/4242/stat', statPause('4242', '9876540')),
+      'annulé:sonde',
+    ],
+    [
+      'uid réel différent d’aid-ci',
+      {},
+      () => ecrire('proc/4242/status', statusPause('4242', '1235')),
+      'annulé:sonde',
+    ],
+    [
+      'uid réel dont celui d’aid-ci n’est que le préfixe',
+      {},
+      () => ecrire('proc/4242/status', statusPause('4242', '12340')),
+      'annulé:sonde',
+    ],
+    [
+      '/proc/<pid>/root/tmp qui n’est pas un dossier',
+      {},
+      () => {
+        rmSync(chemin('proc/4242/root/tmp'), { recursive: true });
+        ecrire('proc/4242/root/tmp', '');
+      },
+      'annulé:sonde',
+    ],
+    [
+      '/tmp perdu dans l’espace de montage de la pause',
+      {},
+      () => rmSync(chemin('proc/4242/root/tmp'), { recursive: true }),
+      'annulé:sonde',
+    ],
+    [
+      'processus pause disparu',
+      {},
+      () => rmSync(chemin('proc/4242'), { recursive: true }),
+      'annulé:sonde',
+    ],
+    [
+      'échec de publication de la version',
+      {},
+      () => fauxMv('if [[ ${!#} == */VERSION-main ]]; then exit 1; fi'),
+      'annulé:finalisation',
+    ],
+    // Review Codex, constat 5 : le marqueur n'est publié qu'après la relance du superviseur.
+    ['échec de la relance du superviseur', { DEMARRAGE: 'échec' }, () => {}, 'annulé:finalisation'],
+    // Review Codex, constats 3 et 8 : pause.pid lu comme dans l'unité et le lanceur.
+    [
+      'pause.pid lien vers un fichier au bon pid',
+      {},
+      () => {
+        ecrire('pid-ailleurs', '4242\n');
+        unlinkSync(chemin(pidPause));
+        symlinkSync(chemin('pid-ailleurs'), chemin(pidPause));
+      },
+      'annulé:sonde',
+    ],
+    [
+      'pause.pid FIFO',
+      {},
+      () => {
+        unlinkSync(chemin(pidPause));
+        expect(spawnSync('mkfifo', [chemin(pidPause)]).status).toBe(0);
+      },
+      'annulé:sonde',
+    ],
+    [
+      'pause.pid suivi d’un NUL et de données',
+      {},
+      () => ecrire(pidPause, '4242\0x'),
+      'annulé:sonde',
+    ],
+    ['pause.pid à deux sauts de ligne', {}, () => ecrire(pidPause, '4242\n\n'), 'annulé:sonde'],
+    ['pause.pid précédé d’une espace', {}, () => ecrire(pidPause, ' 4242'), 'annulé:sonde'],
+    [
+      'pause.pid au-delà de 32 octets',
+      {},
+      () => ecrire(pidPause, `4242\n${' '.repeat(40)}`),
+      'annulé:sonde',
+    ],
+  ] as const)(
+    'restaure les deux dossiers de drop-ins si %s',
+    (_cas, options, preparer, resultat) => {
+      const avant = instantane();
+      preparer();
+
+      const execution = passage(options);
+
+      expect(execution.status).not.toBe(0);
+      expect(execution.stdout).toContain(resultat);
+      expect(execution.stdout).not.toContain('restauration-incomplète');
+      expect(instantane()).toEqual(avant);
+      expect(lire('trace').match(/systemctl daemon-reload/g)).toHaveLength(2);
+      expect(lire('trace')).toContain('systemctl start aid-ci-statut.service');
+    },
+  );
+
+  it('retire le drop-in de la pause s’il n’existait pas avant un échec de sonde', () => {
+    rmSync(chemin(dropInsPause), { recursive: true });
+    const avant = instantane();
+    unlinkSync(chemin(pidPause));
+
+    const execution = passage();
+
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:sonde');
+    expect(instantane()).toEqual(avant);
+    expect(existsSync(chemin(dropInsPause))).toBe(false);
+  });
+
+  it('ne redémarre pas la pause tant qu’un job est actif', () => {
+    const execution = passage({ JOB_ACTIF: 'oui' });
+
+    expect(execution.stdout).toContain('annulé:jobs-actifs');
+    expect(lire('trace')).not.toMatch(
+      /^systemctl (?:\S+ )*(?:restart|try-restart|reload-or-restart|start|stop|kill) aid-ci-podman-pause/m,
+    );
+    expect(lire(`${dropInsPause}/60-hote.conf`)).toBe(
+      '[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/1234\n',
+    );
+  });
+
+  it('ne redémarre la pause que si son drop-in ou son unité a changé', () => {
+    expect(passage().status).toBe(0);
+    expect(lignesTrace()).toContain(redemarragePause);
+
+    ecrire('trace', '');
+    const memeEtat = passage({ TETE: 'c'.repeat(40) });
+    expect(memeEtat.status, memeEtat.stderr + memeEtat.stdout).toBe(0);
+    expect(memeEtat.stdout).toContain(`${'c'.repeat(40)} installé`);
+    expect(lignesTrace()).not.toContain(redemarragePause);
+
+    ecrire('trace', '');
+    ecrire(
+      unitePause,
+      '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n# modifiée\n',
+    );
+    const uniteChangee = passage({ TETE: 'd'.repeat(40) });
+    expect(uniteChangee.status, uniteChangee.stderr + uniteChangee.stdout).toBe(0);
+    expect(lignesTrace()).toContain(redemarragePause);
+    expect(position(redemarragePause)).toBeGreaterThan(position('systemctl daemon-reload'));
+  });
+
+  it('refuse le déploiement si l’unité pause n’est pas installée, sans rien basculer', () => {
+    unlinkSync(chemin(unitePause));
+    const avant = instantane();
+
+    const refus = passage();
+
+    expect(refus.status).toBe(1);
+    expect(refus.stdout).toContain(`${tete} refusé:unité-pause-absente`);
+    expect(instantane()).toEqual(avant);
+    expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
+
+    // Choix du testeur : un état de l'hôte n'est pas une propriété de la tête, le refus n'est pas
+    // mémorisé. Une fois l'unité installée par root, la même tête se déploie.
+    ecrire(unitePause, '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n');
+    const reprise = passage();
+    expect(reprise.status, reprise.stderr + reprise.stdout).toBe(0);
+    expect(reprise.stdout).toContain(`${tete} installé`);
+  });
+
+  // Review Codex, constat 4 : le chemin rapide ne court-circuite plus l'unité pause.
+  const appliquee = () => lire(unitePause) + lire(`${dropInsPause}/60-hote.conf`);
+
+  it('court-circuite encore la même tête quand l’unité pause et son drop-in n’ont pas changé', () => {
+    expect(passage().status).toBe(0);
+    expect(lire(marqueurPause)).toBe(appliquee());
+    ecrire('trace', '');
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
+  });
+
+  it.each([
+    [
+      'l’unité pause modifiée',
+      () =>
+        ecrire(
+          unitePause,
+          '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n# modifiée\n',
+        ),
+    ],
+    [
+      'le drop-in de la pause modifié',
+      () => ecrire(`${dropInsPause}/60-hote.conf`, `${hotePause}# modifié\n`),
+    ],
+    ['un fichier ajouté au drop-in de la pause', () => ecrire(`${dropInsPause}/40-banc.conf`, '')],
+    ['le marqueur absent', () => unlinkSync(chemin(marqueurPause))],
+    [
+      'un autre catatonit',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        ecrire('usr/libexec/podman/catatonit', '');
+        chmodSync(chemin('usr/libexec/podman/catatonit'), 0o755);
+      },
+    ],
+  ])('rebascule et redémarre la pause, à tête inchangée, avec %s', (_cas, preparer) => {
+    expect(passage().status).toBe(0);
+    preparer();
+    ecrire('trace', '');
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lignesTrace()).toContain(redemarragePause);
+    expect(position(redemarragePause)).toBeGreaterThan(position('systemctl daemon-reload'));
+    expect(readdirSync(chemin(dropInsPause))).toEqual(['60-hote.conf']);
+    expect(lire(marqueurPause)).toBe(appliquee());
+  });
+
+  it('refuse unité-pause-absente avant le chemin rapide, à tête inchangée', () => {
+    expect(passage().status).toBe(0);
+    unlinkSync(chemin(unitePause));
+    ecrire('trace', '');
+
+    const refus = passage();
+
+    expect(refus.status).toBe(1);
+    expect(refus.stdout).toContain(`${tete} refusé:unité-pause-absente`);
+    expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
+  });
+
+  // Review Codex, constat 5 : une annulation laisse le marqueur tel quel.
+  it('ne publie le marqueur qu’après les sondes, et redémarre encore la pause au passage suivant', () => {
+    unlinkSync(chemin(pidPause));
+    const echec = passage();
+    expect(echec.stdout).toContain('annulé:sonde');
+    expect(existsSync(chemin(marqueurPause))).toBe(false);
+
+    ecrire(pidPause, '4242\n');
+    ecrire('trace', '');
+    const reprise = passage();
+
+    expect(reprise.status, reprise.stderr + reprise.stdout).toBe(0);
+    expect(lignesTrace()).toContain(redemarragePause);
+    expect(lire(marqueurPause)).toBe(appliquee());
+    expect(position('systemctl start aid-ci-statut.service')).toBeGreaterThan(
+      position(redemarragePause),
+    );
+  });
+
+  it('garde l’ancien marqueur quand la tentative suivante est annulée', () => {
+    expect(passage().status).toBe(0);
+    const avant = lire(marqueurPause);
+    ecrire(unitePause, '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n# v2\n');
+
+    const echec = passage({ SONDE: 'échec', TETE: 'c'.repeat(40) });
+
+    expect(echec.stdout).toContain('annulé:sonde');
+    expect(lire(marqueurPause)).toBe(avant);
+  });
+
+  // Review Codex 2, constat 3 : un TERM juste après le renommage du marqueur, avant commis=1,
+  // rétablit l'ancien marqueur ou son absence, avec le reste de la transaction.
+  const interrompreApresMarqueur = () =>
+    fauxMv(`if [[ \${!#} == */unite-pause-appliquee && ! -e $AID_CI_DEPLOIE_RACINE/interrompu ]]; then
+    touch "$AID_CI_DEPLOIE_RACINE/interrompu"
+    /usr/bin/mv "$@"
+    kill -TERM "$PPID"
+    exit 0
+fi`);
+
+  it.each([
+    ['absent', () => {}],
+    [
+      'déjà publié',
+      () => {
+        expect(passage().status).toBe(0);
+        ecrire(
+          unitePause,
+          '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n# v2\n',
+        );
+      },
+    ],
+  ])('rétablit le marqueur %s quand un TERM suit son renommage (constat 3)', (_cas, preparer) => {
+    preparer();
+    const avant = instantane();
+    interrompreApresMarqueur();
+
+    const execution = passage({ TETE: 'c'.repeat(40) });
+
+    expect(existsSync(chemin('interrompu'))).toBe(true);
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:interruption');
+    expect(execution.stdout).not.toContain('restauration-incomplète');
+    expect(instantane()).toEqual(avant);
+  });
+
+  // Review Codex 2, constat 4 : pause.pid remplacé juste avant sa lecture par la sonde (le faux
+  // timeout le remplace une fois, puis exécute le vrai). La sonde n'ouvre aucun lien et ne
+  // bloque pas sur une FIFO.
+  it.each(['lien', 'fifo'])(
+    'annule si pause.pid est remplacé par un %s juste avant la lecture (constat 4)',
+    (remplacement) => {
+      const vraiTimeout = spawnSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf8' });
+      ecrire('pid-ailleurs', '4242\n');
+      commande(
+        'timeout',
+        `cible=$AID_CI_DEPLOIE_RACINE/${pidPause}
+if [[ ! -e $AID_CI_DEPLOIE_RACINE/remplace && " $* " == *" $cible "* ]]; then
+    touch "$AID_CI_DEPLOIE_RACINE/remplace"
+    rm -f -- "$cible"
+    case ${remplacement} in
+        lien) ln -s -- "$AID_CI_DEPLOIE_RACINE/pid-ailleurs" "$cible" ;;
+        fifo) mkfifo -- "$cible" ;;
+    esac
+fi
+exec ${vraiTimeout.stdout.trim()} "$@"`,
+      );
+      const avant = instantane();
+
+      const debutEssai = Date.now();
+      const execution = passage();
+
+      expect(existsSync(chemin('remplace'))).toBe(true);
+      expect(execution.status).not.toBe(0);
+      expect(execution.stdout).toContain('annulé:sonde');
+      expect(instantane()).toEqual(avant);
+      // Une FIFO ouverte en bloquant coûterait les 5 s du timeout.
+      expect(Date.now() - debutEssai).toBeLessThan(4_500);
+    },
+  );
+
+  // Review Codex (D77.4-am) : le binaire catatonit de Podman, résolu au déploiement.
+  const catatonitDuDropIn = () =>
+    lire(`${dropInsPause}/60-hote.conf`)
+      .split('\n')
+      .filter((ligne) => ligne.startsWith('Environment=AID_CI_CATATONIT='));
+
+  it.each([
+    [
+      'préfère /usr/libexec/podman',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        ecrire('usr/libexec/podman/catatonit', '');
+        chmodSync(chemin('usr/libexec/podman/catatonit'), 0o755);
+      },
+      '/usr/libexec/podman/catatonit',
+    ],
+    [
+      'passe un candidat qui est un lien',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        symlinkSync(chemin('usr/bin/catatonit'), chemin('usr/libexec/podman/catatonit'));
+      },
+      '/usr/bin/catatonit',
+    ],
+    [
+      'passe un candidat sous un dossier lien',
+      () => {
+        mkdirSync(chemin('ailleurs'));
+        ecrire('ailleurs/catatonit', '');
+        chmodSync(chemin('ailleurs/catatonit'), 0o755);
+        mkdirSync(chemin('usr/lib'), { recursive: true });
+        symlinkSync(chemin('ailleurs'), chemin('usr/lib/podman'));
+      },
+      '/usr/bin/catatonit',
+    ],
+    [
+      'passe un candidat modifiable par le groupe',
+      () => {
+        mkdirSync(chemin('usr/lib/podman'), { recursive: true });
+        ecrire('usr/lib/podman/catatonit', '');
+        chmodSync(chemin('usr/lib/podman/catatonit'), 0o775);
+      },
+      '/usr/bin/catatonit',
+    ],
+    [
+      'passe un candidat modifiable par les autres',
+      () => {
+        mkdirSync(chemin('usr/lib/podman'), { recursive: true });
+        ecrire('usr/lib/podman/catatonit', '');
+        chmodSync(chemin('usr/lib/podman/catatonit'), 0o757);
+      },
+      '/usr/bin/catatonit',
+    ],
+    [
+      'passe un candidat qui est un dossier',
+      () => mkdirSync(chemin('usr/libexec/podman/catatonit'), { recursive: true }),
+      '/usr/bin/catatonit',
+    ],
+    // Review Codex 2, constat 5 : le candidat doit être exécutable par tous (S_IXOTH).
+    [
+      'passe un candidat en 0644 devant un candidat valide',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        ecrire('usr/libexec/podman/catatonit', '');
+        chmodSync(chemin('usr/libexec/podman/catatonit'), 0o644);
+      },
+      '/usr/bin/catatonit',
+    ],
+    [
+      'passe un candidat en 0700 devant un candidat valide',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        ecrire('usr/libexec/podman/catatonit', '');
+        chmodSync(chemin('usr/libexec/podman/catatonit'), 0o700);
+      },
+      '/usr/bin/catatonit',
+    ],
+  ])('écrit le catatonit de l’hôte dans le drop-in de la pause : %s', (_cas, preparer, attendu) => {
+    preparer();
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(catatonitDuDropIn()).toEqual([`Environment=AID_CI_CATATONIT=${attendu}`]);
+  });
+
+  it.each([
+    ['aucun candidat', {}, () => unlinkSync(chemin('usr/bin/catatonit'))],
+    [
+      'un candidat d’un autre propriétaire que root',
+      { AID_CI_DEPLOIE_UID_CATATONIT: String((process.getuid?.() ?? 0) + 1) },
+      () => {},
+    ],
+    [
+      'un seul candidat, modifiable par le groupe',
+      {},
+      () => chmodSync(chemin('usr/bin/catatonit'), 0o775),
+    ],
+    // Review Codex 2, constat 5.
+    ['un seul candidat, non exécutable', {}, () => chmodSync(chemin('usr/bin/catatonit'), 0o644)],
+    [
+      'un seul candidat, exécutable par root seul',
+      {},
+      () => chmodSync(chemin('usr/bin/catatonit'), 0o700),
+    ],
+  ])(
+    'refuse catatonit-absent avec %s, sans rien basculer ni mémoriser',
+    (_cas, options, preparer) => {
+      preparer();
+      const avant = instantane();
+
+      const refus = passage(options);
+
+      expect(refus.status).toBe(1);
+      expect(refus.stdout).toContain(`${tete} refusé:catatonit-absent`);
+      expect(instantane()).toEqual(avant);
+      expect(lire('trace')).not.toMatch(/systemctl|systemd-run/);
+      expect(readdirSync(chemin(`${etat}/refus`))).toEqual([]);
+      // Un passage qui répète le refus laisse l'historique intact.
+      expect(passage(options).stdout).toContain(`${tete} refusé:catatonit-absent`);
+      expect(lire(`${etat}/historique`)).toBe(refus.stdout);
+    },
+  );
 });

@@ -2,6 +2,9 @@
 Description=Supervision et publication de la CI locale
 Wants=network-online.target
 After=network-online.target
+# 77.4.5 : les jobs exigent l'unité pause ; le superviseur, seul à les démarrer, aussi.
+Requires=aid-ci-podman-pause.service
+After=aid-ci-podman-pause.service
 
 [Service]
 Type=exec

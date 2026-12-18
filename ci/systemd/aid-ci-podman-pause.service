@@ -1,0 +1,152 @@
+[Unit]
+Description=Processus pause de Podman pour la CI locale
+# 77.4.5 : le processus pause de Podman rootless (catatonit -P) naît ici, au boot, avant tout
+# job. Tous les podman d'aid-ci rejoignent son espace de noms utilisateur et son espace de
+# montage. Sans PrivateTmp, son /tmp est celui de l'hôte : il ne disparaît pas avec un job.
+# Le lanceur exige le processus enregistré par cette unité et ne le recrée pas ; seule reste
+# admise la fenêtre entre sa garde et l'appel à podman (docs/ci-locale.md).
+# Requires= : activer le superviseur ou un job démarre implicitement cette unité si elle est
+# arrêtée, sans contrôle local de l'absence de job. Règle d'exploitation, et non garantie
+# technique : ne démarrer ou redémarrer cette unité que sans job actif.
+# Attention : systemctl restart de cette unité tue les conteneurs en cours, et Requires= arrête
+# ou redémarre avec elle les jobs et le superviseur. On ne la redémarre que sans job actif.
+# XDG_RUNTIME_DIR et AID_CI_UID viennent du drop-in 60-hote.conf produit par deploie.sh.
+# AID_CI_CATATONIT aussi : le binaire catatonit de Podman sur l'hôte, résolu au déploiement.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=aid-ci
+WorkingDirectory=/
+# Podman range le processus pause dans un scope podman-pause-*.scope du gestionnaire
+# utilisateur d'aid-ci, hors du cgroup de l'unité : KillMode=control-group reste, sans effet
+# sur lui. ExecStartPre tue donc tous les processus pause d'aid-ci, et ExecStop celui qui est
+# enregistré (même pid, même starttime), pour qu'un redémarrage en recrée vraiment un.
+KillMode=control-group
+# D77.4-al : root n'agit jamais sur un processus désigné par une donnée qu'aid-ci contrôle. Les
+# kill tournent en aid-ci, sans préfixe : un pid réutilisé ne peut toucher qu'un processus
+# d'aid-ci. Le préfixe + (root, hors du durcissement) ne reste qu'à la suppression et à
+# l'écriture de l'enregistrement, et au repère de temps.
+# D77.4-am, provenance : après les kill, un repère de temps (/proc/uptime en ticks d'horloge,
+# getconf CLK_TCK) est écrit dans /run/aid-ci-pause/repere. ExecStartPost n'accepte que le
+# processus né après ce repère (starttime, champ 22 de stat, supérieure ou égale), d'exécutable
+# exactement AID_CI_CATATONIT (résolu par deploie.sh), de cmdline exactement « catatonit -P »
+# et d'uid réel AID_CI_UID. pause.pid, contrôlé par aid-ci, est ouvert par python3 -I sans suivre
+# de lien (O_NOFOLLOW, O_NONBLOCK) ; le descripteur ouvert doit être un fichier ordinaire (fstat)
+# de 32 octets au plus, lu sous timeout 5 (review Codex 2, constat 4) : un pid décimal suivi au
+# plus d'un saut de ligne. Dix essais espacés de 0,2 s, puis échec fermé. ExecStartPost enregistre
+# alors `<pid> <starttime>` dans /run/aid-ci-pause/identite, propriété de root : la garde du
+# lanceur et la sonde du déployeur le comparent à pause.pid.
+# Risque résiduel : un aid-ci compromis qui lance le vrai catatonit -P entre le repère et la
+# vérification serait enregistré. La règle d'exploitation (démarrer sans job actif) le limite,
+# mais Requires= peut démarrer l'unité implicitement (voir plus haut). Le repère a la granularité
+# de /proc/uptime et des ticks, environ 10 ms : un processus né jusqu'à 10 ms avant lui passe.
+ExecStartPre=+/bin/rm -f -- /run/aid-ci-pause/identite
+ExecStartPre=/bin/bash -euo pipefail -c 'code=0; \
+    pkill -KILL -u aid-ci -f "^catatonit -P$$" || code="$$?"; \
+    [[ "$$code" == 0 || "$$code" == 1 ]]; \
+    n=0; \
+    while :; do \
+        code=0; \
+        pgrep -u aid-ci -f "^catatonit -P$$" > /dev/null || code="$$?"; \
+        if [[ "$$code" == 1 ]]; then break; fi; \
+        [[ "$$code" == 0 ]]; \
+        n="$$((n + 1))"; \
+        [[ "$$n" -le 50 ]]; \
+        sleep 0.1; \
+    done'
+ExecStartPre=+/bin/bash -euo pipefail -c 'mkdir -p /run/aid-ci-pause; \
+    chown root:root /run/aid-ci-pause; \
+    chmod 0755 /run/aid-ci-pause; \
+    hz="$$(getconf CLK_TCK)"; \
+    [[ "$$hz" =~ ^[1-9][0-9]*$$ ]]; \
+    read -r uptime _ < /proc/uptime; \
+    [[ "$$uptime" =~ ^([0-9]+)[.]([0-9]{2})$$ ]]; \
+    repere="$$(( 10#$${BASH_REMATCH[1]} * hz + 10#$${BASH_REMATCH[2]} * hz / 100 ))"; \
+    temporaire="$$(mktemp /run/aid-ci-pause/.repere.XXXXXX)"; \
+    echo "$$repere" > "$$temporaire"; \
+    chmod 0644 "$$temporaire"; \
+    mv -fT -- "$$temporaire" /run/aid-ci-pause/repere'
+ExecStart=/usr/bin/podman unshare true
+ExecStartPost=+/bin/bash -euo pipefail -c 'uid="$$AID_CI_UID"; \
+    exe="$$AID_CI_CATATONIT"; \
+    [[ "$$uid" =~ ^[1-9][0-9]*$$ ]]; \
+    [[ "$$exe" =~ ^/[A-Za-z0-9_./-]+$$ ]]; \
+    repere="$$(cat -- /run/aid-ci-pause/repere)"; \
+    [[ "$$repere" =~ ^[0-9]+$$ ]]; \
+    fichier="/run/user/$$uid/libpod/tmp/pause.pid"; \
+    verifier() { \
+        octets="$$(timeout 5 python3 -I -c "import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)" "$$fichier" | od -An -v -w64 -tu1)" || return 1; \
+        read -r -a liste <<< "$$octets"; \
+        pid=""; \
+        for i in "$${!liste[@]}"; do \
+            o="$${liste[i]}"; \
+            if [[ "$$o" =~ ^(4[89]|5[0-7])$$ ]]; then \
+                pid+="$$(( o - 48 ))"; \
+            elif [[ "$$o" != 10 || "$$i" -ne "$$(( $${#liste[@]} - 1 ))" ]]; then \
+                return 1; \
+            fi; \
+        done; \
+        [[ "$$pid" =~ ^[1-9][0-9]{0,9}$$ ]] || return 1; \
+        stat="$$(cat -- "/proc/$$pid/stat")" || return 1; \
+        [[ "$$stat" == *") "* ]] || return 1; \
+        read -r -a champs <<< "$${stat##*) }"; \
+        debut="$${champs[19]:-}"; \
+        [[ "$$debut" =~ ^[1-9][0-9]*$$ ]] || return 1; \
+        (( debut >= repere )) || return 1; \
+        [[ "$$(readlink -- "/proc/$$pid/exe")" == "$$exe" ]] || return 1; \
+        octets="$$(timeout 5 head -c 64 -- "/proc/$$pid/cmdline" | od -An -v -w64 -tu1)" || return 1; \
+        read -r -a liste <<< "$$octets"; \
+        [[ "$${liste[*]}" == "99 97 116 97 116 111 110 105 116 0 45 80 0" ]] || return 1; \
+        reel=""; \
+        while read -r cle valeur _; do \
+            if [[ "$$cle" == "Uid:" ]]; then reel="$$valeur"; fi; \
+        done < "/proc/$$pid/status" || return 1; \
+        [[ "$$reel" == "$$uid" ]] || return 1; \
+        stat="$$(cat -- "/proc/$$pid/stat")" || return 1; \
+        read -r -a champs <<< "$${stat##*) }"; \
+        [[ "$${champs[19]:-}" == "$$debut" ]] || return 1; \
+    }; \
+    ok=0; \
+    for essai in 1 2 3 4 5 6 7 8 9 10; do \
+        if verifier; then ok=1; break; fi; \
+        sleep 0.2; \
+    done; \
+    [[ "$$ok" == 1 ]]; \
+    mkdir -p /run/aid-ci-pause; \
+    chown root:root /run/aid-ci-pause; \
+    chmod 0755 /run/aid-ci-pause; \
+    temporaire="$$(mktemp /run/aid-ci-pause/.identite.XXXXXX)"; \
+    echo "$$pid $$debut" > "$$temporaire"; \
+    chmod 0644 "$$temporaire"; \
+    mv -fT -- "$$temporaire" /run/aid-ci-pause/identite'
+ExecStop=/bin/bash -euo pipefail -c 'f=/run/aid-ci-pause/identite; \
+    if [[ -e "$$f" || -L "$$f" ]]; then \
+        contenu="$$(cat -- "$$f")"; \
+        if [[ "$$contenu" =~ ^([1-9][0-9]*)" "([1-9][0-9]*)$$ ]]; then \
+            pid="$${BASH_REMATCH[1]}"; debut="$${BASH_REMATCH[2]}"; \
+            if stat="$$(cat -- "/proc/$$pid/stat" 2>/dev/null)"; then \
+                read -r -a champs <<< "$${stat##*) }"; \
+                if [[ "$${champs[19]:-}" == "$$debut" ]]; then \
+                    kill -KILL -- "$$pid"; \
+                    n=0; \
+                    while stat="$$(cat -- "/proc/$$pid/stat" 2>/dev/null)"; do \
+                        read -r -a champs <<< "$${stat##*) }"; \
+                        if [[ "$${champs[19]:-}" != "$$debut" || "$${champs[0]:-}" == "Z" ]]; then break; fi; \
+                        n="$$((n + 1))"; \
+                        if [[ "$$n" -gt 50 ]]; then exit 1; fi; \
+                        sleep 0.1; \
+                    done; \
+                fi; \
+            fi; \
+        fi; \
+    fi'
+ExecStopPost=+/bin/rm -f -- /run/aid-ci-pause/identite
+# Le durcissement du job, sans PrivateTmp : les conteneurs vivent dans cet espace de montage.
+ProtectSystem=strict
+ProtectHome=tmpfs
+ReadWritePaths=/var/lib/aid-ci
+# DM138 : newuidmap et newgidmap sont setuid ; ni NoNewPrivileges ni RestrictSUIDSGID.
+
+[Install]
+WantedBy=multi-user.target
