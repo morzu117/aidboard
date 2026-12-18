@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
 // 77.4.5 : insertion seule, un second import du même module pour la garde du processus pause.
 import { lstat, stat } from 'node:fs/promises';
+// 77.4.5, review Codex (constat 3) : lecture bornée de pause.pid.
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { placeSuffisante } from './disque.js';
@@ -43,6 +46,26 @@ const IDENTITE_PAUSE = '/run/aid-ci-pause/identite';
 const RAISON_PAUSE = 'Processus pause de Podman absent, hors de son unité, ou /tmp perdu';
 
 /**
+ * Review Codex, constat 3 : pause.pid appartient à aid-ci. Il n'est lu que s'il est un fichier
+ * ordinaire et pas un lien (ouverture sans suivre de lien, sans bloquer sur un FIFO), et 32
+ * octets au plus.
+ */
+async function lirePidBorne(chemin: string): Promise<string> {
+  const fichier = await open(
+    chemin,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    if (!(await fichier.stat()).isFile()) throw new Error();
+    const tampon = Buffer.alloc(32);
+    const { bytesRead } = await fichier.read(tampon, 0, tampon.length, 0);
+    return tampon.subarray(0, bytesRead).toString('latin1');
+  } finally {
+    await fichier.close();
+  }
+}
+
+/**
  * 77.4.5 (D77.4-ag, ak) : le processus pause de Podman est celui que son unité a enregistré.
  * L'enregistrement `<pid> <starttime>` appartient à root ; pause.pid donne le même pid, le champ
  * 22 de /proc/<pid>/stat la même starttime, la ligne Uid: l'uid réel du lanceur, et
@@ -60,8 +83,11 @@ async function pauseEnregistree(config: ConfigLanceur): Promise<boolean> {
     const enregistrement = /^([1-9][0-9]*) ([1-9][0-9]*)\n$/.exec(await lire(identite));
     if (!enregistrement) return false;
     const [, pid, debut] = enregistrement;
-    const pidLu = await lire(join(config.repertoireExecution, 'libpod', 'tmp', 'pause.pid'));
-    if (pidLu !== pid && pidLu !== `${pid}\n`) return false;
+    // Constat 3 : fichier ordinaire, pas un lien, et exactement un pid suivi au plus d'un LF.
+    const cheminPid = join(config.repertoireExecution, 'libpod', 'tmp', 'pause.pid');
+    if (!(await lstat(cheminPid)).isFile()) return false;
+    const pidLu = await (config.lireFichier ?? lirePidBorne)(cheminPid);
+    if (!/^[1-9][0-9]{0,9}\n?$/.test(pidLu) || pidLu.replace(/\n$/, '') !== pid) return false;
     const etat = await lire(join(proc, pid!, 'stat'));
     const finNom = etat.lastIndexOf(') ');
     if (finNom < 0 || etat.slice(finNom + 2).split(' ')[19] !== debut) return false;
@@ -76,6 +102,17 @@ async function pauseEnregistree(config: ConfigLanceur): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Review Codex, constat 6 : la garde est refaite juste avant chaque appel à podman, nettoyage
+ * compris. En échec, la raison fixe va au journal et l'appel n'a pas lieu. Fenêtre résiduelle :
+ * rien n'empêche Podman de recréer la pause si elle disparaît entre la garde et l'appel.
+ */
+async function exigerPause(config: ConfigLanceur): Promise<void> {
+  if (await pauseEnregistree(config)) return;
+  console.log(RAISON_PAUSE);
+  throw new Error(RAISON_PAUSE);
 }
 
 /**
@@ -206,8 +243,10 @@ async function lancerDepot(
     GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const git = (args: string[]) => executer('git', args, { cwd: installation, env: envGit });
-  const podman = async (args: string[], timeout?: number) =>
-    (await executer('podman', args, { cwd: installation, env, timeout })).stdout;
+  const podman = async (args: string[], timeout?: number) => {
+    await exigerPause(config);
+    return (await executer('podman', args, { cwd: installation, env, timeout })).stdout;
+  };
   const entretien = (args: string[]) => podman(args, DELAI_NETTOYAGE_MS);
 
   let copie: string | undefined;
@@ -302,6 +341,7 @@ async function lancerDepot(
         ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
         `\nétapes, chacune dans son propre bash -euo pipefail -c\n${etapes}`,
     );
+    await exigerPause(config);
     const debut = Date.now();
     nom = `aid-ci-${identite.tete}-${job.nom}-${createHash('sha256').update(dossier).digest('hex').slice(0, 16)}`;
     const code = await executerConteneur(
@@ -362,8 +402,10 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
     GIT_CONFIG_GLOBAL: '/dev/null',
   };
   const git = (args: string[]) => executer('git', args, { cwd: installation, env: envGit });
-  const podman = async (args: string[], timeout?: number) =>
-    (await executer('podman', args, { cwd: installation, env, timeout })).stdout;
+  const podman = async (args: string[], timeout?: number) => {
+    await exigerPause(config);
+    return (await executer('podman', args, { cwd: installation, env, timeout })).stdout;
+  };
   const entretien = (args: string[]) => podman(args, DELAI_NETTOYAGE_MS);
 
   let copie: string | undefined;
@@ -449,6 +491,7 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
     console.log(
       `CI ${sha} ${job.cle} image ${image} (${digest})\nbash -euo pipefail -c\n${commande}`,
     );
+    await exigerPause(config);
     const debut = Date.now();
     nom = `aid-ci-${sha}-${job.cle}-${createHash('sha256').update(copie).digest('hex').slice(0, 16)}`;
     const code = await executerConteneur(

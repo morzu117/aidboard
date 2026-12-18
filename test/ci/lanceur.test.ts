@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CODE_PANNE_HOTE, JOBS } from '../../ci/jobs.js';
+// Review Codex (77.4.5) : insertion seule, liens et témoin du conteneur.
+import { existsSync } from 'node:fs';
+import { symlink } from 'node:fs/promises';
 
 const sha = 'a'.repeat(40);
 const autreSha = 'b'.repeat(40);
@@ -908,6 +911,102 @@ describe('lanceur de CI locale (75.3b)', () => {
       const appels = await historique();
       expect(appels.some(({ outil, argv }) => outil === 'podman' && argv[0] === 'run')).toBe(true);
       await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  // Review Codex, constat 3 : pause.pid, contrôlé par aid-ci, n'est lu que s'il est un fichier
+  // ordinaire et pas un lien, 32 octets au plus, et vaut exactement un pid suivi au plus d'un LF.
+  it.each([
+    [
+      'pause.pid lien vers un fichier au bon pid',
+      async () => {
+        await writeFile(join(racine, 'pid-ailleurs'), '4242\n');
+        await rm(pid());
+        await symlink(join(racine, 'pid-ailleurs'), pid());
+      },
+    ],
+    [
+      'pause.pid FIFO',
+      async () => {
+        await rm(pid());
+        expect(spawnSync('mkfifo', [pid()], { env: { PATH: '/usr/bin:/bin' } }).status).toBe(0);
+      },
+    ],
+    ['pause.pid suivi d’un NUL', () => writeFile(pid(), '4242\0')],
+    ['pause.pid à deux sauts de ligne', () => writeFile(pid(), '4242\n\n')],
+    ['pause.pid précédé d’une espace', () => writeFile(pid(), ' 4242')],
+    ['pause.pid au-delà de 32 octets', () => writeFile(pid(), `4242\n${' '.repeat(40)}`)],
+  ] as const)(
+    'rend 86 avec la raison fixe, sans clone ni podman, si %s',
+    async (_cas, preparer) => {
+      await preparer();
+      const { code, journal } = await executerGarde();
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal).toContain(raisonPause);
+      expect(await historique()).toEqual([]);
+    },
+    delaiTest,
+  );
+
+  // Review Codex, constat 6 : la garde est refaite juste avant chaque appel à podman.
+  it(
+    'refait la garde avant chaque appel à podman, nettoyage compris',
+    async () => {
+      let gardes = 0;
+      config.lireFichier = async (chemin: string) => {
+        if (resolve(chemin) === identite()) gardes += 1;
+        return await readFile(chemin, 'utf8');
+      };
+      const { code } = await executerGarde();
+      expect(code).toBe(0);
+      const podman = (await historique()).filter(({ outil }) => outil === 'podman');
+      expect(podman.map(({ argv }) => argv[0])).toContain('rm');
+      // La garde initiale, puis une par appel à podman.
+      expect(gardes).toBe(podman.length + 1);
+    },
+    delaiTest,
+  );
+
+  it(
+    'n’appelle pas podman si la pause disparaît pendant le clone',
+    async () => {
+      let gardes = 0;
+      config.lireFichier = async (chemin: string) => {
+        if (resolve(chemin) === identite() && ++gardes > 1) {
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        }
+        return await readFile(chemin, 'utf8');
+      };
+      const { code, journal } = await executerGarde();
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal).toContain(raisonPause);
+      const appels = await historique();
+      expect(appels.some(({ outil, argv }) => outil === 'git' && argv.includes('clone'))).toBe(
+        true,
+      );
+      expect(appels.filter(({ outil }) => outil === 'podman')).toEqual([]);
+      await verifierNettoyage();
+    },
+    delaiTest,
+  );
+
+  it(
+    'ne nettoie pas par podman si la pause disparaît pendant le conteneur',
+    async () => {
+      config.lireFichier = async (chemin: string) => {
+        if (resolve(chemin) === identite() && existsSync(join(racine, 'conteneur.json'))) {
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        }
+        return await readFile(chemin, 'utf8');
+      };
+      const { journal } = await executerGarde();
+      expect(journal).toContain(raisonPause);
+      expect(journal).toContain('Suppression du conteneur en échec');
+      const podman = (await historique()).filter(({ outil }) => outil === 'podman');
+      expect(podman.map(({ argv }) => argv[0])).toContain('run');
+      expect(podman.map(({ argv }) => argv[0])).not.toContain('rm');
+      expect(await readdir(config.travail)).toEqual([]);
     },
     delaiTest,
   );
