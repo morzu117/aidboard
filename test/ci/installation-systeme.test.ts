@@ -338,6 +338,7 @@ it('crée le processus pause dans une unité oneshot dédiée, sans PrivateTmp n
   expect(valeurs('Service', 'User')).toEqual(['aid-ci']);
   expect(valeurs('Service', 'KillMode')).toEqual(['control-group']);
   expect(valeurs('Service', 'WorkingDirectory')).toEqual(['/']);
+  // D77.4-ak : seul ExecStart tourne en aid-ci, sans préfixe.
   expect(valeurs('Service', 'ExecStart')).toEqual(['/usr/bin/podman unshare true']);
   expect(valeurs('Service', 'ProtectSystem')).toEqual(['strict']);
   expect(valeurs('Service', 'ProtectHome')).toEqual(['tmpfs']);
@@ -346,8 +347,8 @@ it('crée le processus pause dans une unité oneshot dédiée, sans PrivateTmp n
   // Les conteneurs vivent dans l'espace de montage de cette unité : son /tmp ne doit pas disparaître.
   expect(texte).not.toMatch(/^\s*PrivateTmp\s*=/m);
   expect(texte).not.toMatch(/^\s*Restart(?:Sec)?\s*=/m);
-  // Le runtime dépend de l'UID de l'hôte : il vient du drop-in produit par deploie.sh.
-  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/XDG_RUNTIME_DIR/);
+  // Le runtime et l'UID dépendent de l'hôte : ils viennent du drop-in produit par deploie.sh.
+  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/XDG_RUNTIME_DIR|AID_CI_UID/);
   // DM138 : newuidmap est setuid, comme pour le job.
   expect(valeurs('Service', 'NoNewPrivileges').join(' ')).not.toMatch(/\b(?:yes|true|on|1)\b/i);
   expect(valeurs('Service', 'RestrictSUIDSGID').join(' ')).not.toMatch(/\b(?:yes|true|on|1)\b/i);
@@ -355,20 +356,71 @@ it('crée le processus pause dans une unité oneshot dédiée, sans PrivateTmp n
   expect(commentaires).toMatch(/\brestart\b/i);
   expect(commentaires).toMatch(/conteneurs?/i);
   expect(commentaires).toMatch(/\bjobs?\b/i);
+  // D77.4-ak : KillMode=control-group reste, sans effet sur le processus pause, et le commentaire le dit.
+  expect(commentaires).toMatch(/KillMode/);
   verifierNeutralite(texte);
 });
 
-it('fait dépendre le job et le statut de l’unité pause (D77.4-ad)', async () => {
+// D77.4-ak : l'identité du processus pause écrite par l'unité, en trois commandes privilégiées.
+it('enregistre, tue et vérifie le processus pause par trois commandes privilégiées en ligne (D77.4-ak)', async () => {
+  const { valeurs } = await lireSections(`ci/systemd/${unitePause}`);
+  const identite = '/run/aid-ci-pause/identite';
+  // Choix du testeur : une seule ligne par commande, préfixée exactement de « + » (root, sans
+  // le « - » qui ignorerait l'échec), écrite en ligne dans l'unité, sans script séparé.
+  const commandeRoot = (cle: string) => {
+    const lignes = valeurs('Service', cle);
+    expect(lignes, `${cle} attendu une fois`).toHaveLength(1);
+    const ligne = lignes[0] ?? '';
+    expect(/^[-+@:!|]*/.exec(ligne)![0], `${cle} préfixé de + seul`).toBe('+');
+    expect(ligne).not.toMatch(/\.(?:sh|bash|py|mjs|js)\b|\/opt\/aid-ci\b|\/usr\/local\//);
+    return ligne;
+  };
+  const avant = commandeRoot('ExecStartPre');
+  const apres = commandeRoot('ExecStartPost');
+  const arret = commandeRoot('ExecStop');
+
+  // ExecStartPre et ExecStop : tuent le processus enregistré si son pid et sa starttime
+  // correspondent encore, puis suppriment l'enregistrement.
+  for (const [cle, commande] of [
+    ['ExecStartPre', avant],
+    ['ExecStop', arret],
+  ] as const) {
+    expect(commande, cle).toContain(identite);
+    expect(commande, cle).toMatch(/\/proc\//);
+    expect(commande, cle).toMatch(/\/stat\b/);
+    expect(commande, cle).toMatch(/\bkill\b/);
+    expect(commande, cle).toMatch(/\brm\b/);
+  }
+
+  // ExecStartPost : lit pause.pid sous le runtime d'aid-ci, vérifie le processus (uid réel,
+  // catatonit), puis écrit `<pid> <starttime>` atomiquement, root en 0644, dossier root en 0755.
+  expect(apres).toMatch(/AID_CI_UID/);
+  expect(apres).toMatch(/\/run\/user\//);
+  expect(apres).toContain('/libpod/tmp/pause.pid');
+  expect(apres).toMatch(/\/proc\//);
+  expect(apres).toMatch(/\/stat\b/);
+  expect(apres).toMatch(/\/status\b/);
+  expect(apres).toMatch(/\bUid\b/);
+  expect(apres).toMatch(/\bcatatonit\b/);
+  expect(apres).toContain('/run/aid-ci-pause');
+  expect(apres).toContain(identite);
+  expect(apres).toMatch(/\b0?755\b/);
+  expect(apres).toMatch(/\b0?644\b/);
+  // Écriture atomique : un fichier temporaire renommé sur l'enregistrement.
+  expect(apres).toMatch(/\bmv\b/);
+  // Choix du testeur : pas de RuntimeDirectory, que systemd donnerait à User=aid-ci.
+  expect(valeurs('Service', 'RuntimeDirectory')).toEqual([]);
+});
+
+it('fait dépendre le job et le statut de l’unité pause (D77.4-ad, lab)', async () => {
   const job = await lireSections('ci/systemd/aid-ci-job@.service');
   expect(job.liste('Unit', 'Requires')).toContain(unitePause);
   expect(job.liste('Unit', 'After')).toContain(unitePause);
 
+  // Relecture du lab : Requires= et After= pour le statut, et non Wants=.
   const statut = await lireSections(`ci/systemd/${compteStatut}.service`);
-  expect(statut.liste('Unit', 'Wants')).toContain(unitePause);
+  expect(statut.liste('Unit', 'Requires')).toContain(unitePause);
   expect(statut.liste('Unit', 'After')).toContain(unitePause);
-  // Le statut ne doit pas tomber avec la pause : Wants, pas Requires.
-  expect(statut.liste('Unit', 'Requires')).not.toContain(unitePause);
-  expect(statut.liste('Unit', 'BindsTo')).not.toContain(unitePause);
 });
 
 it('garde PrivateTmp au job et dit qu’il ne protège plus que le client Podman (D77.4-ai)', async () => {
@@ -413,7 +465,8 @@ it('documente l’unité pause, les gestes root et la vérification après un re
   expect(section).toMatch(/pause\.pid/);
   expect(section).toMatch(/\/run\/user\/[^\s/]+\/libpod\/tmp/);
   expect(section).toMatch(/\/proc\/[^\s/]+\/root\/tmp/);
-  expect(section).toMatch(/cgroup/i);
+  // D77.4-ak : l'identité se vérifie contre l'enregistrement de l'unité, plus par le cgroup.
+  expect(section).toContain('/run/aid-ci-pause/identite');
   expect(section).toContain(unitePause);
 
   // La migration depuis l'unité provisoire de la réparation du 18 décembre.

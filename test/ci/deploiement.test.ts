@@ -30,7 +30,13 @@ const fichierDepot = `${depot}/ci/systemd/aid-ci-job@.service.d/${durcissement}`
 const unitePause = 'etc/systemd/system/aid-ci-podman-pause.service';
 const dropInsPause = `${unitePause}.d`;
 const pidPause = 'run/user/1234/libpod/tmp/pause.pid';
-const cgroupPause = '0::/system.slice/aid-ci-podman-pause.service\n';
+// D77.4-ak : l'enregistrement `<pid> <starttime>` écrit par l'unité, relu par la sonde sous la
+// racine, contre /proc/<pid>/stat (starttime au champ 22) et /proc/<pid>/status (Uid: réel).
+const identitePause = 'run/aid-ci-pause/identite';
+const statPause = (pid: string, debut = '987654') =>
+  `${pid} (catatonit) S 1 ${pid} ${pid} 0 -1 4194560 104 0 0 0 0 0 0 0 20 0 1 0 ${debut} 2232320 52\n`;
+const statusPause = (pid: string, uidReel = '1234') =>
+  `Name:\tcatatonit\nPid:\t${pid}\nUid:\t${uidReel}\t1234\t1234\t1234\nGid:\t1234\t1234\t1234\t1234\n`;
 const paquet = [
   'Containerfile',
   'Containerfile.labo',
@@ -226,8 +232,14 @@ esac`,
     );
     ecrire('proc/self/mountinfo', '1 0 8:1 / / rw - ext4 /dev/disque rw\n');
     fauxMv();
-    // 77.4.5 : unité pause installée par root, ancien drop-in, processus pause tenu par l'unité.
-    for (const dossier of [dropInsPause, 'run/user/1234/libpod/tmp', 'proc/4242/root/tmp']) {
+    // 77.4.5 : unité pause installée par root, ancien drop-in, processus pause enregistré par
+    // l'unité (D77.4-ak).
+    for (const dossier of [
+      dropInsPause,
+      'run/user/1234/libpod/tmp',
+      'proc/4242/root/tmp',
+      'run/aid-ci-pause',
+    ]) {
       mkdirSync(chemin(dossier), { recursive: true, mode: 0o755 });
     }
     ecrire(unitePause, '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n');
@@ -237,7 +249,9 @@ esac`,
     );
     ecrire(`${dropInsPause}/40-banc.conf`, '[Service]\nTasksMax=64\n');
     ecrire(pidPause, '4242');
-    ecrire('proc/4242/cgroup', cgroupPause);
+    ecrire(identitePause, '4242 987654\n');
+    ecrire('proc/4242/stat', statPause('4242'));
+    ecrire('proc/4242/status', statusPause('4242'));
   });
 
   afterEach(() => rmSync(racine, { recursive: true, force: true }));
@@ -519,7 +533,7 @@ esac`,
     '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\n' +
     'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
     'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n' +
-    'Environment=XDG_RUNTIME_DIR=/run/user/1234\n';
+    'Environment=XDG_RUNTIME_DIR=/run/user/1234\nEnvironment=AID_CI_UID=1234\n';
   const redemarragePause = 'systemctl restart aid-ci-podman-pause.service';
   const lignesTrace = () => lire('trace').split('\n');
   const position = (ligne: string) => lignesTrace().indexOf(ligne);
@@ -622,6 +636,14 @@ esac`,
     const relance = position('systemctl start aid-ci-statut.service');
     expect(arret).toBeGreaterThanOrEqual(0);
     expect(rechargement).toBeGreaterThan(arret);
+    // Relecture du lab : le superviseur, seul à démarrer des jobs, est arrêté, puis l'absence de
+    // job est revérifiée, avant le redémarrage de la pause.
+    expect(
+      lignesTrace().some(
+        (ligne, index) =>
+          index > arret && index < redemarrage && ligne.startsWith('systemctl list-units'),
+      ),
+    ).toBe(true);
     // D77.4-af : la pause redémarre après le daemon-reload, sous la garde des jobs.
     expect(redemarrage).toBeGreaterThan(rechargement);
     expect(relance).toBeGreaterThan(redemarrage);
@@ -631,24 +653,60 @@ esac`,
   it.each([
     ['sonde du job en échec', { SONDE: 'échec' }, () => {}, 'annulé:sonde'],
     ['pause.pid absent', {}, () => unlinkSync(chemin(pidPause)), 'annulé:sonde'],
+    ['enregistrement absent', {}, () => unlinkSync(chemin(identitePause)), 'annulé:sonde'],
+    ['enregistrement illisible', {}, () => chmodSync(chemin(identitePause), 0o000), 'annulé:sonde'],
+    ['enregistrement vide', {}, () => ecrire(identitePause, ''), 'annulé:sonde'],
+    ['enregistrement sans starttime', {}, () => ecrire(identitePause, '4242\n'), 'annulé:sonde'],
     [
-      'processus pause dans un autre cgroup',
-      {},
-      () =>
-        ecrire(
-          'proc/4242/cgroup',
-          '0::/user.slice/user-1234.slice/user@1234.service/user.slice/podman-pause-1a2b3c4d.scope\n',
-        ),
+      // Choix du testeur : le propriétaire attendu est celui de l'inventaire setuid (root en
+      // production, AID_CI_DEPLOIE_UID_PROPRIETAIRE sous une racine de test).
+      'enregistrement d’un autre propriétaire que root',
+      { AID_CI_DEPLOIE_UID_PROPRIETAIRE: String((process.getuid?.() ?? 0) + 1) },
+      () => {},
       'annulé:sonde',
     ],
     [
-      'processus pause dans le cgroup d’un job',
+      'pause.pid différent de l’enregistrement, vers un processus pourtant sain',
       {},
-      () =>
-        ecrire(
-          'proc/4242/cgroup',
-          '0::/system.slice/system-aid\\x2dci\\x2djob.slice/aid-ci-job@exemple.service\n',
-        ),
+      () => {
+        mkdirSync(chemin('proc/4243/root/tmp'), { recursive: true });
+        ecrire('proc/4243/stat', statPause('4243'));
+        ecrire('proc/4243/status', statusPause('4243'));
+        ecrire(pidPause, '4243');
+      },
+      'annulé:sonde',
+    ],
+    [
+      'starttime différente',
+      {},
+      () => ecrire('proc/4242/stat', statPause('4242', '987655')),
+      'annulé:sonde',
+    ],
+    [
+      'starttime enregistrée préfixe de la réelle',
+      {},
+      () => ecrire('proc/4242/stat', statPause('4242', '9876540')),
+      'annulé:sonde',
+    ],
+    [
+      'uid réel différent d’aid-ci',
+      {},
+      () => ecrire('proc/4242/status', statusPause('4242', '1235')),
+      'annulé:sonde',
+    ],
+    [
+      'uid réel dont celui d’aid-ci n’est que le préfixe',
+      {},
+      () => ecrire('proc/4242/status', statusPause('4242', '12340')),
+      'annulé:sonde',
+    ],
+    [
+      '/proc/<pid>/root/tmp qui n’est pas un dossier',
+      {},
+      () => {
+        rmSync(chemin('proc/4242/root/tmp'), { recursive: true });
+        ecrire('proc/4242/root/tmp', '');
+      },
       'annulé:sonde',
     ],
     [
