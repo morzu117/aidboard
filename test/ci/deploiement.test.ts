@@ -99,6 +99,8 @@ function passage(options: Record<string, string> = {}) {
       AID_CI_DEPLOIE_RACINE: racine,
       AID_CI_DEPLOIE_ATTENTE: '0',
       AID_CI_DEPLOIE_UID_PROPRIETAIRE: String(process.getuid?.()),
+      // Propriétaire attendu de l'enregistrement d'identité de la pause (root en production).
+      AID_CI_DEPLOIE_UID_ENREGISTREMENT: String(process.getuid?.()),
       PATH: `${chemin('outils')}:${process.env.PATH}`,
       JOB_ACTIF: 'non',
       STATUT: 'active',
@@ -658,10 +660,11 @@ esac`,
     ['enregistrement vide', {}, () => ecrire(identitePause, ''), 'annulé:sonde'],
     ['enregistrement sans starttime', {}, () => ecrire(identitePause, '4242\n'), 'annulé:sonde'],
     [
-      // Choix du testeur : le propriétaire attendu est celui de l'inventaire setuid (root en
-      // production, AID_CI_DEPLOIE_UID_PROPRIETAIRE sous une racine de test).
+      // Décision de l'orchestrateur (option a) : le propriétaire attendu de l'enregistrement a sa
+      // propre variable sous une racine de test, AID_CI_DEPLOIE_UID_ENREGISTREMENT (root en
+      // production), distincte de celle de l'inventaire setuid.
       'enregistrement d’un autre propriétaire que root',
-      { AID_CI_DEPLOIE_UID_PROPRIETAIRE: String((process.getuid?.() ?? 0) + 1) },
+      { AID_CI_DEPLOIE_UID_ENREGISTREMENT: String((process.getuid?.() ?? 0) + 1) },
       () => {},
       'annulé:sonde',
     ],
