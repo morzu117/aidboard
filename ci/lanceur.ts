@@ -1,6 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
+// 77.4.5 : insertion seule, un second import du même module pour la garde du processus pause.
+import { lstat, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { placeSuffisante } from './disque.js';
@@ -20,6 +22,11 @@ interface ConfigLanceur {
   placeLibre?: (dossier: string) => number | Promise<number>;
   delaiMinutes?: number;
   depots?: readonly { id: string; url: string }[];
+  // 77.4.5 (D77.4-ag, ak) : injections de la garde du processus pause, pour les tests.
+  proc?: string;
+  lireFichier?: (chemin: string) => Promise<string>;
+  identitePause?: string;
+  uidProprietaireEnregistrement?: number;
 }
 
 type Podman = (args: string[]) => Promise<string>;
@@ -31,6 +38,45 @@ const PLAFOND_MEMOIRE_CONTENEUR = '6g';
 const PLAFOND_MEMOIRE_ET_SWAP_CONTENEUR = PLAFOND_MEMOIRE_CONTENEUR;
 const PLAFOND_TACHES_CONTENEUR = 1024;
 const PLAFOND_CPU_CONTENEUR = 5;
+// D77.4-ak : l'identité du processus pause, écrite par aid-ci-podman-pause.service (root).
+const IDENTITE_PAUSE = '/run/aid-ci-pause/identite';
+const RAISON_PAUSE = 'Processus pause de Podman absent, hors de son unité, ou /tmp perdu';
+
+/**
+ * 77.4.5 (D77.4-ag, ak) : le processus pause de Podman est celui que son unité a enregistré.
+ * L'enregistrement `<pid> <starttime>` appartient à root ; pause.pid donne le même pid, le champ
+ * 22 de /proc/<pid>/stat la même starttime, la ligne Uid: l'uid réel du lanceur, et
+ * /proc/<pid>/root/tmp est un dossier. Égalité exacte partout, tout ce qui est illisible est une
+ * panne. La garde ne lit que des fichiers : elle ne recrée ni ne relance jamais le processus.
+ */
+async function pauseEnregistree(config: ConfigLanceur): Promise<boolean> {
+  try {
+    if (config.repertoireExecution === undefined) return false;
+    const lire = config.lireFichier ?? ((chemin: string) => readFile(chemin, 'utf8'));
+    const proc = config.proc ?? '/proc';
+    const identite = config.identitePause ?? IDENTITE_PAUSE;
+    const fiche = await lstat(identite);
+    if (!fiche.isFile() || fiche.uid !== (config.uidProprietaireEnregistrement ?? 0)) return false;
+    const enregistrement = /^([1-9][0-9]*) ([1-9][0-9]*)\n$/.exec(await lire(identite));
+    if (!enregistrement) return false;
+    const [, pid, debut] = enregistrement;
+    const pidLu = await lire(join(config.repertoireExecution, 'libpod', 'tmp', 'pause.pid'));
+    if (pidLu !== pid && pidLu !== `${pid}\n`) return false;
+    const etat = await lire(join(proc, pid!, 'stat'));
+    const finNom = etat.lastIndexOf(') ');
+    if (finNom < 0 || etat.slice(finNom + 2).split(' ')[19] !== debut) return false;
+    const uid = process.getuid?.();
+    const ligneUid = (await lire(join(proc, pid!, 'status')))
+      .split('\n')
+      .find((ligne) => ligne.startsWith('Uid:'));
+    if (uid === undefined || ligneUid?.slice(4).trim().split(/\s+/)[0] !== String(uid)) {
+      return false;
+    }
+    return (await stat(join(proc, pid!, 'root', 'tmp'))).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 /**
  * D77.4-w : le pilote des étapes d'un job déclaré. Texte constant du lanceur, jamais interpolé :
@@ -141,6 +187,11 @@ async function lancerDepot(
   const inscrit = config.depots?.find(({ id }) => id === identite.depot);
   if (!inscrit) {
     console.log('Dépôt de CI non inscrit');
+    return CODE_PANNE_HOTE;
+  }
+  // D77.4-ag : la garde du processus pause passe avant tout appel externe, clone compris.
+  if (!(await pauseEnregistree(config))) {
+    console.log(RAISON_PAUSE);
     return CODE_PANNE_HOTE;
   }
 
@@ -291,6 +342,11 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
     const depot = lireInstanceDepot(instance);
     if (depot) return await lancerDepot(depot, config);
     console.log('Instance de CI invalide');
+    return CODE_PANNE_HOTE;
+  }
+  // D77.4-ag : la garde du processus pause passe avant tout appel externe, clone compris.
+  if (!(await pauseEnregistree(config))) {
+    console.log(RAISON_PAUSE);
     return CODE_PANNE_HOTE;
   }
 

@@ -6,6 +6,8 @@ umask 022
 racine=${AID_CI_DEPLOIE_RACINE:-}
 attente=5400
 uid_proprietaire=0
+# 77.4.5 (D77.4-ak) : propriétaire attendu de l'enregistrement d'identité de la pause.
+uid_enregistrement=0
 if (( EUID == 0 )); then
     [[ -z $racine ]] || { echo 'Racine de test interdite sous root.' >&2; exit 1; }
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -16,6 +18,8 @@ else
     attente=${AID_CI_DEPLOIE_ATTENTE:-5400}
     uid_proprietaire=${AID_CI_DEPLOIE_UID_PROPRIETAIRE:-0}
     [[ $uid_proprietaire =~ ^[0-9]+$ ]] || exit 1
+    uid_enregistrement=${AID_CI_DEPLOIE_UID_ENREGISTREMENT:-0}
+    [[ $uid_enregistrement =~ ^[0-9]+$ ]] || exit 1
 fi
 outils=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 cd /
@@ -26,6 +30,9 @@ installation=$racine/opt/aid-ci
 version=$installation/VERSION-main
 systeme=$racine/etc/systemd/system
 drop_ins=$systeme/aid-ci-job@.service.d
+# 77.4.5 : l'unité pause est un geste root ; son drop-in est produit ici (D77.4-ae).
+unite_pause=aid-ci-podman-pause.service
+drop_ins_pause=$systeme/$unite_pause.d
 config=$racine/etc/aid-ci/config.json
 service=aid-ci-statut.service
 
@@ -38,10 +45,15 @@ sha=-
 resultat=annulé:erreur-inattendue
 travail=
 nouveaux_drop_ins=
+nouveaux_drop_ins_pause=
 paquet=
 paquet_bascule=0
 drop_ins_bascules=0
+drop_ins_pause_bascules=0
 ancien_drop_ins=0
+ancien_drop_ins_pause=0
+pause_changee=0
+pause_redemarree=0
 ancien_paquet=0
 precedent_deplace=0
 statut_arrete=0
@@ -68,6 +80,13 @@ terminer() {
                 mv -T -- "$drop_ins" "$nouveaux_drop_ins" || retour=1
             fi
         fi
+        if (( drop_ins_pause_bascules )); then
+            if (( ancien_drop_ins_pause )); then
+                echanger "$drop_ins_pause" "$nouveaux_drop_ins_pause" || retour=1
+            else
+                mv -T -- "$drop_ins_pause" "$nouveaux_drop_ins_pause" || retour=1
+            fi
+        fi
         if (( paquet_bascule )); then
             if (( ancien_paquet )); then
                 echanger "$installation/dist-ci" "$paquet" || retour=1
@@ -92,16 +111,26 @@ terminer() {
             fi
         fi
         if (( drop_ins_bascules )); then systemctl daemon-reload || retour=1; fi
+        # La pause redémarrée sous le nouveau drop-in repart sous l'ancien, ou s'arrête sans lui.
+        if (( pause_redemarree )); then
+            if (( ancien_drop_ins_pause )); then
+                systemctl restart "$unite_pause" || retour=1
+            else
+                systemctl stop "$unite_pause" || retour=1
+            fi
+        fi
         if (( statut_arrete && ! retour )); then systemctl start "$service" || retour=1; fi
     fi
     if (( retour )); then
         resultat=annulé:restauration-incomplète
         code=1
         printf 'Sauvegardes conservées dans %s, %s et %s\n' "$travail" "$paquet" "$nouveaux_drop_ins" >&2
+        printf 'Sauvegarde du drop-in de la pause conservée dans %s\n' "$nouveaux_drop_ins_pause" >&2
     else
         if [[ -n $travail ]]; then rm -rf -- "$travail"; fi
         if [[ -n $paquet ]]; then rm -rf -- "$paquet"; fi
         if [[ -n $nouveaux_drop_ins ]]; then rm -rf -- "$nouveaux_drop_ins"; fi
+        if [[ -n $nouveaux_drop_ins_pause ]]; then rm -rf -- "$nouveaux_drop_ins_pause"; fi
     fi
     ligne="$(date -u +%FT%TZ) $sha $resultat"
     printf '%s\n' "$ligne" >&8
@@ -152,6 +181,7 @@ tete=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
 [[ $tete =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]] || annuler référence-invalide
 sha=${BASH_REMATCH[1]}
 if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]] &&
+    [[ -f $drop_ins_pause/60-hote.conf ]] &&
     grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf"; then
     resultat=installé
     sans_changement=1
@@ -160,6 +190,16 @@ fi
 if [[ -f $etat/refus/$sha ]]; then
     resultat="refusé:$(<"$etat/refus/$sha")"
     sans_changement=1
+    exit 1
+fi
+
+# 77.4.5 (D77.4-af) : l'unité pause est un geste root. Son absence est un état de l'hôte, et non
+# de la tête : le refus n'est pas mémorisé, et un passage qui le répète laisse l'historique intact.
+if [[ ! -f $systeme/$unite_pause ]]; then
+    resultat=refusé:unité-pause-absente
+    if [[ -f $etat/dernier && $(<"$etat/dernier") == *" $sha $resultat" ]]; then
+        sans_changement=1
+    fi
     exit 1
 fi
 
@@ -220,6 +260,28 @@ hote=$nouveaux_drop_ins/60-hote.conf
     done <"$travail/setuid"
 } >"$hote"
 
+# 77.4.5 (D77.4-ae) : le drop-in de la pause reprend les lignes du job sans PrivateTmp. Les
+# conteneurs vivent dans l'espace de montage de la pause : tout ce qu'ils montent ou écrivent
+# (/var/lib/aid-ci, le runtime) y est en écriture. L'UID d'aid-ci vient de l'hôte.
+nouveaux_drop_ins_pause=$(mktemp -d "$systeme/.aid-ci-pause.XXXXXX")
+chmod 0755 "$nouveaux_drop_ins_pause"
+hote_pause=$nouveaux_drop_ins_pause/60-hote.conf
+{
+    printf '[Unit]\nAfter=user-runtime-dir@%s.service\nRequires=user-runtime-dir@%s.service\n' \
+        "$uid" "$uid"
+    grep -vFx 'PrivateTmp=yes' "$hote"
+    printf 'Environment=XDG_RUNTIME_DIR=%s\nEnvironment=AID_CI_UID=%s\n' "$runtime" "$uid"
+} >"$hote_pause"
+# D77.4-af : la pause ne redémarre que si son drop-in ou son unité a changé. L'unité appliquée
+# est gardée dans l'état du déployeur après chaque redémarrage réussi.
+cp -- "$systeme/$unite_pause" "$travail/unite-pause"
+if ! [[ -d $drop_ins_pause && $(ls -A -- "$drop_ins_pause") == 60-hote.conf &&
+    $(<"$drop_ins_pause/60-hote.conf") == "$(<"$hote_pause")" ]] ||
+    ! [[ -f $etat/unite-pause-appliquee &&
+        $(<"$etat/unite-pause-appliquee") == "$(<"$travail/unite-pause")" ]]; then
+    pause_changee=1
+fi
+
 jobs_actifs() {
     systemctl list-units --no-legend --plain --no-pager \
         --state=active,activating,deactivating,reloading 'aid-ci-job@*.service'
@@ -258,7 +320,21 @@ else
     mv -T -- "$nouveaux_drop_ins" "$drop_ins"
 fi
 drop_ins_bascules=1
+if [[ -d $drop_ins_pause ]]; then
+    ancien_drop_ins_pause=1
+    echanger "$nouveaux_drop_ins_pause" "$drop_ins_pause"
+else
+    mv -T -- "$nouveaux_drop_ins_pause" "$drop_ins_pause"
+fi
+drop_ins_pause_bascules=1
 systemctl daemon-reload
+# D77.4-af : aucun job n'est actif et le superviseur, seul à en démarrer, est arrêté. Requires=
+# propagerait aux jobs l'arrêt et le redémarrage de la pause.
+if (( pause_changee )); then
+    pause_redemarree=1
+    systemctl restart "$unite_pause"
+    mv -fT -- "$travail/unite-pause" "$etat/unite-pause-appliquee"
+fi
 
 resultat=annulé:sonde
 declare -A proprietes=()
@@ -282,6 +358,32 @@ systemd-run --quiet --wait --pipe --collect -p User=aid-ci "${arguments[@]}" \
         test -w "$1"
         ! test -r "$2"
     ' sonde "$runtime" "$cle" </dev/null >/dev/null 2>&1
+
+# 77.4.5 (D77.4-ak) : le processus pause est celui que son unité a enregistré dans un fichier
+# de root : même pid, même starttime (champ 22 de stat), uid réel d'aid-ci, et son /tmp. Égalité
+# exacte partout ; tout ce qui est illisible annule.
+identite_pause=$racine/run/aid-ci-pause/identite
+[[ -f $identite_pause && ! -L $identite_pause ]] || annuler sonde
+[[ $(stat -c %u -- "$identite_pause") == "$uid_enregistrement" ]] || annuler sonde
+enregistrement=
+{ IFS= read -r -d '' enregistrement || true; } <"$identite_pause" || annuler sonde
+[[ $enregistrement =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)$'\n'$ ]] || annuler sonde
+pid_pause=${BASH_REMATCH[1]}
+debut_pause=${BASH_REMATCH[2]}
+pid_lu=
+{ IFS= read -r -d '' pid_lu || true; } <"$racine$runtime/libpod/tmp/pause.pid" || annuler sonde
+[[ ${pid_lu%$'\n'} == "$pid_pause" ]] || annuler sonde
+stat_pause=
+{ IFS= read -r -d '' stat_pause || true; } <"$racine/proc/$pid_pause/stat" || annuler sonde
+[[ $stat_pause == *') '* ]] || annuler sonde
+read -r -a champs_pause <<<"${stat_pause##*) }"
+[[ ${champs_pause[19]:-} == "$debut_pause" ]] || annuler sonde
+uid_reel=
+while read -r cle_status valeur_status _; do
+    if [[ $cle_status == Uid: ]]; then uid_reel=$valeur_status; fi
+done <"$racine/proc/$pid_pause/status" || annuler sonde
+[[ $uid_reel == "$uid" ]] || annuler sonde
+[[ -d $racine/proc/$pid_pause/root/tmp ]] || annuler sonde
 
 resultat=annulé:finalisation
 if (( ancien_paquet )); then
