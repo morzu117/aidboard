@@ -3,7 +3,11 @@ Description=Processus pause de Podman pour la CI locale
 # 77.4.5 : le processus pause de Podman rootless (catatonit -P) naît ici, au boot, avant tout
 # job. Tous les podman d'aid-ci rejoignent son espace de noms utilisateur et son espace de
 # montage. Sans PrivateTmp, son /tmp est celui de l'hôte : il ne disparaît pas avec un job.
-# Un job ne le crée jamais : le lanceur exige le processus enregistré par cette unité.
+# Le lanceur exige le processus enregistré par cette unité et ne le recrée pas ; seule reste
+# admise la fenêtre entre sa garde et l'appel à podman (docs/ci-locale.md).
+# Requires= : activer le superviseur ou un job démarre implicitement cette unité si elle est
+# arrêtée, sans contrôle local de l'absence de job. Règle d'exploitation, et non garantie
+# technique : ne démarrer ou redémarrer cette unité que sans job actif.
 # Attention : systemctl restart de cette unité tue les conteneurs en cours, et Requires= arrête
 # ou redémarre avec elle les jobs et le superviseur. On ne la redémarre que sans job actif.
 # XDG_RUNTIME_DIR et AID_CI_UID viennent du drop-in 60-hote.conf produit par deploie.sh.
@@ -27,14 +31,16 @@ KillMode=control-group
 # getconf CLK_TCK) est écrit dans /run/aid-ci-pause/repere. ExecStartPost n'accepte que le
 # processus né après ce repère (starttime, champ 22 de stat, supérieure ou égale), d'exécutable
 # exactement AID_CI_CATATONIT (résolu par deploie.sh), de cmdline exactement « catatonit -P »
-# et d'uid réel AID_CI_UID. pause.pid, contrôlé par aid-ci, n'est lu que s'il est un fichier
-# ordinaire et pas un lien, 32 octets au plus, sous timeout 5 : un pid décimal suivi au plus
-# d'un saut de ligne. Dix essais espacés de 0,2 s, puis échec fermé. ExecStartPost enregistre
+# et d'uid réel AID_CI_UID. pause.pid, contrôlé par aid-ci, est ouvert par python3 -I sans suivre
+# de lien (O_NOFOLLOW, O_NONBLOCK) ; le descripteur ouvert doit être un fichier ordinaire (fstat)
+# de 32 octets au plus, lu sous timeout 5 (review Codex 2, constat 4) : un pid décimal suivi au
+# plus d'un saut de ligne. Dix essais espacés de 0,2 s, puis échec fermé. ExecStartPost enregistre
 # alors `<pid> <starttime>` dans /run/aid-ci-pause/identite, propriété de root : la garde du
 # lanceur et la sonde du déployeur le comparent à pause.pid.
 # Risque résiduel : un aid-ci compromis qui lance le vrai catatonit -P entre le repère et la
-# vérification serait enregistré. L'unité ne démarre que sans job actif : au boot, ou par le
-# déployeur qui a arrêté le superviseur.
+# vérification serait enregistré. La règle d'exploitation (démarrer sans job actif) le limite,
+# mais Requires= peut démarrer l'unité implicitement (voir plus haut). Le repère a la granularité
+# de /proc/uptime et des ticks, environ 10 ms : un processus né jusqu'à 10 ms avant lui passe.
 ExecStartPre=+/bin/rm -f -- /run/aid-ci-pause/identite
 ExecStartPre=/bin/bash -euo pipefail -c 'code=0; \
     pkill -KILL -u aid-ci -f "^catatonit -P$$" || code="$$?"; \
@@ -70,8 +76,7 @@ ExecStartPost=+/bin/bash -euo pipefail -c 'uid="$$AID_CI_UID"; \
     [[ "$$repere" =~ ^[0-9]+$$ ]]; \
     fichier="/run/user/$$uid/libpod/tmp/pause.pid"; \
     verifier() { \
-        [[ -f "$$fichier" && ! -L "$$fichier" ]] || return 1; \
-        octets="$$(timeout 5 head -c 32 -- "$$fichier" | od -An -v -w64 -tu1)" || return 1; \
+        octets="$$(timeout 5 python3 -I -c "import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)" "$$fichier" | od -An -v -w64 -tu1)" || return 1; \
         read -r -a liste <<< "$$octets"; \
         pid=""; \
         for i in "$${!liste[@]}"; do \

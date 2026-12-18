@@ -63,6 +63,7 @@ precedent_deplace=0
 statut_arrete=0
 statut_relance=0
 version_posee=0
+marqueur_pose=0
 commis=0
 sans_changement=0
 
@@ -112,6 +113,13 @@ terminer() {
                 mv -fT -- "$travail/version-avant" "$version" || retour=1
             else
                 rm -f -- "$version" || retour=1
+            fi
+        fi
+        if (( marqueur_pose )); then
+            if [[ -e $travail/marqueur-avant || -L $travail/marqueur-avant ]]; then
+                mv -fT -- "$travail/marqueur-avant" "$etat/unite-pause-appliquee" || retour=1
+            else
+                rm -f -- "$etat/unite-pause-appliquee" || retour=1
             fi
         fi
         if (( drop_ins_bascules )); then systemctl daemon-reload || retour=1; fi
@@ -202,6 +210,8 @@ for candidat in /usr/libexec/podman/catatonit /usr/lib/podman/catatonit /usr/bin
     if [[ -f $racine$candidat && ! -L $racine$candidat &&
         $(realpath -e -- "$racine$candidat") == "$racine$candidat" &&
         $(stat -c %u -- "$racine$candidat") == "$uid_catatonit" ]] &&
+        # Review Codex 2, constat 5 : exécutable par tous (S_IXOTH), sinon Podman passe au suivant.
+        (( (8#$(stat -c %a -- "$racine$candidat") & 8#001) != 0 )) &&
         (( (8#$(stat -c %a -- "$racine$candidat") & 8#022) == 0 )); then
         catatonit=$candidat
         break
@@ -402,8 +412,8 @@ debut_pause=${BASH_REMATCH[2]}
 # Constats 3 et 8 : pause.pid, contrôlé par aid-ci, se lit comme dans l'unité. Fichier ordinaire
 # et pas un lien, 32 octets au plus sous timeout 5, un pid décimal suivi au plus d'un saut de ligne.
 fichier_pid=$racine$runtime/libpod/tmp/pause.pid
-[[ -f $fichier_pid && ! -L $fichier_pid ]] || annuler sonde
-octets_pid=$(timeout 5 head -c 32 -- "$fichier_pid" | od -An -v -w64 -tu1) || annuler sonde
+# Review Codex 2, constat 4 : ouvert sans suivre de lien, puis vérifié sur le descripteur ouvert.
+octets_pid=$(timeout 5 python3 -I -c 'import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)' "$fichier_pid" | od -An -v -w64 -tu1) || annuler sonde
 read -r -a liste_pid <<<"$octets_pid"
 pid_lu=
 for i in "${!liste_pid[@]}"; do
@@ -448,6 +458,12 @@ fi
 # Constat 5 : le marqueur de la pause n'est publié qu'ici, sondes passées. Une annulation le
 # laisse tel quel : le passage suivant redémarre encore la pause.
 if (( pause_changee )); then
+    # Review Codex 2, constat 3 : l'ancien marqueur, ou son absence, est sauvegardé et restauré
+    # comme le reste. Le drapeau précède le renommage : un TERM qui suit le renommage le trouve.
+    if [[ -e $etat/unite-pause-appliquee || -L $etat/unite-pause-appliquee ]]; then
+        cp -P -- "$etat/unite-pause-appliquee" "$travail/marqueur-avant"
+    fi
+    marqueur_pose=1
     mv -fT -- "$travail/unite-pause" "$etat/unite-pause-appliquee"
 fi
 commis=1

@@ -964,6 +964,77 @@ esac`,
     expect(lire(marqueurPause)).toBe(avant);
   });
 
+  // Review Codex 2, constat 3 : un TERM juste après le renommage du marqueur, avant commis=1,
+  // rétablit l'ancien marqueur ou son absence, avec le reste de la transaction.
+  const interrompreApresMarqueur = () =>
+    fauxMv(`if [[ \${!#} == */unite-pause-appliquee && ! -e $AID_CI_DEPLOIE_RACINE/interrompu ]]; then
+    touch "$AID_CI_DEPLOIE_RACINE/interrompu"
+    /usr/bin/mv "$@"
+    kill -TERM "$PPID"
+    exit 0
+fi`);
+
+  it.each([
+    ['absent', () => {}],
+    [
+      'déjà publié',
+      () => {
+        expect(passage().status).toBe(0);
+        ecrire(
+          unitePause,
+          '[Service]\nType=oneshot\nExecStart=/usr/bin/podman unshare true\n# v2\n',
+        );
+      },
+    ],
+  ])('rétablit le marqueur %s quand un TERM suit son renommage (constat 3)', (_cas, preparer) => {
+    preparer();
+    const avant = instantane();
+    interrompreApresMarqueur();
+
+    const execution = passage({ TETE: 'c'.repeat(40) });
+
+    expect(existsSync(chemin('interrompu'))).toBe(true);
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:interruption');
+    expect(execution.stdout).not.toContain('restauration-incomplète');
+    expect(instantane()).toEqual(avant);
+  });
+
+  // Review Codex 2, constat 4 : pause.pid remplacé juste avant sa lecture par la sonde (le faux
+  // timeout le remplace une fois, puis exécute le vrai). La sonde n'ouvre aucun lien et ne
+  // bloque pas sur une FIFO.
+  it.each(['lien', 'fifo'])(
+    'annule si pause.pid est remplacé par un %s juste avant la lecture (constat 4)',
+    (remplacement) => {
+      const vraiTimeout = spawnSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf8' });
+      ecrire('pid-ailleurs', '4242\n');
+      commande(
+        'timeout',
+        `cible=$AID_CI_DEPLOIE_RACINE/${pidPause}
+if [[ ! -e $AID_CI_DEPLOIE_RACINE/remplace && " $* " == *" $cible "* ]]; then
+    touch "$AID_CI_DEPLOIE_RACINE/remplace"
+    rm -f -- "$cible"
+    case ${remplacement} in
+        lien) ln -s -- "$AID_CI_DEPLOIE_RACINE/pid-ailleurs" "$cible" ;;
+        fifo) mkfifo -- "$cible" ;;
+    esac
+fi
+exec ${vraiTimeout.stdout.trim()} "$@"`,
+      );
+      const avant = instantane();
+
+      const debutEssai = Date.now();
+      const execution = passage();
+
+      expect(existsSync(chemin('remplace'))).toBe(true);
+      expect(execution.status).not.toBe(0);
+      expect(execution.stdout).toContain('annulé:sonde');
+      expect(instantane()).toEqual(avant);
+      // Une FIFO ouverte en bloquant coûterait les 5 s du timeout.
+      expect(Date.now() - debutEssai).toBeLessThan(4_500);
+    },
+  );
+
   // Review Codex (D77.4-am) : le binaire catatonit de Podman, résolu au déploiement.
   const catatonitDuDropIn = () =>
     lire(`${dropInsPause}/60-hote.conf`)
@@ -1022,6 +1093,25 @@ esac`,
       () => mkdirSync(chemin('usr/libexec/podman/catatonit'), { recursive: true }),
       '/usr/bin/catatonit',
     ],
+    // Review Codex 2, constat 5 : le candidat doit être exécutable par tous (S_IXOTH).
+    [
+      'passe un candidat en 0644 devant un candidat valide',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        ecrire('usr/libexec/podman/catatonit', '');
+        chmodSync(chemin('usr/libexec/podman/catatonit'), 0o644);
+      },
+      '/usr/bin/catatonit',
+    ],
+    [
+      'passe un candidat en 0700 devant un candidat valide',
+      () => {
+        mkdirSync(chemin('usr/libexec/podman'), { recursive: true });
+        ecrire('usr/libexec/podman/catatonit', '');
+        chmodSync(chemin('usr/libexec/podman/catatonit'), 0o700);
+      },
+      '/usr/bin/catatonit',
+    ],
   ])('écrit le catatonit de l’hôte dans le drop-in de la pause : %s', (_cas, preparer, attendu) => {
     preparer();
 
@@ -1042,6 +1132,13 @@ esac`,
       'un seul candidat, modifiable par le groupe',
       {},
       () => chmodSync(chemin('usr/bin/catatonit'), 0o775),
+    ],
+    // Review Codex 2, constat 5.
+    ['un seul candidat, non exécutable', {}, () => chmodSync(chemin('usr/bin/catatonit'), 0o644)],
+    [
+      'un seul candidat, exécutable par root seul',
+      {},
+      () => chmodSync(chemin('usr/bin/catatonit'), 0o700),
     ],
   ])(
     'refuse catatonit-absent avec %s, sans rien basculer ni mémoriser',
