@@ -1,0 +1,304 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, test } from 'vitest';
+import { analyserDeclaration } from '../../ci/declaration.js';
+import { validerVerdictDepot } from '../../ci/verdict-depot.js';
+import {
+  depotGitHubLocal,
+  empreinteDeclarationMain,
+  lireVerdictVps,
+  type ResumeVerdict,
+} from '../../src/daemon/boucle/verdict-vps.js';
+import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
+import {
+  commitVerdict,
+  JOURNAL_SECRET,
+  publierVerdict,
+  resumeAttendu,
+  verdictValide,
+} from '../helpers/verdict-vps.js';
+
+const id = 'mon-depot';
+const main = 'b'.repeat(40);
+const empreinte = 'c'.repeat(40);
+const UN_MIO = 1024 * 1024;
+
+const nettoyages: Array<() => void> = [];
+afterEach(() => {
+  for (const nettoyer of nettoyages.splice(0).reverse()) nettoyer();
+});
+
+function preparer() {
+  const dossier = mkdtempSync(join(tmpdir(), 'aid-verdict-vps-'));
+  nettoyages.push(() => rmSync(dossier, { recursive: true, force: true }));
+  const { origin, clone } = makeOriginAndClone(dossier);
+  const tete = sh(clone, 'rev-parse', 'HEAD');
+  const verdict = verdictValide({ depot: id, tete, main, empreinte });
+  // Le verdict fabriqué ici doit passer le validateur actuel de la CI.
+  expect(validerVerdictDepot(verdict)).toEqual(verdict);
+  const refsLocales = () => sh(clone, 'for-each-ref', '--format=%(refname) %(objectname)');
+  return { dossier, origin, clone, tete, verdict, refsLocales };
+}
+
+type Montage = ReturnType<typeof preparer>;
+
+async function lireIllisible(montage: Montage, tete = montage.tete, depot = id) {
+  const lecture = await lireVerdictVps(montage.clone, tete, { id: depot });
+  expect(lecture).toMatchObject({ etat: 'illisible' });
+  const { raison } = lecture as { etat: 'illisible'; raison: string };
+  // Raison à texte fixe : ni chemin local ni sortie de git.
+  expect(raison).toBeTypeOf('string');
+  expect(raison.trim()).not.toBe('');
+  expect(raison).not.toContain(montage.dossier);
+  return lecture;
+}
+
+describe('lireVerdictVps (D77.6-b)', () => {
+  test('rend absent sans ref refs/aid-ci/<tête>', async () => {
+    const montage = preparer();
+    await expect(lireVerdictVps(montage.clone, montage.tete, { id })).resolves.toEqual({
+      etat: 'absent',
+    });
+  });
+
+  test('ne prend pas le verdict publié pour une autre tête', async () => {
+    const montage = preparer();
+    const autre = 'e'.repeat(40);
+    publierVerdict(
+      montage.origin,
+      autre,
+      JSON.stringify(verdictValide({ depot: id, tete: autre, main, empreinte })),
+    );
+    await expect(lireVerdictVps(montage.clone, montage.tete, { id })).resolves.toEqual({
+      etat: 'absent',
+    });
+  });
+
+  test('lit un verdict valide et rend le commit et le résumé', async () => {
+    const montage = preparer();
+    const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+    expect(lecture).toEqual({ etat: 'lu', commit, verdict: resumeAttendu(montage.verdict) });
+  });
+
+  test.each(['failure', 'action_required'] as const)(
+    'lit un verdict %s sans le juger',
+    async (conclusion) => {
+      const montage = preparer();
+      const verdict = verdictValide({ depot: id, tete: montage.tete, main, empreinte, conclusion });
+      expect(validerVerdictDepot(verdict)).toEqual(verdict);
+      const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
+      await expect(lireVerdictVps(montage.clone, montage.tete, { id })).resolves.toEqual({
+        etat: 'lu',
+        commit,
+        verdict: resumeAttendu(verdict),
+      });
+    },
+  );
+
+  test('le résumé ne porte aucun journal de job', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+    expect(lecture.etat).toBe('lu');
+    const { verdict } = lecture as { etat: 'lu'; verdict: ResumeVerdict };
+    expect(JSON.stringify(lecture)).not.toContain(JOURNAL_SECRET);
+    expect(Object.keys(verdict).sort()).toEqual(
+      ['conclusion', 'depot', 'empreinte', 'jobs', 'juge_le', 'main', 'tete'].sort(),
+    );
+    for (const job of verdict.jobs) {
+      expect(Object.keys(job).sort()).toEqual(['conclusion', 'nom', 'raison']);
+    }
+  });
+
+  test('ne crée aucune ref locale, ni refs/aid-ci/*, ni FETCH_HEAD', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    const avant = montage.refsLocales();
+    const fetchHead = join(
+      montage.clone,
+      sh(montage.clone, 'rev-parse', '--git-path', 'FETCH_HEAD'),
+    );
+    const fetchHeadAvant = existsSync(fetchHead);
+
+    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+
+    expect(sh(montage.clone, 'for-each-ref', 'refs/aid-ci')).toBe('');
+    expect(montage.refsLocales()).toBe(avant);
+    expect(existsSync(fetchHead)).toBe(fetchHeadAvant);
+  });
+
+  test('refuse un commit de verdict qui a un parent', async () => {
+    const montage = preparer();
+    const contenu = JSON.stringify(montage.verdict);
+    const parent = commitVerdict(montage.origin, contenu);
+    publierVerdict(montage.origin, montage.tete, contenu, { parent });
+    await lireIllisible(montage);
+  });
+
+  test('refuse un fichier en trop dans l’arbre', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict), {
+      enPlus: { 'autre.txt': 'en trop\n' },
+    });
+    await lireIllisible(montage);
+  });
+
+  test('refuse un arbre dont l’unique fichier ne s’appelle pas verdict.json', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict), {
+      nom: 'autre.json',
+    });
+    await lireIllisible(montage);
+  });
+
+  test('refuse un verdict.json de mode autre que 100644', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict), {
+      mode: '100755',
+    });
+    await lireIllisible(montage);
+  });
+
+  test('accepte un blob d’exactement 1 Mio', async () => {
+    const montage = preparer();
+    const json = JSON.stringify(montage.verdict);
+    // Des espaces finaux : JSON.parse les accepte, seule la taille change.
+    const contenu = json + ' '.repeat(UN_MIO - Buffer.byteLength(json));
+    expect(Buffer.byteLength(contenu)).toBe(UN_MIO);
+    publierVerdict(montage.origin, montage.tete, contenu);
+    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+  });
+
+  test('refuse un blob de plus de 1 Mio, même s’il porte un verdict valide', async () => {
+    const montage = preparer();
+    const json = JSON.stringify(montage.verdict);
+    const contenu = json + ' '.repeat(UN_MIO + 1 - Buffer.byteLength(json));
+    expect(Buffer.byteLength(contenu)).toBe(UN_MIO + 1);
+    expect(validerVerdictDepot(JSON.parse(contenu))).toEqual(montage.verdict);
+    publierVerdict(montage.origin, montage.tete, contenu);
+    await lireIllisible(montage);
+  });
+
+  test('refuse un JSON invalide', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict).slice(0, -1));
+    await lireIllisible(montage);
+  });
+
+  test('refuse un verdict que le schéma rejette', async () => {
+    const montage = preparer();
+    const refuse = { ...montage.verdict, refus: null };
+    expect(validerVerdictDepot(refuse)).toBeNull();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(refuse));
+    await lireIllisible(montage);
+  });
+
+  test('refuse un verdict publié pour une autre tête que celle de sa ref', async () => {
+    const montage = preparer();
+    const autre = verdictValide({ depot: id, tete: 'e'.repeat(40), main, empreinte });
+    expect(validerVerdictDepot(autre)).toEqual(autre);
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(autre));
+    await lireIllisible(montage);
+  });
+
+  test('refuse un verdict d’un autre dépôt que l’id configuré', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    await lireIllisible(montage, montage.tete, 'autre-depot');
+  });
+
+  test('refuse un verdict jugé par un autre que la CI locale', async () => {
+    const montage = preparer();
+    publierVerdict(
+      montage.origin,
+      montage.tete,
+      JSON.stringify({ ...montage.verdict, juge_par: 'aid-ci-autre' }),
+    );
+    await lireIllisible(montage);
+  });
+
+  test('rend illisible sans remote origin', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    sh(montage.clone, 'remote', 'remove', 'origin');
+    await lireIllisible(montage);
+  });
+
+  test('rend illisible quand origin est injoignable', async () => {
+    const montage = preparer();
+    sh(montage.clone, 'remote', 'set-url', 'origin', join(montage.dossier, 'absent.git'));
+    await lireIllisible(montage);
+  });
+});
+
+describe('empreinteDeclarationMain (D77.6-c)', () => {
+  const declaration = JSON.stringify({
+    schema: 'aid-ci-declaration/1',
+    jobs: [{ nom: 'gate-24', image: 'node22', etapes: ['npm ci'], delaiMinutes: 15 }],
+  });
+
+  function commettreDeclaration(clone: string, contenu: string) {
+    mkdirSync(join(clone, '.aid'), { recursive: true });
+    writeFileSync(join(clone, '.aid', 'ci.json'), contenu);
+    sh(clone, 'add', '.aid/ci.json');
+    sh(clone, 'commit', '-qm', 'déclaration');
+    return sh(clone, 'rev-parse', 'HEAD');
+  }
+
+  test('rend l’oid du blob .aid/ci.json au commit de main', async () => {
+    expect(analyserDeclaration(declaration)).not.toHaveProperty('raison');
+    const { clone } = preparer();
+    const shaMain = commettreDeclaration(clone, declaration);
+    commitFile(clone, 'suite.md', 'après main\n');
+    expect(await empreinteDeclarationMain(clone, shaMain)).toBe(
+      sh(clone, 'rev-parse', `${shaMain}:.aid/ci.json`),
+    );
+  });
+
+  test('rend null sans déclaration', async () => {
+    const { clone, tete } = preparer();
+    expect(await empreinteDeclarationMain(clone, tete)).toBeNull();
+  });
+
+  test('rend null pour une déclaration invalide', async () => {
+    const { clone } = preparer();
+    const shaMain = commettreDeclaration(clone, '{}');
+    expect(await empreinteDeclarationMain(clone, shaMain)).toBeNull();
+  });
+
+  test('rend null, sans lever, pour un commit inconnu', async () => {
+    const { clone } = preparer();
+    await expect(empreinteDeclarationMain(clone, 'f'.repeat(40))).resolves.toBeNull();
+  });
+});
+
+describe('depotGitHubLocal (D77.6-e)', () => {
+  test.each([
+    ['https://github.com/exemple/depot.git', 'exemple/depot'],
+    ['https://github.com/exemple/depot', 'exemple/depot'],
+    ['git@github.com:exemple/depot.git', 'exemple/depot'],
+    ['ssh://git@github.com/exemple/depot.git', 'exemple/depot'],
+    ['https://gitlab.com/exemple/depot.git', null],
+    ['https://github.com/exemple/depot/autre.git', null],
+    ['/chemin/local/depot.git', null],
+  ])('lit %s comme %s', async (url, attendu) => {
+    const { clone } = preparer();
+    sh(clone, 'remote', 'set-url', 'origin', url);
+    expect(await depotGitHubLocal(clone)).toBe(attendu);
+  });
+
+  test('lit remote.origin.url tel quel, sans réécriture insteadOf', async () => {
+    const { clone, origin } = preparer();
+    sh(clone, 'remote', 'set-url', 'origin', 'https://github.com/exemple/depot.git');
+    sh(clone, 'config', `url.${origin}.insteadOf`, 'https://github.com/exemple/depot.git');
+    expect(await depotGitHubLocal(clone)).toBe('exemple/depot');
+  });
+
+  test('rend null sans remote origin', async () => {
+    const { clone } = preparer();
+    sh(clone, 'remote', 'remove', 'origin');
+    expect(await depotGitHubLocal(clone)).toBeNull();
+  });
+});
