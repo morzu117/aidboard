@@ -115,3 +115,71 @@ test('maskDeep : chaque chaîne en profondeur, les clés et les autres valeurs i
   // l'original n'est pas modifié
   expect(v.args[0]).toBe('https://a:b@h/x');
 });
+
+/**
+ * B2 de la review Codex du 77.4.4 : les frontières `\b` laissaient passer un jeton collé à un
+ * `_` (avant ou après), et le verdict d'un dépôt inscrit est public.
+ */
+const a40 = `${a36}S9t0`;
+
+test('jetons collés à un séparateur : underscore, tiret, point, barre', () => {
+  const cas: [string, string][] = [
+    [`prefix_ghs_${a40}`, `prefix_ghs_${MASK}`],
+    [`ghs_${a40}_suite`, `ghs_${MASK}_suite`],
+    [`ghp_${a36}_x`, `ghp_${MASK}_x`],
+    [`_gho_${a36}`, `_gho_${MASK}`],
+    [`v1/ghs_${a40}`, `v1/ghs_${MASK}`],
+    [`jeton.ghs_${a40}`, `jeton.ghs_${MASK}`],
+    [`-ghs_${a40}`, `-ghs_${MASK}`],
+    ['_github_pat_11ABCDEFG0123456789_abcdefghijklmnop', `_github_pat_${MASK}`],
+    [`npm_${a36}_x`, `npm_${MASK}_x`],
+    [`_npm_${a36}`, `_npm_${MASK}`],
+    ['hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123_x', `hf_${MASK}_x`],
+    ['_hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123', `_hf_${MASK}`],
+    ['_AKIAIOSFODNN7EXAMPLE', `_AKIA${MASK}`],
+    ['AKIAIOSFODNN7EXAMPLE_x', `AKIA${MASK}_x`],
+    ['_glpat-AbCdEfGhIjKlMnOpQrSt', `_glpat-${MASK}`],
+    ['_xoxb-1234567890-abcdefghij', `_xoxb-${MASK}`],
+    ['_sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv', `_sk-ant-${MASK}`],
+    ['_sk_live_AbCdEfGhIjKlMnOp', `_sk_live_${MASK}`],
+    ['_AIzaSyA-1234567890abcdefghijklmnopqrstu', `_AIza${MASK}`],
+  ];
+  for (const [texte, attendu] of cas) {
+    const masque = maskSecrets(texte);
+    expect(masque, texte).toBe(attendu);
+    // le masquage reste idempotent
+    expect(maskSecrets(masque), texte).toBe(masque);
+  }
+  // les faux positifs tiennent toujours : la frontière reste refusée sur un alphanumérique
+  for (const ordinaire of ['work_test_AbCdEfGhIjKlMnOp', 'xghp_court', `0ghs_${a40}`])
+    expect(maskSecrets(ordinaire), ordinaire).toBe(ordinaire);
+});
+
+/**
+ * B2 de la vérification Codex du re-dev 1 : deux jetons de longueur fixe accolés n'étaient
+ * masqués qu'au second appel, et le verdict d'un dépôt inscrit est public.
+ */
+test('deux jetons de longueur fixe accolés sont masqués en un seul appel (B2)', () => {
+  const cas = [
+    `prefix_${`swck_${'a'.repeat(43)}`.repeat(2)}`,
+    `prefix_${`AIza${'a'.repeat(35)}`.repeat(2)}`,
+  ];
+  for (const texte of cas) {
+    const masque = maskSecrets(texte);
+    // plus aucun jeton : il ne reste aucune suite assez longue du corps du secret
+    expect(masque, texte).not.toMatch(/a{20}/);
+    expect(maskSecrets(masque), texte).toBe(masque);
+  }
+});
+
+// Vérification Codex de 42b6962 : le plafond de huit passes laissait visible le neuvième jeton accolé.
+test('une longue suite de jetons accolés est masquée entièrement, sans plafond de passes', () => {
+  for (const texte of [
+    `prefix_${`swck_${'a'.repeat(43)}`.repeat(12)}`,
+    `prefix_${`AIza${'a'.repeat(35)}`.repeat(12)}`,
+  ]) {
+    const masque = maskSecrets(texte);
+    expect(masque, texte).not.toMatch(/a{20}/);
+    expect(maskSecrets(masque), texte).toBe(masque);
+  }
+});

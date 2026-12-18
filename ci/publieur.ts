@@ -27,9 +27,9 @@ interface Jeton {
 
 const jetons = new WeakMap<ConfigPublieur, { identite: string; jeton: Jeton }>();
 const passages = new Map<string, Promise<unknown>>();
-const MARGE_EXPIRATION_MS = 300_000;
+export const MARGE_EXPIRATION_MS = 300_000;
 
-function adresseApi(api: string): URL {
+export function adresseApi(api: string): URL {
   let url: URL;
   try {
     url = new URL(api);
@@ -51,7 +51,7 @@ function adresseApi(api: string): URL {
   return url;
 }
 
-function nomDepot(depot: string): string {
+export function nomDepot(depot: string): string {
   const parties = depot.split('/');
   if (
     parties.length !== 2 ||
@@ -66,7 +66,7 @@ function maintenant(config: ConfigPublieur): number {
   return (config.maintenant ?? Date.now)();
 }
 
-async function signerJwt(config: ConfigPublieur): Promise<string> {
+export async function signerJwt(config: ConfigPublieur): Promise<string> {
   const secondes = Math.floor(maintenant(config) / 1_000);
   const encoder = (valeur: object) => Buffer.from(JSON.stringify(valeur)).toString('base64url');
   const entete = encoder({ alg: 'RS256', typ: 'JWT' });
@@ -85,7 +85,7 @@ async function signerJwt(config: ConfigPublieur): Promise<string> {
   }
 }
 
-async function poster(
+export async function poster(
   api: URL,
   route: string,
   autorisation: string,
@@ -206,7 +206,7 @@ async function lireResultat(chemin: string, sha: string, cle: string) {
   return { resultat, empreinte };
 }
 
-async function ecrireTrace(chemin: string, empreinte: string): Promise<void> {
+export async function ecrireTrace(chemin: string, empreinte: string): Promise<void> {
   const temporaire = `${chemin}.${randomUUID()}`;
   try {
     await writeFile(temporaire, empreinte, { mode: 0o600, flag: 'wx' });

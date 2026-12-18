@@ -1,5 +1,6 @@
 import { CHEMIN_OUTILS, lireConfiguration } from './configuration.js';
 import { publieur } from './publieur.js';
+import { publieurDepots } from './publieur-depots.js';
 import { superviser } from './superviseur.js';
 
 async function principal(): Promise<void> {
@@ -32,6 +33,21 @@ async function principal(): Promise<void> {
         { depot: nomDepot, api, appId, installationId, cle, resultats, essai },
         controleur.signal,
       ),
+      ...(config.depots.length
+        ? [
+            publieurDepots(
+              {
+                api,
+                appId,
+                cle,
+                installationId,
+                resultats,
+                depots: config.depots.map(({ id, nomDepot: nom }) => ({ id, nomDepot: nom })),
+              },
+              controleur.signal,
+            ),
+          ]
+        : []),
     ];
     try {
       await Promise.race(boucles);
