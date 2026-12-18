@@ -31,6 +31,9 @@ interface Config {
   repertoireExecution?: string;
   proc?: string;
   lireFichier?: (chemin: string) => Promise<string>;
+  // D77.4-ak : l'enregistrement écrit par l'unité pause, et son propriétaire attendu (root).
+  identitePause?: string;
+  uidProprietaireEnregistrement?: number;
 }
 
 interface Appel {
@@ -50,9 +53,19 @@ interface Scenario {
 }
 
 const delaiTest = 15_000;
-// 77.4.5 (D77.4-ag) : la raison fixe de la garde et le cgroup de l'unité pause.
+// 77.4.5 (D77.4-ag, ak) : la raison fixe de la garde, et l'identité du processus pause
+// écrite par l'unité (`<pid> <starttime>`), relue dans /proc/<pid>/stat et /proc/<pid>/status.
 const raisonPause = 'Processus pause de Podman absent, hors de son unité, ou /tmp perdu';
-const cgroupPause = '0::/system.slice/aid-ci-podman-pause.service\n';
+const debutPause = '987654';
+const uidLanceur = process.getuid?.() ?? 0;
+// Champ 22 = starttime ; les champs voisins (21 et 23) diffèrent pour qu'un décalage se voie.
+const statPause = (pid: string, debut = debutPause, nom = 'catatonit') =>
+  `${pid} (${nom}) S 1 ${pid} ${pid} 0 -1 4194560 104 0 0 0 0 0 0 0 20 0 1 0 ${debut} 2232320 52 ` +
+  '18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0\n';
+const statusPause = (pid: string, uid: string = String(uidLanceur)) =>
+  `Name:\tcatatonit\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t${pid}\nNgid:\t0\n` +
+  `Pid:\t${pid}\nPPid:\t1\nTracerPid:\t0\nUid:\t${uid}\t${uidLanceur}\t${uidLanceur}\t${uidLanceur}\n` +
+  `Gid:\t${uidLanceur}\t${uidLanceur}\t${uidLanceur}\t${uidLanceur}\n`;
 
 function scriptFauxOutils(racine: string, gitSysteme: string): string {
   const parametres = JSON.stringify({ racine, gitSysteme, sha, autreSha, messageConteneur });
@@ -252,13 +265,20 @@ describe('lanceur de CI locale (75.3b)', () => {
       placeLibre: () => seuilDisque,
     };
     await scenariser({});
-    // 77.4.5 : un processus pause sain, tenu par son unité, sous un faux runtime et un faux /proc.
+    // 77.4.5 : un processus pause sain, enregistré par son unité (D77.4-ak), sous un faux
+    // runtime et un faux /proc. Le propriétaire attendu de l'enregistrement (root en production)
+    // est injecté : le test ne tourne pas sous root.
     config.repertoireExecution = join(racine, 'run');
     config.proc = join(racine, 'proc');
+    config.identitePause = join(racine, 'run-aid-ci-pause', 'identite');
+    config.uidProprietaireEnregistrement = uidLanceur;
+    await mkdir(join(racine, 'run-aid-ci-pause'), { recursive: true });
+    await writeFile(config.identitePause, `4242 ${debutPause}\n`);
     await mkdir(join(racine, 'run', 'libpod', 'tmp'), { recursive: true });
     await writeFile(join(racine, 'run', 'libpod', 'tmp', 'pause.pid'), '4242');
     await mkdir(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true });
-    await writeFile(join(racine, 'proc', '4242', 'cgroup'), cgroupPause);
+    await writeFile(join(racine, 'proc', '4242', 'stat'), statPause('4242'));
+    await writeFile(join(racine, 'proc', '4242', 'status'), statusPause('4242'));
     vi.stubEnv('PATH', config.chemin);
     for (const [nom, valeur] of Object.entries(temoins)) vi.stubEnv(nom, valeur);
   }, delaiTest);
@@ -676,8 +696,9 @@ describe('lanceur de CI locale (75.3b)', () => {
     delaiTest,
   );
 
-  // 77.4.5 (D77.4-ag) : avant tout podman, le processus pause doit exister, appartenir à
-  // aid-ci-podman-pause.service et voir son /tmp. Sinon panne de l'hôte, sans jamais le recréer.
+  // 77.4.5 (D77.4-ag, ak) : avant tout podman, le processus pause doit être celui que
+  // aid-ci-podman-pause.service a enregistré (même pid, même starttime, uid réel du lanceur) et
+  // voir son /tmp. Égalité exacte partout, illisible = panne, et jamais de recréation.
   async function executerGarde(cle = 'gate-22') {
     const journal: string[] = [];
     const espion = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -692,49 +713,103 @@ describe('lanceur de CI locale (75.3b)', () => {
   }
 
   const pid = () => join(racine, 'run', 'libpod', 'tmp', 'pause.pid');
-  const cgroup = () => join(racine, 'proc', '4242', 'cgroup');
+  const identite = () => join(racine, 'run-aid-ci-pause', 'identite');
+  const stat = (numero = '4242') => join(racine, 'proc', numero, 'stat');
+  const status = (numero = '4242') => join(racine, 'proc', numero, 'status');
+  // Un second processus sain sous /proc : seul l'enregistrement le distingue du bon.
+  async function autreProcessusSain(numero: string) {
+    await mkdir(join(racine, 'proc', numero, 'root', 'tmp'), { recursive: true });
+    await writeFile(stat(numero), statPause(numero));
+    await writeFile(status(numero), statusPause(numero));
+  }
+  const lecteurRefusant = (refuse: (chemin: string) => boolean) => async (chemin: string) => {
+    if (refuse(resolve(chemin))) {
+      throw Object.assign(new Error(`EACCES: ${chemin}`), { code: 'EACCES' });
+    }
+    return await readFile(chemin, 'utf8');
+  };
 
   it.each([
+    // L'enregistrement de l'unité.
+    ['enregistrement absent', () => rm(identite())],
+    [
+      'enregistrement illisible par le lecteur injecté',
+      async () => {
+        config.lireFichier = lecteurRefusant((chemin) => chemin === identite());
+      },
+    ],
+    ['enregistrement vide', () => writeFile(identite(), '')],
+    ['enregistrement sans starttime', () => writeFile(identite(), '4242\n')],
+    ['enregistrement à trois champs', () => writeFile(identite(), `4242 ${debutPause} 0\n`)],
+    ['enregistrement non numérique', () => writeFile(identite(), 'self 987654\n')],
+    [
+      'enregistrement d’un autre propriétaire que celui attendu',
+      async () => {
+        config.uidProprietaireEnregistrement = uidLanceur + 1;
+      },
+    ],
+    // pause.pid, comparé à l'enregistrement.
     ['pause.pid absent', () => rm(pid())],
     ['pause.pid vide', () => writeFile(pid(), '')],
     ['pause.pid non numérique', () => writeFile(pid(), 'self')],
     ['pause.pid hors de /proc', () => writeFile(pid(), '../4242')],
-    ['processus pause disparu', () => writeFile(pid(), '4243')],
     [
-      'processus dans une portée utilisateur',
-      () =>
-        writeFile(
-          cgroup(),
-          '0::/user.slice/user-1234.slice/user@1234.service/user.slice/podman-pause-1a2b3c4d.scope\n',
-        ),
+      'pause.pid différent de l’enregistrement, vers un processus pourtant sain',
+      async () => {
+        await autreProcessusSain('4243');
+        await writeFile(pid(), '4243');
+      },
     ],
     [
-      'processus dans le cgroup d’un job',
-      () =>
-        writeFile(
-          cgroup(),
-          '0::/system.slice/system-aid\\x2dci\\x2djob.slice/aid-ci-job@exemple.service\n',
-        ),
+      'pause.pid préfixe du pid enregistré',
+      async () => {
+        await autreProcessusSain('424');
+        await writeFile(pid(), '424');
+      },
     ],
     [
-      'processus dans un cgroup au nom voisin',
-      () => writeFile(cgroup(), '0::/system.slice/aid-ci-podman-pause.service.bak\n'),
+      'pause.pid à zéro de tête',
+      async () => {
+        await writeFile(pid(), '04242');
+      },
     ],
-    ['cgroup vide', () => writeFile(cgroup(), '')],
+    ['processus pause disparu', () => rm(join(racine, 'proc', '4242'), { recursive: true })],
+    // La starttime (champ 22 de /proc/<pid>/stat).
+    ['starttime différente', () => writeFile(stat(), statPause('4242', '987655'))],
+    [
+      'starttime enregistrée préfixe de la réelle',
+      () => writeFile(stat(), statPause('4242', `${debutPause}0`)),
+    ],
+    ['stat absent', () => rm(stat())],
+    ['stat tronqué avant le champ 22', () => writeFile(stat(), '4242 (catatonit) S 1 4242\n')],
+    // L'uid réel (première valeur de la ligne Uid:).
+    [
+      'uid réel différent, uid effectif identique',
+      () => writeFile(status(), statusPause('4242', String(uidLanceur + 1))),
+    ],
+    [
+      'uid réel dont l’uid du lanceur n’est que le préfixe',
+      () => writeFile(status(), statusPause('4242', `${uidLanceur}0`)),
+    ],
+    ['status sans ligne Uid', () => writeFile(status(), 'Name:\tcatatonit\nPid:\t4242\n')],
+    ['status absent', () => rm(status())],
+    // Le /tmp de l'espace de montage du processus pause.
     [
       '/proc/<pid>/root/tmp absent',
       () => rm(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true }),
     ],
     [
+      '/proc/<pid>/root/tmp qui n’est pas un dossier',
+      async () => {
+        await rm(join(racine, 'proc', '4242', 'root', 'tmp'), { recursive: true });
+        await writeFile(join(racine, 'proc', '4242', 'root', 'tmp'), '');
+      },
+    ],
+    [
       '/proc illisible par le lecteur injecté',
       async () => {
         const proc = join(racine, 'proc');
-        config.lireFichier = async (chemin: string) => {
-          if (resolve(chemin).startsWith(proc + '/')) {
-            throw Object.assign(new Error(`EACCES: ${chemin}`), { code: 'EACCES' });
-          }
-          return await readFile(chemin, 'utf8');
-        };
+        config.lireFichier = lecteurRefusant((chemin) => chemin.startsWith(proc + '/'));
       },
     ],
     [
@@ -747,6 +822,7 @@ describe('lanceur de CI locale (75.3b)', () => {
     'rend 86 avec la raison fixe, sans clone ni podman, si %s',
     async (_cas, preparer) => {
       await preparer();
+      const identiteAvant = await readFile(identite(), 'utf8').catch(() => null);
       const { code, journal } = await executerGarde();
       expect(code).toBe(CODE_PANNE_HOTE);
       expect(journal).toContain(raisonPause);
@@ -755,7 +831,8 @@ describe('lanceur de CI locale (75.3b)', () => {
       // Choix du testeur : la garde passe avant tout appel externe, clone compris.
       expect(appels).toEqual([]);
       expect(await readdir(config.travail)).toEqual([]);
-      // La garde ne recrée jamais le processus pause.
+      // La garde ne recrée jamais le processus pause, et ne réécrit jamais l'enregistrement.
+      expect(await readFile(identite(), 'utf8').catch(() => null)).toBe(identiteAvant);
       if (_cas === 'pause.pid absent') {
         expect(await readdir(join(racine, 'run', 'libpod', 'tmp'))).toEqual([]);
       }
@@ -763,7 +840,7 @@ describe('lanceur de CI locale (75.3b)', () => {
     delaiTest,
   );
 
-  it.skipIf(process.getuid?.() === 0)(
+  it.skipIf(uidLanceur === 0)(
     'rend 86 avec la raison fixe si /proc/<pid> est illisible',
     async () => {
       const dossier = join(racine, 'proc', '4242');
@@ -780,8 +857,39 @@ describe('lanceur de CI locale (75.3b)', () => {
     delaiTest,
   );
 
+  it.skipIf(uidLanceur === 0)(
+    'rend 86 avec la raison fixe si l’enregistrement est illisible sur le disque',
+    async () => {
+      await chmod(identite(), 0o000);
+      const { code, journal } = await executerGarde();
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal).toContain(raisonPause);
+      expect(await historique()).toEqual([]);
+    },
+    delaiTest,
+  );
+
+  it.skipIf(uidLanceur === 0)(
+    'attend par défaut un enregistrement appartenant à root',
+    async () => {
+      delete config.uidProprietaireEnregistrement;
+      const { code, journal } = await executerGarde();
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal).toContain(raisonPause);
+      expect(await historique()).toEqual([]);
+    },
+    delaiTest,
+  );
+
+  it('lit par défaut l’enregistrement sous /run/aid-ci-pause/identite', async () => {
+    const sources = await Promise.all(
+      ['ci/lanceur.ts', 'ci/entree-lanceur.ts'].map((fichier) => readFile(fichier, 'utf8')),
+    );
+    expect(sources.join('\n')).toContain('/run/aid-ci-pause/identite');
+  });
+
   it(
-    'lance le job quand le processus pause est sain, et lit /proc par le lecteur injecté',
+    'lance le job quand le processus pause est celui enregistré, et lit tout par le lecteur injecté',
     async () => {
       const lus: string[] = [];
       config.lireFichier = async (chemin: string) => {
@@ -791,8 +899,12 @@ describe('lanceur de CI locale (75.3b)', () => {
       const { code, journal } = await executerGarde();
       expect(code).toBe(0);
       expect(journal).not.toContain(raisonPause);
-      expect(lus).toContain(join(racine, 'proc', '4242', 'cgroup'));
+      expect(lus).toContain(identite());
       expect(lus).toContain(pid());
+      expect(lus).toContain(stat());
+      expect(lus).toContain(status());
+      // D77.4-ak : la garde ne lit plus de cgroup.
+      expect(lus.filter((chemin) => /\/cgroup$/.test(chemin))).toEqual([]);
       const appels = await historique();
       expect(appels.some(({ outil, argv }) => outil === 'podman' && argv[0] === 'run')).toBe(true);
       await verifierNettoyage();
