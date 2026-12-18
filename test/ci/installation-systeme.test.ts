@@ -1,3 +1,4 @@
+import { parse } from 'acorn';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { expect, it } from 'vitest';
@@ -259,12 +260,11 @@ it('accorde aussi start et stop sur le motif des dépôts inscrits de DM157, bor
 it('écrit la règle polkit dans le JavaScript que polkitd compile (ES5, Duktape)', async () => {
   // polkitd rejette tout le fichier s'il ne compile pas, et Node accepte plus que lui :
   // le 18 décembre, une virgule finale a bloqué tous les jobs, aidboard compris.
-  const texte = (await lire('ci/polkit/50-aid-ci.rules'))
-    .replace(/\/(?:\\.|[^/\\\n])+\/[a-z]*/g, '/re/')
-    .replace(/'(?:\\.|[^'\\\n])*'/g, "'s'");
-  expect(texte).not.toMatch(/,\s*[)\]}]/);
-  expect(texte).not.toMatch(/=>|`|\.\.\./);
-  expect(texte).not.toMatch(/\b(?:let|const|class)\b/);
+  const es5 = (texte: string) => parse(texte, { ecmaVersion: 5, sourceType: 'script' });
+  const texte = await lire('ci/polkit/50-aid-ci.rules');
+  expect(() => es5(texte)).not.toThrow();
+  // Témoin : la règle de #242, avec sa virgule finale, est bien refusée.
+  expect(() => es5(texte.replace(/^(\s*)unite$/m, '$1unite,'))).toThrow();
 });
 
 it('décrit l’installation, les gestes 4 bis et l’ordre DM129 puis la mise à jour DM131', async () => {
