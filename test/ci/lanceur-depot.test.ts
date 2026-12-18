@@ -638,6 +638,39 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
     },
     delaiTest,
   );
+
+  // Review Codex, constat 6 : la garde est refaite juste avant chaque appel à podman.
+  it(
+    'n’appelle pas podman pour un dépôt inscrit si la pause disparaît pendant le clone',
+    async () => {
+      const enregistrement = join(racine, 'run-aid-ci-pause', 'identite');
+      let gardes = 0;
+      config.lireFichier = async (chemin: string) => {
+        if (resolve(chemin) === enregistrement && ++gardes > 1) {
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        }
+        return await readFile(chemin, 'utf8');
+      };
+      const journal: string[] = [];
+      const espion = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        journal.push(args.map(String).join(' '));
+      });
+      let code: number;
+      try {
+        code = await lancer(instanceHeureuse(), config);
+      } finally {
+        espion.mockRestore();
+      }
+      expect(code).toBe(CODE_PANNE_HOTE);
+      expect(journal.join('\n')).toContain(
+        'Processus pause de Podman absent, hors de son unité, ou /tmp perdu',
+      );
+      expect(gardes).toBeGreaterThan(1);
+      expect(await historique()).toEqual([]);
+      expect(await readdir(config.travail)).toEqual([]);
+    },
+    delaiTest,
+  );
 });
 
 // B1 / D77.4-w (review Codex) : le pilote des étapes, exécuté par le vrai bash de la machine,

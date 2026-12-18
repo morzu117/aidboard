@@ -361,55 +361,87 @@ it('crée le processus pause dans une unité oneshot dédiée, sans PrivateTmp n
   verifierNeutralite(texte);
 });
 
-// D77.4-ak : l'identité du processus pause écrite par l'unité, en trois commandes privilégiées.
-it('enregistre, tue et vérifie le processus pause par trois commandes privilégiées en ligne (D77.4-ak)', async () => {
+// D77.4-ak : l'identité du processus pause écrite par l'unité. Review Codex (D77.4-al, am) :
+// les kill ne tournent plus en root ; seules la suppression et l'écriture de l'enregistrement, et
+// le repère de temps, gardent le « + ».
+it('enregistre, tue et vérifie le processus pause par des commandes en ligne (D77.4-ak, al, am)', async () => {
   const { valeurs } = await lireSections(`ci/systemd/${unitePause}`);
   const identite = '/run/aid-ci-pause/identite';
-  // Choix du testeur : une seule ligne par commande, préfixée exactement de « + » (root, sans
-  // le « - » qui ignorerait l'échec), écrite en ligne dans l'unité, sans script séparé.
-  const commandeRoot = (cle: string) => {
+  const prefixe = (ligne: string) => /^[-+@:!|]*/.exec(ligne)![0];
+  // Choix du testeur, maintenu : écrites en ligne dans l'unité, sans script séparé, et jamais
+  // le « - » qui ignorerait l'échec.
+  const commandes = (cle: string) => {
     const lignes = valeurs('Service', cle);
-    expect(lignes, `${cle} attendu une fois`).toHaveLength(1);
-    const ligne = lignes[0] ?? '';
-    expect(/^[-+@:!|]*/.exec(ligne)![0], `${cle} préfixé de + seul`).toBe('+');
-    expect(ligne).not.toMatch(/\.(?:sh|bash|py|mjs|js)\b|\/opt\/aid-ci\b|\/usr\/local\//);
-    return ligne;
+    for (const ligne of lignes) {
+      expect(prefixe(ligne), `${cle} sans préfixe autre que +`).toMatch(/^\+?$/);
+      expect(ligne).not.toMatch(/\.(?:sh|bash|py|mjs|js)\b|\/opt\/aid-ci\b|\/usr\/local\//);
+    }
+    return lignes;
   };
-  const avant = commandeRoot('ExecStartPre');
-  const apres = commandeRoot('ExecStartPost');
-  const arret = commandeRoot('ExecStop');
+  const avant = commandes('ExecStartPre');
+  const apres = commandes('ExecStartPost');
+  const arret = commandes('ExecStop');
+  const apresArret = commandes('ExecStopPost');
 
-  // ExecStartPre et ExecStop : tuent le processus enregistré si son pid et sa starttime
-  // correspondent encore, puis suppriment l'enregistrement.
-  for (const [cle, commande] of [
-    ['ExecStartPre', avant],
-    ['ExecStop', arret],
-  ] as const) {
-    expect(commande, cle).toContain(identite);
-    expect(commande, cle).toMatch(/\/proc\//);
-    expect(commande, cle).toMatch(/\/stat\b/);
-    expect(commande, cle).toMatch(/\bkill\b/);
-    expect(commande, cle).toMatch(/\brm\b/);
+  // D77.4-al : aucune commande qui tue ne tourne en root.
+  for (const ligne of [...avant, ...apres, ...arret, ...apresArret]) {
+    if (/\b(?:p?kill)\b/.test(ligne)) expect(prefixe(ligne), ligne.slice(0, 80)).toBe('');
   }
 
-  // ExecStartPost : lit pause.pid sous le runtime d'aid-ci, vérifie le processus (uid réel,
-  // catatonit), puis écrit `<pid> <starttime>` atomiquement, root en 0644, dossier root en 0755.
-  expect(apres).toMatch(/AID_CI_UID/);
-  expect(apres).toMatch(/\/run\/user\//);
-  expect(apres).toContain('/libpod/tmp/pause.pid');
-  expect(apres).toMatch(/\/proc\//);
-  expect(apres).toMatch(/\/stat\b/);
-  expect(apres).toMatch(/\/status\b/);
-  expect(apres).toMatch(/\bUid\b/);
-  expect(apres).toMatch(/\bcatatonit\b/);
-  expect(apres).toContain('/run/aid-ci-pause');
-  expect(apres).toContain(identite);
-  expect(apres).toMatch(/\b0?755\b/);
-  expect(apres).toMatch(/\b0?644\b/);
+  // ExecStartPre : supprime l'enregistrement (root), tue tous les processus pause d'aid-ci
+  // (aid-ci), puis écrit le repère de temps (root), dans cet ordre.
+  expect(avant).toHaveLength(3);
+  expect(prefixe(avant[0]!)).toBe('+');
+  expect(avant[0]).toContain(identite);
+  expect(avant[0]).toMatch(/\brm\b/);
+  expect(prefixe(avant[1]!)).toBe('');
+  expect(avant[1]).toContain('pkill -KILL -u aid-ci -f "^catatonit -P$$"');
+  expect(prefixe(avant[2]!)).toBe('+');
+  expect(avant[2]).toContain('/run/aid-ci-pause/repere');
+  expect(avant[2]).toContain('getconf CLK_TCK');
+  expect(avant[2]).toContain('/proc/uptime');
+
+  // ExecStop (aid-ci) : tue le processus enregistré si son pid et sa starttime correspondent
+  // encore. ExecStopPost (root) supprime l'enregistrement.
+  expect(arret).toHaveLength(1);
+  expect(arret[0]).toContain(identite);
+  expect(arret[0]).toMatch(/\/proc\//);
+  expect(arret[0]).toMatch(/\/stat\b/);
+  expect(arret[0]).toMatch(/\bkill\b/);
+  expect(apresArret).toHaveLength(1);
+  expect(prefixe(apresArret[0]!)).toBe('+');
+  expect(apresArret[0]).toContain(identite);
+  expect(apresArret[0]).toMatch(/\brm\b/);
+
+  // ExecStartPost (root) : lit pause.pid sous le runtime d'aid-ci, vérifie la provenance du
+  // processus (D77.4-am), puis écrit `<pid> <starttime>` atomiquement, root en 0644, dossier
+  // root en 0755.
+  expect(apres).toHaveLength(1);
+  const post = apres[0]!;
+  expect(prefixe(post)).toBe('+');
+  expect(post).toMatch(/AID_CI_UID/);
+  expect(post).toMatch(/AID_CI_CATATONIT/);
+  expect(post).toMatch(/\/run\/user\//);
+  expect(post).toContain('/libpod/tmp/pause.pid');
+  expect(post).toContain('/run/aid-ci-pause/repere');
+  expect(post).toMatch(/\/proc\//);
+  expect(post).toMatch(/\/stat\b/);
+  expect(post).toMatch(/\/status\b/);
+  expect(post).toMatch(/\/exe\b/);
+  expect(post).toMatch(/\/cmdline\b/);
+  expect(post).toMatch(/\bUid\b/);
+  // Constat 3 : lecture bornée sous timeout.
+  expect(post).toContain('timeout 5 head -c 32');
+  expect(post).toContain('/run/aid-ci-pause');
+  expect(post).toContain(identite);
+  expect(post).toMatch(/\b0?755\b/);
+  expect(post).toMatch(/\b0?644\b/);
   // Écriture atomique : un fichier temporaire renommé sur l'enregistrement.
-  expect(apres).toMatch(/\bmv\b/);
+  expect(post).toMatch(/\bmv\b/);
   // Choix du testeur : pas de RuntimeDirectory, que systemd donnerait à User=aid-ci.
   expect(valeurs('Service', 'RuntimeDirectory')).toEqual([]);
+  // Le chemin de catatonit dépend de l'hôte : il vient du drop-in produit par deploie.sh.
+  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/AID_CI_CATATONIT/);
 });
 
 it('fait dépendre le job et le statut de l’unité pause (D77.4-ad, lab)', async () => {
@@ -474,4 +506,16 @@ it('documente l’unité pause, les gestes root et la vérification après un re
   expect(provisoire, 'Migration depuis aid-ci-pause-provisoire attendue').toBeGreaterThanOrEqual(0);
   expect(guide.slice(Math.max(0, provisoire - 400), provisoire + 400)).toMatch(/arr[eê]t|stop/i);
   verifierNeutralite(guide);
+});
+
+// Review Codex, constat 7 : l'unité pause et son drop-in, le démarrage et la vérification de la
+// pause, puis seulement la construction des images.
+it('fait construire les images après le démarrage et la vérification de la pause', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const etape = (numero: number) =>
+    guide.match(new RegExp(`^${numero}\\.\\s[\\s\\S]*?(?=^\\d+\\.\\s|^#)`, 'm'))?.[0] ?? '';
+  expect(etape(5)).toMatch(/après l'étape 7/);
+  expect(etape(5)).toMatch(/pause démarrée et vérifiée/);
+  expect(etape(7)).toMatch(/seulement ensuite la construction des images/);
+  expect(etape(7)).toMatch(/ExecStartPre/);
 });
