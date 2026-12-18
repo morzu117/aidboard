@@ -36,10 +36,17 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // - « chown root:root » devient « chown <uid>:<gid> » du test, non root ;
 // - « -u aid-ci » (pkill, pgrep) devient « -u <uid> » du test.
 // Review Codex 2, constat 1 : aucun test ne signale un processus qu'il n'a pas créé. pkill et pgrep
-// sont ceux de <racine>/faux-bin, en tête du PATH : ils n'agissent que sur les pid lancés par la
-// fixture (pid et starttime notés dans <racine>/fixture-pids), jamais sur une vraie pause Podman.
-// Le test vérifie que l'unité les appelle sans chemin, qu'ils sont bien résolus vers les faux, et
+// sont ceux de <racine>/faux-bin : ils n'agissent que sur les pid lancés par la fixture (pid et
+// starttime notés dans <racine>/fixture-pids), jamais sur une vraie pause Podman. Le test vérifie
 // qu'un témoin hors fixture, de même cmdline, survit.
+// Review Codex 3, constat 1 : le PATH ne décide plus rien. Chaque pkill et pgrep du script extrait
+// est remplacé par le chemin absolu, cité, du faux de la fixture ; si la substitution ne trouve pas
+// exactement une occurrence de chacun, à la place attendue, le test échoue avant toute exécution.
+// Un piège, en tête du PATH et hors de la racine, tient lieu de pkill et pgrep : toute résolution
+// par le PATH y aboutit, laisse une trace et échoue bruyamment ; afterEach exige qu'il soit resté
+// muet. Un test refait le démarrage sous une racine dont le chemin contient « : ».
+// Review Codex 3, constat 2 : le kill de ExecStop sur le pid 1 est simulé par une fonction bash,
+// qui note ses arguments et rend EPERM ; aucun signal réel ne part vers un processus hors fixture.
 // /proc reste le vrai /proc. AID_CI_UID et AID_CI_CATATONIT viennent de l'environnement, comme du
 // drop-in de l'hôte.
 
@@ -96,14 +103,20 @@ describe.skipIf(!linux)(
   { timeout: 60_000 },
   () => {
     let racine: string;
+    let piege: string;
     let catatonit: string;
     let enfants: ChildProcess[];
     const commandes = lireCommandes();
     const fichierPid = () => join(racine, 'run', 'user', String(uid), 'libpod', 'tmp', 'pause.pid');
     const enregistrement = () => join(racine, 'run-aid-ci-pause', 'identite');
 
+    // Constat 1 (review Codex 3) : citation bash d'un chemin quelconque, « : » ou apostrophe compris.
+    const citer = (texte: string) => `'${texte.replaceAll("'", "'\\''")}'`;
+    // Une commande pkill ou pgrep : en tête de commande, avant une espace.
+    const appelsSignal = /(?<=^|[\s;|&(!])(pkill|pgrep)(?=\s)/g;
+
     function adapter(texte: string): string {
-      const adapte = texte
+      let adapte = texte
         .replaceAll('/run/aid-ci-pause', `${racine}/run-aid-ci-pause`)
         .replaceAll('/run/user/', `${racine}/run/user/`)
         .replaceAll('chown root:root', `chown ${uid}:${gid}`)
@@ -112,30 +125,45 @@ describe.skipIf(!linux)(
         .replaceAll(`${racine}/run-aid-ci-pause`, '')
         .replaceAll(`${racine}/run/user/`, '');
       expect(reste).not.toMatch(/\/run\/|root:root|-u aid-ci\b/);
-      // Constat 1 : pkill et pgrep sans chemin, donc résolus vers les faux de la fixture.
-      expect(adapte).not.toMatch(/\/p(?:kill|grep)\b/);
+      // Constat 1 (review Codex 3) : chaque pkill et pgrep devient le chemin absolu, cité, de son
+      // faux. Toute occurrence restée hors substitution fait échouer le test avant l'exécution.
+      const mentions = adapte.match(/\bp(?:kill|grep)\b/g)?.length ?? 0;
+      let substitues = 0;
+      adapte = adapte.replace(appelsSignal, (nom) => {
+        substitues += 1;
+        return citer(join(racine, 'faux-bin', nom));
+      });
+      expect(substitues, 'chaque pkill et pgrep en tête de commande').toBe(mentions);
+      const fauxCites = ['pkill', 'pgrep'].map((nom) => citer(join(racine, 'faux-bin', nom)));
+      let horsFaux = adapte;
+      for (const cite of fauxCites) horsFaux = horsFaux.replaceAll(cite, '');
+      expect(horsFaux, 'aucun pkill ni pgrep hors des faux').not.toMatch(/\bp(?:kill|grep)\b/);
       return adapte;
     }
 
+    // Le piège d'abord : un pkill ou un pgrep résolu par le PATH l'atteint avant tout autre.
     const environnementDe = (env: Record<string, string> = {}) => ({
-      PATH: `${join(racine, 'faux-bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      PATH: `${piege}:${join(racine, 'faux-bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
       AID_CI_UID: String(uid),
       AID_CI_CATATONIT: catatonit,
       FIXTURE: racine,
       ...env,
     });
 
-    function lancer(cle: string, rang = 0, env: Record<string, string> = {}) {
+    // prelude : du bash placé avant le script extrait (constat 2 de la review Codex 3).
+    function lancer(cle: string, rang = 0, env: Record<string, string> = {}, prelude = '') {
       const commande = commandes[cle]?.[rang];
       expect(commande, `${cle}[${rang}]`).toBeDefined();
       const environnement = environnementDe(env);
       if (commande!.script !== undefined) {
-        return spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', adapter(commande!.script)], {
+        const script = prelude + adapter(commande!.script);
+        return spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', script], {
           encoding: 'utf8',
           env: environnement,
           timeout: 30_000,
         });
       }
+      expect(prelude, `${cle}[${rang}] sans script bash`).toBe('');
       const [programme, ...args] = commande!.argv!.map(adapter);
       return spawnSync(programme!, args, { encoding: 'utf8', env: environnement, timeout: 30_000 });
     }
@@ -184,14 +212,31 @@ describe.skipIf(!linux)(
       expect(condition()).toBe(true);
     }
 
-    beforeEach(() => {
-      racine = realpathSync(mkdtempSync(join(tmpdir(), 'aid-unite-pause-')));
+    // Constat 1 (review Codex 3) : exactement un pkill et un pgrep dans toute l'unité, en tête de
+    // commande, tous deux dans ExecStartPre[1]. Vérifié avant chaque test, donc avant toute
+    // exécution.
+    function verifierAppelsSignal() {
+      const trouves = Object.entries(commandes).flatMap(([cle, liste]) =>
+        liste.flatMap(({ script, argv }, rang) => {
+          const texte = script ?? argv!.join(' ');
+          const mentions = texte.match(/\bp(?:kill|grep)\b/g) ?? [];
+          const enTete = [...texte.matchAll(appelsSignal)].map(([nom]) => nom);
+          expect(enTete, `${cle}[${rang}]`).toEqual(mentions);
+          return enTete.map((nom) => `${cle}[${rang}] ${nom}`);
+        }),
+      );
+      expect(trouves).toEqual(['ExecStartPre[1] pkill', 'ExecStartPre[1] pgrep']);
+    }
+
+    // Constat 1 (review Codex 3) : la racine est installée par cette fonction, pour qu'un test la
+    // refasse sous un autre nom.
+    function installerRacine(prefixe: string) {
+      racine = realpathSync(mkdtempSync(join(tmpdir(), prefixe)));
       mkdirSync(join(racine, 'bin'));
       mkdirSync(join(racine, 'run', 'user', String(uid), 'libpod', 'tmp'), { recursive: true });
       catatonit = join(racine, 'bin', 'catatonit');
       copyFileSync(realpathSync('/bin/bash'), catatonit);
       chmodSync(catatonit, 0o755);
-      enfants = [];
       // Constat 1 : faux pkill et pgrep, limités aux pid de la fixture (même pid, même starttime,
       // vivant, uid et cmdline comme le vrai -u et -f). Toute autre option est refusée.
       mkdirSync(join(racine, 'faux-bin'));
@@ -255,6 +300,27 @@ exec ${vraiTimeout.stdout.trim()} "$@"
 `,
       );
       chmodSync(join(racine, 'faux-bin', 'timeout'), 0o755);
+    }
+
+    beforeEach(() => {
+      verifierAppelsSignal();
+      enfants = [];
+      // Constat 1 (review Codex 3) : le piège, hors de la racine et sans « : » dans son chemin, pour
+      // rester un élément valide du PATH quelle que soit la racine.
+      piege = realpathSync(mkdtempSync(join(tmpdir(), 'aid-unite-pause-piege-')));
+      expect(piege).not.toContain(':');
+      for (const nom of ['pkill', 'pgrep']) {
+        writeFileSync(
+          join(piege, nom),
+          `#!/bin/sh
+printf '%s %s\\n' "\${0##*/}" "$*" >>${citer(join(piege, 'traces'))}
+echo "PIÈGE : \${0##*/} résolu par le PATH, au lieu du faux de la fixture" >&2
+exit 97
+`,
+        );
+        chmodSync(join(piege, nom), 0o755);
+      }
+      installerRacine('aid-unite-pause-');
     });
 
     afterEach(() => {
@@ -266,6 +332,10 @@ exec ${vraiTimeout.stdout.trim()} "$@"
         }
       }
       rmSync(racine, { recursive: true, force: true });
+      const traces = join(piege, 'traces');
+      const appelsPiege = existsSync(traces) ? readFileSync(traces, 'utf8') : '';
+      rmSync(piege, { recursive: true, force: true });
+      expect(appelsPiege, 'pkill ou pgrep résolu par le PATH').toBe('');
     });
 
     // Le démarrage nominal : ExecStartPre dans l'ordre, puis le processus pause né après le
@@ -477,14 +547,19 @@ exec ${vraiTimeout.stdout.trim()} "$@"
     // Review Codex 2, constat 1 : un processus hors fixture, de même exécutable et de même cmdline
     // qu'une pause, survit au démarrage ; pkill et pgrep sont bien les faux de la fixture.
     it('ExecStartPre épargne un témoin hors fixture de même cmdline (constat 1)', async () => {
+      // Review Codex 3, constat 1 : par le PATH, pkill et pgrep résolvent vers le piège ; le script
+      // extrait appelle les faux par leur chemin absolu.
       const resolus = spawnSync('bash', ['-c', 'command -v pkill pgrep'], {
         encoding: 'utf8',
         env: environnementDe(),
       });
       expect(resolus.stdout.trim().split('\n')).toEqual([
-        join(racine, 'faux-bin', 'pkill'),
-        join(racine, 'faux-bin', 'pgrep'),
+        join(piege, 'pkill'),
+        join(piege, 'pgrep'),
       ]);
+      const script = adapter(commandes.ExecStartPre![1]!.script!);
+      expect(script).toContain(`${citer(join(racine, 'faux-bin', 'pkill'))} -KILL`);
+      expect(script).toContain(`${citer(join(racine, 'faux-bin', 'pgrep'))} -u`);
       const temoin = lancerProcessus(catatonit, ['-P'], 'catatonit', false);
       const pause = fausPause();
       await attendreQue(() => {
@@ -502,6 +577,41 @@ exec ${vraiTimeout.stdout.trim()} "$@"
       const appels = readFileSync(join(racine, 'appels'), 'utf8');
       expect(appels).toMatch(new RegExp(`^pkill -KILL -u ${uid} -f \\^catatonit -P\\$$`, 'm'));
       expect(appels).toMatch(new RegExp(`^pgrep -u ${uid} -f \\^catatonit -P\\$$`, 'm'));
+    });
+
+    // Review Codex 3, constat 1 : sous une racine dont le chemin contient « : », le répertoire des
+    // faux n'est plus un élément valide du PATH, qui résoudrait alors les vrais pkill et pgrep. Le
+    // démarrage ne doit rien en appeler : les faux laissent leur trace, le piège reste muet. Seul
+    // ExecStartPre appelle pkill et pgrep ; ExecStartPost, lui, refuse un AID_CI_CATATONIT dont le
+    // chemin contient « : ».
+    it('démarre sous une racine contenant « : » sans résoudre le vrai pkill ni le vrai pgrep (review Codex 3, constat 1)', async () => {
+      rmSync(racine, { recursive: true, force: true });
+      installerRacine('aid-unite:pause-');
+      expect(racine).toContain(':');
+      // La démonstration du risque, sans signal : sans piège, ce PATH ne trouve pas les faux.
+      const sansPiege = spawnSync('bash', ['-c', 'command -v pkill pgrep || true'], {
+        encoding: 'utf8',
+        env: { PATH: `${join(racine, 'faux-bin')}:${process.env.PATH ?? '/usr/bin:/bin'}` },
+      });
+      expect(sansPiege.stdout).not.toContain(join(racine, 'faux-bin'));
+      const temoin = lancerProcessus(catatonit, ['-P'], 'catatonit', false);
+      const ancienne = fausPause();
+      await attendreQue(() => {
+        try {
+          return readFileSync(`/proc/${temoin.pid}/cmdline`, 'utf8') === 'catatonit\0-P\0';
+        } catch {
+          return false;
+        }
+      });
+
+      demarrer();
+
+      expect(vivant(ancienne.pid!)).toBe(false);
+      expect(vivant(temoin.pid!)).toBe(true);
+      const appels = readFileSync(join(racine, 'appels'), 'utf8');
+      expect(appels).toMatch(new RegExp(`^pkill -KILL -u ${uid} -f \\^catatonit -P\\$$`, 'm'));
+      expect(appels).toMatch(new RegExp(`^pgrep -u ${uid} -f \\^catatonit -P\\$$`, 'm'));
+      expect(existsSync(join(piege, 'traces'))).toBe(false);
     });
 
     // Review Codex 2, constat 4 : pause.pid remplacé juste avant sa lecture, après tout contrôle
@@ -547,27 +657,31 @@ exec ${vraiTimeout.stdout.trim()} "$@"
       expect(vivant(pause.pid!)).toBe(true);
     });
 
+    // Review Codex 3, constat 2 : aucun signal réel vers le pid 1. Le builtin kill est remplacé, dans
+    // ce seul scénario, par une fonction bash définie avant le script extrait : elle note ses
+    // arguments et rend l'échec du noyau, EPERM. Sous root, le test est sauté par précaution.
+    const killSimule = `kill() {
+    printf '%s\\n' "$*" >> "$FIXTURE/kill-simule"
+    echo "kill: (\${!#}) - Operation not permitted" >&2
+    return 1
+}
+`;
+
     it.skipIf(uid === 0)(
-      'ExecStop ne peut pas tuer un pid réutilisé par un processus d’un autre uid (D77.4-al ; sous root, le test n’a pas de sens)',
+      'ExecStop échoue quand le kill d’un pid réutilisé par un autre uid est refusé (D77.4-al ; kill simulé, EPERM)',
       () => {
         // Le pid 1 appartient à root : le cas d'un pid réutilisé par un processus privilégié, à la
-        // même starttime que l'enregistrement. Sans le +, le kill s'exécute sous l'uid du test.
-        expect(statSync('/proc/1').uid).not.toBe(uid);
-        // Review Codex 2, constat 1 : le noyau doit refuser ce kill. Aucun des uid du pid 1 n'est
-        // celui du test, et le test n'a pas CAP_KILL (bit 5 de CapEff).
-        const statusUn = readFileSync('/proc/1/status', 'utf8');
-        const uidsUn = /^Uid:\s+(.*)$/m.exec(statusUn)![1]!.split(/\s+/);
-        expect(uidsUn).not.toContain(String(uid));
-        expect(uidsUn).not.toContain(String(process.geteuid?.()));
-        const capacites = /^CapEff:\s+([0-9a-f]+)$/m.exec(
-          readFileSync('/proc/self/status', 'utf8'),
-        );
-        expect(BigInt(`0x${capacites![1]}`) & 32n).toBe(0n);
+        // même starttime que l'enregistrement. Sans le +, le kill s'exécute sous l'uid aid-ci et le
+        // noyau le refuse ; la fonction kill rend ce refus sans rien envoyer.
+        const script = adapter(commandes.ExecStop![0]!.script!);
+        expect(script).toMatch(/(?:^|[\s;])kill -KILL -- "\$pid";/);
+        expect(script).not.toMatch(/\b(?:builtin|command|enable)\s+kill\b|\/kill\b/);
         mkdirSync(join(racine, 'run-aid-ci-pause'));
         writeFileSync(enregistrement(), `1 ${debut(1)}\n`);
 
-        const arret = lancer('ExecStop');
+        const arret = lancer('ExecStop', 0, {}, killSimule);
 
+        expect(readFileSync(join(racine, 'kill-simule'), 'utf8')).toBe('-KILL -- 1\n');
         expect(arret.status).not.toBe(0);
         expect(arret.stderr).toMatch(/not permitted/i);
         expect(vivant(1)).toBe(true);
