@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { analyserDeclaration } from '../../ci/declaration.js';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
 import {
@@ -304,6 +305,93 @@ describe('lireVerdictVps (D77.6-b)', () => {
     sh(montage.clone, 'remote', 'set-url', 'origin', join(montage.dossier, 'absent.git'));
     await lireIllisible(montage);
   });
+
+  // Re-dev 1, constat 4 : un refspec générique ne crée aucune ref, FETCH_HEAD garde son contenu.
+  test('laisse les refs et FETCH_HEAD intacts avec un refspec générique +*:refs/remotes/origin/*', async () => {
+    const montage = preparer();
+    publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    sh(montage.clone, 'fetch', '-q', 'origin');
+    const fetchHead = join(
+      montage.clone,
+      sh(montage.clone, 'rev-parse', '--git-path', 'FETCH_HEAD'),
+    );
+    const fetchHeadAvant = readFileSync(fetchHead, 'utf8');
+    expect(fetchHeadAvant).not.toBe('');
+    sh(montage.clone, 'config', '--add', 'remote.origin.fetch', '+*:refs/remotes/origin/*');
+    const avant = montage.refsLocales();
+
+    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+
+    expect(montage.refsLocales()).toBe(avant);
+    expect(readFileSync(fetchHead, 'utf8')).toBe(fetchHeadAvant);
+  });
+
+  // Re-dev 1, constat 5 : `cat-file <type>` déréférence un tag annoté ; le type est exigé.
+  function objet(depot: string, type: string, contenu: string) {
+    return execFileSync('git', ['hash-object', '-t', type, '-w', '--literally', '--stdin'], {
+      cwd: depot,
+      input: contenu,
+      encoding: 'utf8',
+    }).trim();
+  }
+
+  test('refuse un commit de verdict remplacé par un tag annoté qui le désigne', async () => {
+    const montage = preparer();
+    const { origin, tete } = montage;
+    const commit = commitVerdict(origin, JSON.stringify(montage.verdict));
+    const tag = objet(
+      origin,
+      'tag',
+      `object ${commit}\ntype commit\ntag verdict\ntagger t <t@t> 0 +0000\n\nverdict\n`,
+    );
+    sh(origin, 'update-ref', `refs/aid-ci/${tete}`, tag);
+    await lireIllisible(montage);
+  });
+
+  // Re-dev 1, constat 6 : la ref distante est relue après la validation.
+  test.each(['déplacée vers un verdict rouge', 'supprimée'] as const)(
+    'rend illisible si la ref de verdict est %s pendant la lecture',
+    async (cas) => {
+      const montage = preparer();
+      const { origin, tete } = montage;
+      const vert = publierVerdict(origin, tete, JSON.stringify(montage.verdict));
+      // Le commit vert reste joignable sur origin : seul refs/aid-ci/<tête> bouge.
+      sh(origin, 'update-ref', 'refs/garde/vert', vert);
+      const rouge = commitVerdict(
+        origin,
+        JSON.stringify(verdictValide({ depot: id, tete, main, empreinte, conclusion: 'failure' })),
+      );
+      const geste =
+        cas === 'supprimée'
+          ? `update-ref -d refs/aid-ci/${tete}`
+          : `update-ref refs/aid-ci/${tete} ${rouge}`;
+      // Un git qui déplace la ref d'origin au moment du fetch, puis passe au vrai git.
+      const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const bin = join(montage.dossier, 'bin-git');
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = fetch ]; then
+    '${vrai}' --git-dir='${origin}' ${geste}
+    break
+  fi
+done
+exec '${vrai}' "$@"
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+      nettoyages.push(() => vi.unstubAllEnvs());
+
+      await lireIllisible(montage);
+      // Le fetch a bien eu lieu, et la ref a bougé entre ls-remote et la relecture.
+      expect(sh(origin, 'for-each-ref', '--format=%(objectname)', `refs/aid-ci/${tete}`)).toBe(
+        cas === 'supprimée' ? '' : rouge,
+      );
+    },
+  );
 });
 
 describe('empreinteDeclarationMain (D77.6-c)', () => {
@@ -373,5 +461,19 @@ describe('depotGitHubLocal (D77.6-e)', () => {
     const { clone } = preparer();
     sh(clone, 'remote', 'remove', 'origin');
     expect(await depotGitHubLocal(clone)).toBeNull();
+  });
+
+  // Re-dev 1, constat 3 (D77.6-m) : une erreur de lecture n'est pas une URL non GitHub.
+  test('rend erreur, sans lever, quand git ne peut pas lire la config', async () => {
+    const { clone } = preparer();
+    sh(clone, 'remote', 'set-url', 'origin', 'https://github.com/exemple/depot.git');
+    const config = join(clone, '.git', 'config');
+    writeFileSync(config, readFileSync(config, 'utf8') + '[cassée\n');
+    await expect(depotGitHubLocal(clone)).resolves.toBe('erreur');
+  });
+
+  test('rend erreur, sans lever, quand le worktree n’existe plus', async () => {
+    const { dossier } = preparer();
+    await expect(depotGitHubLocal(join(dossier, 'absent'))).resolves.toBe('erreur');
   });
 });

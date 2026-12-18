@@ -204,7 +204,8 @@ export type EvenementBoucle =
   | { type: 'revue_terminee'; tete: string; issue?: 'pass' | 'fail' }
   | { type: 'tete_modifiee'; tete: string }
   | { type: 'triage_termine'; categories: string[] }
-  | { type: 'merge_demarre' | 'merge_termine' }
+  | { type: 'merge_demarre'; modeCi?: ModeCi }
+  | { type: 'merge_termine' }
   | { type: 'merge_avance'; sousEtat: SousEtatMerge }
   | { type: 'merge_refuse'; conditions: ConditionRefusee[] };
 
@@ -515,6 +516,10 @@ export function transition(
             echeance: null,
             issue: null,
             teteDepart: etat.tete,
+            // D77.6-l : le mode, résolu avant la transition, entre avec la tentative.
+            ...(evenement.type === 'merge_demarre' && evenement.modeCi
+              ? { modeCi: evenement.modeCi }
+              : {}),
           },
         ],
       });

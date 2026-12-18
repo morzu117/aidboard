@@ -204,6 +204,12 @@ function lireDepotsCi(raw: unknown): Record<string, ModeDepotCi> {
     const nom = `github.depots.${cle}`;
     if (!DEPOT_GITHUB_RE.test(cle))
       throw new ConfigError(`config.yaml : github.depots : dépôt invalide (owner/repo) : ${cle}`);
+    // Le nom du dépôt sans suffixe .git, comme dans l'URL normalisée du worktree.
+    if (/\.git$/i.test(cle))
+      throw new ConfigError(`config.yaml : github.depots : dépôt sans suffixe .git : ${cle}`);
+    // La recherche ignore la casse, comme GitHub : deux clés égales en minuscules sont ambiguës.
+    if (Object.keys(depots).some((autre) => autre.toLowerCase() === cle.toLowerCase()))
+      throw new ConfigError(`config.yaml : github.depots : dépôt en double (casse) : ${cle}`);
     if (!isRecord(entree)) throw new ConfigError(`config.yaml : ${nom} doit être un objet`);
     rejectUnknown(entree, ['ci', 'id'], `${nom}.`);
     const { ci, id } = entree;

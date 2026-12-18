@@ -136,6 +136,25 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
     ).toEqual({ 'morzu117/aidboard': { ci: 'gh' } });
   });
 
+  // Re-dev 1, constat 9 : une clé en .git ne correspondrait jamais au dépôt du worktree.
+  test.each([
+    ['en vps', 'morzu117/AidBoard.git: { ci: vps, id: aidboard }'],
+    ['en vps, suffixe en majuscules', 'exemple/depot.GIT: { ci: vps, id: mon-depot }'],
+    ['en gh', 'exemple/depot.git: { ci: gh }'],
+  ])('refuse une clé de dépôt suffixée .git %s', (_cas, entree) => {
+    expect(() => parseConfig(`github:\n  depots:\n    ${entree}\n`)).toThrow(/github\.depots/);
+  });
+
+  // Re-dev 1, constat 2 : la recherche ignore la casse ; deux clés égales en minuscules sont refusées.
+  test.each([
+    ['le propriétaire', 'Exemple/depot: { ci: vps, id: mon-depot }', 'exemple/depot: { ci: gh }'],
+    ['le nom', 'exemple/Depot: { ci: gh }', 'exemple/depot: { ci: gh }'],
+  ])('refuse deux clés qui ne diffèrent que par la casse de %s', (_cas, une, autre) => {
+    expect(() => parseConfig(`github:\n  depots:\n    ${une}\n    ${autre}\n`)).toThrow(
+      /github\.depots/,
+    );
+  });
+
   test('une clé inconnue sous github reste refusée', () => {
     expect(() => parseConfig('github:\n  depot: {}\n')).toThrow('github.depot');
   });

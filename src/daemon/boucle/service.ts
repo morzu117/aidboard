@@ -2570,14 +2570,19 @@ export class ServiceBoucle {
     const lire = async <T>(fn: () => Promise<T>) => fn().catch(() => null);
     let nomErreur = 'github';
     try {
-      if (etat.phase === 'livraison_prete')
-        await this.appliquer(boucle, sujet, { type: 'merge_demarre' });
-      // D77.6-f : le mode est résolu une fois, au démarrage du merge, et gardé sur l'étape.
-      const demarre = boucle.etat.etapes.at(-1);
-      if (this.deps.modeCi && boucle.etat !== etat && demarre?.type === 'merge') {
-        demarre.modeCi = this.deps.modeCi(await depotGitHubLocal(depot));
-        this.sauver(boucle);
+      // D77.6-f, D77.6-l : le mode est résolu une fois, avant merge_demarre qui le porte.
+      let modeDemarre: ModeCi | undefined;
+      if (etat.phase === 'livraison_prete' && this.deps.modeCi) {
+        const depotGitHub = await depotGitHubLocal(depot);
+        // D77.6-m : identité du dépôt illisible, le merge ne démarre pas ; le tic suivant relit.
+        if (depotGitHub === 'erreur') return;
+        modeDemarre = this.deps.modeCi(depotGitHub);
       }
+      if (etat.phase === 'livraison_prete')
+        await this.appliquer(boucle, sujet, {
+          type: 'merge_demarre',
+          ...(modeDemarre && { modeCi: modeDemarre }),
+        });
       const avancer = async (sousEtat: NonNullable<Tentative['sousEtat']>) =>
         this.appliquer(boucle, sujet, { type: 'merge_avance', sousEtat });
       let etape = boucle.etat.etapes.at(-1)!;

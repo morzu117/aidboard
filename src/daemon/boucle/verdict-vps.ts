@@ -47,6 +47,12 @@ async function etape<T>(raison: string, lecture: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Le type exact d'un objet, lu avant toute lecture typée : `cat-file <type>` déréférence un tag. */
+async function exigerType(depot: string, oid: string, type: string, raison: string) {
+  const lu = await etape(raison, () => gitBoucle(depot, ['cat-file', '-t', oid]));
+  exiger(lu.trim() === type, raison);
+}
+
 async function formatSha1(depot: string): Promise<boolean> {
   return (await gitBoucle(depot, ['rev-parse', '--show-object-format'])).trim() === 'sha1';
 }
@@ -77,11 +83,15 @@ export async function lireVerdictVps(
         '--no-tags',
         '--no-write-fetch-head',
         '--no-recurse-submodules',
+        // Ni mapping de remote.origin.fetch, ni nettoyage : aucune ref locale touchée.
+        '--refmap=',
+        '--no-prune',
         'origin',
         commit,
       ]),
     );
 
+    await exigerType(depot, commit, 'commit', 'Commit de verdict illisible.');
     const objet = await etape('Commit de verdict illisible.', () =>
       gitBoucle(depot, ['cat-file', 'commit', commit]),
     );
@@ -89,12 +99,14 @@ export async function lireVerdictVps(
     exiger(!entetes.some((ligne) => ligne.startsWith('parent ')), 'Commit de verdict avec parent.');
     const arbre = /^tree ([0-9a-f]{40})$/.exec(entetes[0] ?? '')?.[1];
     exiger(arbre, 'Commit de verdict illisible.');
+    await exigerType(depot, arbre, 'tree', 'Arbre du verdict illisible.');
 
     const entrees = await etape('Arbre du verdict illisible.', () =>
       gitBoucle(depot, ['ls-tree', arbre]),
     );
     const blob = ARBRE_VERDICT.exec(entrees)?.[1];
     exiger(blob, 'Arbre du verdict non conforme.');
+    await exigerType(depot, blob, 'blob', 'Verdict illisible.');
 
     const taille = Number(
       (
@@ -122,6 +134,11 @@ export async function lireVerdictVps(
     exiger(verdict.tete === tete, 'Verdict publié pour une autre tête.');
     exiger(verdict.depot === id, 'Verdict d’un autre dépôt.');
     exiger(verdict.juge_par === JUGE_PAR, 'Verdict jugé par un autre que la CI locale.');
+    // La ref distante est relue : déplacée ou disparue depuis ls-remote, le verdict est illisible.
+    const relue = await etape('Référence de verdict distante illisible.', () =>
+      lireRefDistante(depot, `refs/aid-ci/${tete}`),
+    );
+    exiger(relue === commit, 'Référence de verdict déplacée pendant la lecture.');
 
     return {
       etat: 'lu',
@@ -170,9 +187,10 @@ const ADRESSES_GITHUB = [
 
 /**
  * Le dépôt GitHub `owner/repo` d'un worktree, lu sans `gh` dans `remote.origin.url` tel
- * qu'écrit, sans réécriture `insteadOf` (D77.6-e). `null` hors de github.com. Ne lève jamais.
+ * qu'écrit, sans réécriture `insteadOf` (D77.6-e). `null` hors de github.com ou sans URL,
+ * `'erreur'` si git n'a pas pu lire la config (D77.6-m). Ne lève jamais.
  */
-export async function depotGitHubLocal(depot: string): Promise<string | null> {
+export async function depotGitHubLocal(depot: string): Promise<string | null | 'erreur'> {
   try {
     const valeur = await gitBoucle(depot, [
       'config',
@@ -190,7 +208,8 @@ export async function depotGitHubLocal(depot: string): Promise<string | null> {
       }
     }
     return null;
-  } catch {
-    return null;
+  } catch (erreur) {
+    // `git config --get` sort en 1 quand la clé est absente : une lecture réussie, sans URL.
+    return (erreur as { code?: unknown }).code === 1 ? null : 'erreur';
   }
 }

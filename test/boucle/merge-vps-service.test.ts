@@ -20,7 +20,7 @@ import { MemoryService } from '../../src/daemon/memory/service.js';
 import { MemoryStore } from '../../src/daemon/memory/store.js';
 import { resolvePaths } from '../../src/daemon/paths.js';
 import { StructuralService } from '../../src/daemon/structural/service.js';
-import { seedTopic } from '../helpers/daemon.js';
+import { seedTopic, startTestDaemon } from '../helpers/daemon.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
 import {
   JOURNAL_SECRET,
@@ -29,6 +29,19 @@ import {
   verdictValide,
   type ConclusionVerdictTest,
 } from '../helpers/verdict-vps.js';
+
+// Re-dev 1 : les dépendances que main.ts passe au service sont relevées, le service reste le vrai.
+const depsConstruites = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock('../../src/daemon/boucle/service.js', async (importOriginal) => {
+  const module = await importOriginal<typeof import('../../src/daemon/boucle/service.js')>();
+  const ServiceBoucle = new Proxy(module.ServiceBoucle, {
+    construct(cible, args, nouvelle) {
+      depsConstruites.push(args[0] as Record<string, unknown>);
+      return Reflect.construct(cible, args, nouvelle) as object;
+    },
+  });
+  return { ...module, ServiceBoucle };
+});
 
 // La dépendance facultative fixée par le brief 77.6.1 (D77.6-g).
 type ModeCi = { ci: 'gh' } | { ci: 'vps'; id: string };
@@ -580,4 +593,161 @@ describe('reprise après un refus du verdict (§9, D77.6-i)', () => {
     // Le mode est résolu à chaque merge_demarre (D77.6-f).
     expect(modeCi).toHaveBeenCalledTimes(2);
   }, 60_000);
+});
+
+// Re-dev 1, constat 1 (D77.6-l) : le mode entre avec la tentative, en une seule écriture.
+describe('mode porté par merge_demarre (D77.6-l)', () => {
+  test('reprise depuis la première écriture de la tentative : le mode vps y est déjà', async () => {
+    const montage = await preparer({ verdict: 'success', rollup: [] });
+    type Sauver = (this: ServiceBoucle, boucle: { etat: EtatBoucle }) => void;
+    const prototype = ServiceBoucle.prototype as unknown as { sauver: Sauver };
+    const sauver = prototype.sauver;
+    let premiere: { etat: EtatBoucle } | undefined;
+    vi.spyOn(prototype, 'sauver').mockImplementation(function (this: ServiceBoucle, boucle) {
+      sauver.call(this, boucle);
+      if (!premiere && boucle.etat.etapes.at(-1)?.type === 'merge')
+        premiere = structuredClone(lireDerniere(montage.db, sujetId)!);
+    });
+    const premier = creerService(montage, modeVps());
+    await premier.tic();
+    await premier.fermer();
+    vi.mocked(prototype.sauver).mockRestore();
+
+    // Le daemon s'arrête juste après cette écriture : on la remet telle quelle.
+    expect(premiere?.etat).toMatchObject({ phase: 'merge_en_cours' });
+    expect(premiere!.etat.etapes.at(-1)).toMatchObject({
+      type: 'merge',
+      modeCi: { ci: 'vps', id },
+    });
+    enregistrer(montage.db, premiere as Parameters<typeof enregistrer>[1]);
+
+    const modeCi = modeGh();
+    const second = creerService(montage, modeCi);
+    await second.tic();
+
+    expect(modeCi).not.toHaveBeenCalled();
+    expect(conditionCi(second)).toMatchObject({
+      vraie: true,
+      valeur: { source: 'vps', lecture: 'lu' },
+    });
+  }, 60_000);
+});
+
+// Un git qui journalise les lectures de remote.origin.url et peut refuser la première.
+async function gitJournalise(montage: Montage, refuserPremiere: boolean) {
+  const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = join(montage.dossier, 'bin-git-url');
+  const journal = join(montage.dossier, 'git-url.log');
+  const drapeau = join(montage.dossier, 'refuser-url');
+  await mkdir(bin);
+  await writeFile(journal, '');
+  if (refuserPremiere) await writeFile(drapeau, '');
+  await writeFile(
+    join(bin, 'git'),
+    `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = remote.origin.url ]; then
+    if [ -e '${drapeau}' ]; then
+      rm -f '${drapeau}'
+      echo refus >> '${journal}'
+      echo "error: could not lock config file" >&2
+      exit 255
+    fi
+    echo lecture >> '${journal}'
+    break
+  fi
+done
+exec '${vrai}' "$@"
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+  return async () => (await readFile(journal, 'utf8')).split('\n').filter(Boolean);
+}
+
+// Re-dev 1, constat 3 (D77.6-m) : une identité illisible ne fige pas le mode en gh.
+describe('identité du dépôt illisible au démarrage du merge (D77.6-m)', () => {
+  test('le merge ne démarre pas à ce tic, puis démarre en vps au suivant', async () => {
+    const montage = await preparer({ verdict: 'success', rollup: [] });
+    const journal = await gitJournalise(montage, true);
+    // Comme main.ts : vps pour le dépôt configuré, gh sinon.
+    const modeCi = vi.fn<(depotGitHub: string | null) => ModeCi>((depotGitHub) =>
+      depotGitHub === repo ? { ci: 'vps', id } : { ci: 'gh' },
+    );
+    const service = creerService(montage, modeCi);
+
+    await service.tic();
+
+    expect(await journal()).toEqual(['refus']);
+    expect(modeCi).not.toHaveBeenCalled();
+    const apres = lireDerniere(montage.db, sujetId)!.etat;
+    expect(apres.phase).toBe('livraison_prete');
+    expect(apres.etapes.filter(({ type }) => type === 'merge')).toEqual([]);
+
+    await service.tic();
+
+    expect(modeCi).toHaveBeenCalledWith(repo);
+    expect(lireDerniere(montage.db, sujetId)!.etat.etapes.at(-1)).toMatchObject({
+      type: 'merge',
+      tentative: 1,
+      modeCi: { ci: 'vps', id },
+    });
+    expect(conditionCi(service)).toMatchObject({
+      vraie: true,
+      valeur: { source: 'vps', lecture: 'lu' },
+    });
+  }, 60_000);
+});
+
+// Re-dev 1, constats 10 et 2 : ce que main.ts injecte, selon github.depots.
+async function modeCiDuDaemon(depots: Record<string, { ci: 'gh' | 'vps'; id?: string }>) {
+  const avant = depsConstruites.length;
+  const { d } = await startTestDaemon(undefined, {
+    config: { github: { bin: '', depots } },
+  });
+  await d.stop();
+  const deps = depsConstruites.slice(avant);
+  expect(deps).toHaveLength(1);
+  return deps[0]!.modeCi as ((depotGitHub: string | null) => ModeCi) | undefined;
+}
+
+describe('main.ts : modeCi injecté seulement si un dépôt est en vps', () => {
+  test.each([
+    ['aucun dépôt', {}],
+    ['des dépôts en gh seulement', { [repo]: { ci: 'gh' as const } }],
+  ])(
+    '%s : aucun appel git de plus au démarrage du merge',
+    async (_cas, depots) => {
+      const modeCi = await modeCiDuDaemon(depots);
+      expect(modeCi).toBeUndefined();
+
+      const temoin = await preparer({ verdict: 'success', rollup: rollupVert });
+      const journalTemoin = await gitJournalise(temoin, false);
+      await creerService(temoin).tic();
+      const lecturesTemoin = await journalTemoin();
+      vi.unstubAllEnvs();
+
+      const montage = await preparer({ verdict: 'success', rollup: rollupVert });
+      const journal = await gitJournalise(montage, false);
+      const service = creerService(montage, modeCi);
+      await service.tic();
+
+      expect(await journal()).toEqual(lecturesTemoin);
+      expect(conditionCi(service).valeur).not.toHaveProperty('source');
+    },
+    60_000,
+  );
+
+  test('un dépôt en vps : la recherche ignore la casse, propriétaire comme nom', async () => {
+    const modeCi = await modeCiDuDaemon({
+      'Exemple/Depot': { ci: 'vps', id },
+      'exemple/autre': { ci: 'gh' },
+    });
+    expect(modeCi).toBeTypeOf('function');
+    for (const depot of ['Exemple/Depot', 'exemple/depot', 'EXEMPLE/depot', 'exemple/DEPOT'])
+      expect(modeCi!(depot), depot).toEqual({ ci: 'vps', id });
+    expect(modeCi!('Exemple/Autre')).toEqual({ ci: 'gh' });
+    expect(modeCi!('exemple/inconnu')).toEqual({ ci: 'gh' });
+    expect(modeCi!(null)).toEqual({ ci: 'gh' });
+  }, 30_000);
 });
