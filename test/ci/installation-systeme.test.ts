@@ -256,6 +256,17 @@ it('accorde aussi start et stop sur le motif des dépôts inscrits de DM157, bor
   ).toBe(false);
 });
 
+it('écrit la règle polkit dans le JavaScript que polkitd compile (ES5, Duktape)', async () => {
+  // polkitd rejette tout le fichier s'il ne compile pas, et Node accepte plus que lui :
+  // le 18 décembre, une virgule finale a bloqué tous les jobs, aidboard compris.
+  const texte = (await lire('ci/polkit/50-aid-ci.rules'))
+    .replace(/\/(?:\\.|[^/\\\n])+\/[a-z]*/g, '/re/')
+    .replace(/'(?:\\.|[^'\\\n])*'/g, "'s'");
+  expect(texte).not.toMatch(/,\s*[)\]}]/);
+  expect(texte).not.toMatch(/=>|`|\.\.\./);
+  expect(texte).not.toMatch(/\b(?:let|const|class)\b/);
+});
+
 it('décrit l’installation, les gestes 4 bis et l’ordre DM129 puis la mise à jour DM131', async () => {
   const guide = await lire('docs/ci-locale.md');
   const titres = guide.match(/^#{1,6}\s+.+$/gm)?.join('\n') ?? '';

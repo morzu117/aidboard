@@ -9,7 +9,7 @@ polkit.addRule(function (action, sujet) {
     (/^aid-ci-job@[0-9a-f]{40}-[a-z0-9-]+\.service$/.test(unite) ||
       (unite.length <= 166 &&
         /^aid-ci-job@[a-z0-9]+(-[a-z0-9]+)*-[0-9a-f]{40}-[0-9a-f]{40}-[a-z0-9]+(-[a-z0-9]+)*\.service$/.test(
-          unite,
+          unite
         ))) &&
     (verbe === 'start' || verbe === 'stop')
   ) {
