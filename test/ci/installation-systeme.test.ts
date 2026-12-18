@@ -552,3 +552,22 @@ it('ne surestime pas les garanties de l’unité pause', async () => {
   expect(guide).toMatch(/`pause.pid` appartient à `aid-ci`, qui peut le remplacer à tout moment/);
   expect(commentaires).toMatch(/Règle d'exploitation, et non garantie/);
 });
+
+// Review Codex 3, constat 3 : l'échec de dépendance systemd (aucun message du lanceur) se distingue
+// de l'échec de la garde du lanceur (panne de l'hôte, avec message).
+it('distingue l’échec de dépendance systemd de l’échec de la garde du lanceur', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const job = await lireSections('ci/systemd/aid-ci-job@.service');
+  // Les lignes de commentaire, jointes sans leur « # ».
+  const commentairesJob = job.commentaires.replace(/\s*#\s*/g, ' ');
+  for (const texte of [guide, commentairesJob]) {
+    expect(texte).not.toMatch(/jamais dans un job|chaque job finit en panne de l'hôte/);
+    expect(texte).toMatch(
+      /Requires=`? et `?After=`? empêchent le démarrage d[eu]s? jobs?\s*:\s*échec de dépendance systemd, le lanceur ne tourne pas et n'écrit aucun\s+message/,
+    );
+    expect(texte).toMatch(/c'est la garde\s+du lanceur qui échoue\s*:[^.]*panne de l'hôte/);
+  }
+  expect(guide).toMatch(
+    /garde du lanceur qui échoue : le job finit en panne de l'hôte, avec « Processus pause de Podman absent, hors de son unité, ou \/tmp perdu »/,
+  );
+});
