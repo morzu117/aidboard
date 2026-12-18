@@ -1,5 +1,9 @@
 [Unit]
 Description=Job de CI locale (%i)
+# 77.4.5 : le processus pause de Podman naît dans son unité, jamais dans un job. Requires=
+# propage au job l'arrêt et le redémarrage de l'unité pause.
+Requires=aid-ci-podman-pause.service
+After=aid-ci-podman-pause.service
 
 [Service]
 Type=exec

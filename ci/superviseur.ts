@@ -291,6 +291,11 @@ async function executerUnite(
       raison: 'Arrêt de l’unité en échec',
     };
   }
+  if (arretEnEchec && demarrageDemande && !demarre) {
+    // D77.4-ah : un start refusé, sans invocation, garde sa raison. L'arrêt qui le suit et
+    // échoue ne la masque plus ; jugerJob lève toujours, avec cette raison.
+    bilan = { conclusion: 'action_required', raison: 'Échec pendant démarrage de l’unité' };
+  }
   return {
     bilan,
     invocation,
