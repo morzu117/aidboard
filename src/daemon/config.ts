@@ -40,10 +40,20 @@ export interface AidConfig {
   structural: StructuralConfig;
   mesh: MeshConfig;
   meshes: Record<string, ConfigMeshNomme>;
-  github: { bin: string };
+  github: { bin: string; depots: Record<string, ModeDepotCi> };
   agents: AgentsConfig;
   artefacts: ArtefactsConfig;
   modeHost: ModeHostConfig;
+}
+
+/**
+ * 77.6.1 (D77.6-e) : la source de la condition `ci` d'un dépôt GitHub `owner/repo`.
+ * `gh` lit le rollup des checks ; `vps` lit le verdict publié dans `refs/aid-ci/<tête>`,
+ * sous l'`id` du dépôt inscrit au VPS. Absent : `gh`.
+ */
+export interface ModeDepotCi {
+  ci: 'gh' | 'vps';
+  id?: string;
 }
 
 /** Bascule progressive D63 : `stream` passe `claude`/`codex` par pilote structuré plutôt que PTY. */
@@ -128,7 +138,7 @@ export const DEFAULT_TAILSCALE_BIN =
 export const DEFAULT_CONFIG: AidConfig = {
   avatars: {},
   meshes: {},
-  github: { bin: '' },
+  github: { bin: '', depots: {} },
   agents: { transport: 'stream', isolation: 'off' },
   host: '127.0.0.1',
   port: 4870,
@@ -180,6 +190,38 @@ function rejectUnknown(raw: Raw, known: string[], where: string): void {
     if (!known.includes(key))
       throw new ConfigError(`clé inconnue dans config.yaml : ${where}${key}`);
   }
+}
+
+// Même règle que `depotValide` (boucle/mergeur.ts) et que `ID_DEPOT_RE` (ci/configuration.ts).
+const DEPOT_GITHUB_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const ID_DEPOT_CI_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const LONGUEUR_MAX_ID_DEPOT_CI = 32;
+
+function lireDepotsCi(raw: unknown): Record<string, ModeDepotCi> {
+  if (!isRecord(raw)) throw new ConfigError('config.yaml : github.depots doit être un objet');
+  const depots: Record<string, ModeDepotCi> = {};
+  for (const [cle, entree] of Object.entries(raw)) {
+    const nom = `github.depots.${cle}`;
+    if (!DEPOT_GITHUB_RE.test(cle))
+      throw new ConfigError(`config.yaml : github.depots : dépôt invalide (owner/repo) : ${cle}`);
+    if (!isRecord(entree)) throw new ConfigError(`config.yaml : ${nom} doit être un objet`);
+    rejectUnknown(entree, ['ci', 'id'], `${nom}.`);
+    const { ci, id } = entree;
+    if (ci !== 'gh' && ci !== 'vps')
+      throw new ConfigError(`config.yaml : ${nom}.ci vaut 'gh' ou 'vps'`);
+    if (
+      (ci === 'vps' || id !== undefined) &&
+      (typeof id !== 'string' || id.length > LONGUEUR_MAX_ID_DEPOT_CI || !ID_DEPOT_CI_RE.test(id))
+    )
+      throw new ConfigError(
+        `config.yaml : ${nom}.id est l'identifiant du dépôt inscrit au VPS (a-z, 0-9, tirets, 32 caractères au plus)`,
+      );
+    // D77.6-h : aidboard est jugé par les check runs, sans refs/aid-ci/ ; en vps il attendrait sans fin.
+    if (ci === 'vps' && cle.split('/')[1]!.toLowerCase() === 'aidboard')
+      throw new ConfigError(`config.yaml : ${nom} : aidboard reste en mode gh`);
+    depots[cle] = id === undefined ? { ci } : { ci, id: id as string };
+  }
+  return depots;
 }
 
 function positiveInt(v: unknown, name: string, max = Number.MAX_SAFE_INTEGER): number {
@@ -258,8 +300,9 @@ export function parseConfig(text: string, avertir?: (message: string) => void): 
   lireMeshes(doc, cfg);
   if (doc.github !== undefined) {
     if (!isRecord(doc.github)) throw new ConfigError('config.yaml : github doit être un objet');
-    rejectUnknown(doc.github, ['bin'], 'github.');
+    rejectUnknown(doc.github, ['bin', 'depots'], 'github.');
     if (doc.github.bin !== undefined) cfg.github.bin = strOrEmpty(doc.github.bin, 'github.bin');
+    if (doc.github.depots !== undefined) cfg.github.depots = lireDepotsCi(doc.github.depots);
   }
   if (Object.hasOwn(doc, 'swairm')) avertir?.('Section swairm ignorée dans config.yaml');
   if (doc.agents !== undefined) parseAgents(doc.agents, cfg.agents);
@@ -763,6 +806,10 @@ const DEFAULT_FILE = `# Configuration d'A-I-D. Tout est facultatif : ce sont les
 #     bin: /Applications/Tailscale.app/Contents/MacOS/Tailscale   # tailscale sous Linux
 # github:
 #   bin: ""                # vide = gh dans le PATH ; sinon chemin du binaire GitHub CLI
+#   depots: {}             # mode de lecture de la condition ci, par dépôt ; absent = gh
+#     # owner/repo: { ci: vps, id: mon-depot }   # id = le dépôt inscrit au VPS
+#     # Choix de lecture local à cette machine, pas une politique du dépôt : deux machines
+#     # peuvent diverger sans danger, c'est le VPS qui décide du merge. aidboard reste en gh.
 # agents:
 #   transport: stream      # stream = claude/codex par pilote structuré (D63, défaut) ; pty = terminal
 #   isolation: off         # off = désactivée (défaut) ; bwrap = isolation bubblewrap sous Linux

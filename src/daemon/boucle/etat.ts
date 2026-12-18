@@ -85,6 +85,9 @@ export interface HandoffEtape {
   };
 }
 
+/** La source de la condition `ci` d'un dépôt (D77.6-e) : le rollup de gh ou le verdict du VPS. */
+export type ModeCi = { ci: 'gh' } | { ci: 'vps'; id: string };
+
 export interface Tentative {
   type: Etape | 'triage' | 'merge';
   sousEtat?: SousEtatMerge;
@@ -119,6 +122,8 @@ export interface Tentative {
   derniereCi?: number;
   erreurMerge?: string;
   tentativeMerge?: boolean;
+  /** 77.6.1 (D77.6-f) : source de la condition `ci`, figée à `merge_demarre`. Absente : `gh`. */
+  modeCi?: ModeCi;
   categories?: string[];
   route?: 'dev' | 'humain' | 'livraison';
   mesures?: MesuresEtape;

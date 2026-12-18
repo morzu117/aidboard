@@ -65,6 +65,7 @@ import {
   type ConditionRefusee,
   type EtatBoucle,
   type EvenementBoucle,
+  type ModeCi,
   type Tentative,
   type TraceLivraison,
 } from './etat.js';
@@ -98,6 +99,7 @@ import {
   type ChronologieBoucle,
   type MesuresEtape,
 } from './mesures.js';
+import { depotGitHubLocal, empreinteDeclarationMain, lireVerdictVps } from './verdict-vps.js';
 
 type DependancesConducteur = Parameters<typeof executer>[2];
 type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
@@ -345,6 +347,8 @@ export class ServiceBoucle {
         sujetId: string,
         agentId: string,
       ) => Parameters<typeof lancerGate>[0]['isolation'];
+      /** 77.6.1 (D77.6-g) : source de la condition `ci` d'un dépôt GitHub. Absente : `gh`. */
+      modeCi?: (depotGitHub: string | null) => ModeCi;
     },
   ) {
     this.maintenant = deps.maintenant ?? Date.now;
@@ -2568,6 +2572,12 @@ export class ServiceBoucle {
     try {
       if (etat.phase === 'livraison_prete')
         await this.appliquer(boucle, sujet, { type: 'merge_demarre' });
+      // D77.6-f : le mode est résolu une fois, au démarrage du merge, et gardé sur l'étape.
+      const demarre = boucle.etat.etapes.at(-1);
+      if (this.deps.modeCi && boucle.etat !== etat && demarre?.type === 'merge') {
+        demarre.modeCi = this.deps.modeCi(await depotGitHubLocal(depot));
+        this.sauver(boucle);
+      }
       const avancer = async (sousEtat: NonNullable<Tentative['sousEtat']>) =>
         this.appliquer(boucle, sujet, { type: 'merge_avance', sousEtat });
       let etape = boucle.etat.etapes.at(-1)!;
@@ -2676,6 +2686,10 @@ export class ServiceBoucle {
       if (etape.derniereCi !== undefined && maintenant - etape.derniereCi < 60_000) return;
       etape.derniereCi = maintenant;
       this.sauver(boucle);
+      // D77.6-g, D77.6-i : en mode vps, le verdict est relu à chaque relecture, jamais gardé.
+      const modeCi = etape.modeCi;
+      const lectureVerdict =
+        modeCi?.ci === 'vps' ? lireVerdictVps(depot, tete, { id: modeCi.id }) : null;
       const [vue, distante, shaBase, locale, statut, diff, rapport, controles] = await Promise.all([
         lire(() => lirePrMerge(depot, pr)),
         lire(() => lireRefDistante(depot, `refs/heads/${branch}`)),
@@ -2795,6 +2809,15 @@ export class ServiceBoucle {
         protection: protection && { strict: protection.strict },
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
       };
+      if (lectureVerdict) {
+        const lecture = await lectureVerdict;
+        faits.ci = {
+          source: 'vps',
+          lecture: lecture.etat,
+          verdict: lecture.etat === 'lu' ? lecture.verdict : null,
+          empreinteMain: shaValide(shaBase) ? await empreinteDeclarationMain(depot, shaBase) : null,
+        };
+      }
       const conditions = conditionsMerge(faits, reglages.checksAttendus);
       etape.conditionsMerge = conditions;
       this.sauver(boucle);

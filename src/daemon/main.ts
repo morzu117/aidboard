@@ -375,6 +375,15 @@ export async function startDaemon(
       db: opened,
       memory,
       hotesPrives: config.hotesPrives,
+      // 77.6.1 (D77.6-e) : un dépôt absent de github.depots reste en gh.
+      modeCi: (depotGitHub) => {
+        const depots = config.github.depots;
+        const entree =
+          depotGitHub !== null && Object.hasOwn(depots, depotGitHub)
+            ? depots[depotGitHub]
+            : undefined;
+        return entree?.ci === 'vps' && entree.id ? { ci: 'vps', id: entree.id } : { ci: 'gh' };
+      },
       planifierMemoireEnAttente: () => {
         try {
           planifierMaintenance(true);
