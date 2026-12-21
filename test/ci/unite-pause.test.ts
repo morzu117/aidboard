@@ -49,6 +49,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // qui note ses arguments et rend EPERM ; aucun signal réel ne part vers un processus hors fixture.
 // /proc reste le vrai /proc. AID_CI_UID et AID_CI_CATATONIT viennent de l'environnement, comme du
 // drop-in de l'hôte.
+// D77.4-aq (re-dev 4, revues de cell-gestion et du lab) : pause.pid s'ouvre sous l'uid et le gid
+// d'aid-ci, sans groupes supplémentaires, par setpriv. AID_CI_GID vient lui aussi du drop-in.
+// Chaque setpriv du script extrait est remplacé, comme pkill et pgrep, par le chemin absolu cité
+// d'un faux : le test n'est pas root et ne peut pas changer d'uid. Le faux exige --reuid et
+// --regid égaux à l'uid et au gid attendus et --clear-groups, note ses arguments, puis exécute la
+// suite de la commande en exportant SOUS_SETPRIV=1 ; avec SETPRIV_ECHEC, il échoue sans rien
+// exécuter. Un faux python3 note tout appel fait hors de setpriv. Le piège couvre aussi setpriv.
 
 const unite = 'ci/systemd/aid-ci-podman-pause.service';
 const linux = process.platform === 'linux';
@@ -114,6 +121,8 @@ describe.skipIf(!linux)(
     const citer = (texte: string) => `'${texte.replaceAll("'", "'\\''")}'`;
     // Une commande pkill ou pgrep : en tête de commande, avant une espace.
     const appelsSignal = /(?<=^|[\s;|&(!])(pkill|pgrep)(?=\s)/g;
+    // D77.4-aq : un setpriv en tête de commande, nommé seul ou par /usr/bin.
+    const appelsSetpriv = /(?<=^|[\s;|&(!])(?:\/usr\/bin\/)?setpriv(?=\s)/g;
 
     function adapter(texte: string): string {
       let adapte = texte
@@ -138,6 +147,18 @@ describe.skipIf(!linux)(
       let horsFaux = adapte;
       for (const cite of fauxCites) horsFaux = horsFaux.replaceAll(cite, '');
       expect(horsFaux, 'aucun pkill ni pgrep hors des faux').not.toMatch(/\bp(?:kill|grep)\b/);
+      // D77.4-aq : chaque setpriv en tête de commande devient le chemin absolu, cité, de son faux.
+      const mentionsSetpriv = adapte.match(/\bsetpriv\b/g)?.length ?? 0;
+      let setprivSubstitues = 0;
+      adapte = adapte.replace(appelsSetpriv, () => {
+        setprivSubstitues += 1;
+        return citer(join(racine, 'faux-bin', 'setpriv'));
+      });
+      expect(setprivSubstitues, 'chaque setpriv en tête de commande').toBe(mentionsSetpriv);
+      expect(
+        adapte.replaceAll(citer(join(racine, 'faux-bin', 'setpriv')), ''),
+        'aucun setpriv hors du faux',
+      ).not.toMatch(/\bsetpriv\b/);
       return adapte;
     }
 
@@ -145,6 +166,10 @@ describe.skipIf(!linux)(
     const environnementDe = (env: Record<string, string> = {}) => ({
       PATH: `${piege}:${join(racine, 'faux-bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
       AID_CI_UID: String(uid),
+      // D77.4-aq : le gid d'aid-ci, du drop-in de l'hôte ; celui que le faux setpriv attend.
+      AID_CI_GID: String(gid),
+      ATTENDU_UID: String(uid),
+      ATTENDU_GID: String(gid),
       AID_CI_CATATONIT: catatonit,
       FIXTURE: racine,
       ...env,
@@ -300,6 +325,52 @@ exec ${vraiTimeout.stdout.trim()} "$@"
 `,
       );
       chmodSync(join(racine, 'faux-bin', 'timeout'), 0o755);
+      // D77.4-aq : faux setpriv. Il ne change pas d'uid (le test n'est pas root), mais refuse
+      // toute délégation autre que --reuid=<uid> --regid=<gid> --clear-groups.
+      writeFileSync(
+        join(racine, 'faux-bin', 'setpriv'),
+        `#!/bin/bash
+set -u
+printf '%s\\n' "$*" >>"$FIXTURE/setpriv-appels"
+reuid=
+regid=
+vider=0
+while (( $# )); do
+    case $1 in
+        --reuid=*) reuid=\${1#*=}; shift ;;
+        --regid=*) regid=\${1#*=}; shift ;;
+        --reuid) (( $# >= 2 )) || exit 2; reuid=$2; shift 2 ;;
+        --regid) (( $# >= 2 )) || exit 2; regid=$2; shift 2 ;;
+        --clear-groups) vider=1; shift ;;
+        --) shift; break ;;
+        -*) exit 2 ;;
+        *) break ;;
+    esac
+done
+(( $# )) || exit 2
+if [[ $reuid != "$ATTENDU_UID" || $regid != "$ATTENDU_GID" || $vider != 1 ]]; then
+    echo "setpriv : délégation inattendue" >&2
+    exit 3
+fi
+if [[ -n \${SETPRIV_ECHEC:-} ]]; then
+    echo "setpriv : échec simulé" >&2
+    exit 1
+fi
+export SOUS_SETPRIV=1
+exec "$@"
+`,
+      );
+      chmodSync(join(racine, 'faux-bin', 'setpriv'), 0o755);
+      // D77.4-aq : faux python3, qui note tout appel fait hors de setpriv puis exécute le vrai.
+      const vraiPython = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf8' });
+      writeFileSync(
+        join(racine, 'faux-bin', 'python3'),
+        `#!/bin/bash
+if [[ \${SOUS_SETPRIV:-} != 1 ]]; then printf '%s\\n' "$*" >>"$FIXTURE/python3-hors-setpriv"; fi
+exec ${vraiPython.stdout.trim()} "$@"
+`,
+      );
+      chmodSync(join(racine, 'faux-bin', 'python3'), 0o755);
     }
 
     beforeEach(() => {
@@ -309,7 +380,7 @@ exec ${vraiTimeout.stdout.trim()} "$@"
       // rester un élément valide du PATH quelle que soit la racine.
       piege = realpathSync(mkdtempSync(join(tmpdir(), 'aid-unite-pause-piege-')));
       expect(piege).not.toContain(':');
-      for (const nom of ['pkill', 'pgrep']) {
+      for (const nom of ['pkill', 'pgrep', 'setpriv']) {
         writeFileSync(
           join(piege, nom),
           `#!/bin/sh
@@ -335,7 +406,7 @@ exit 97
       const traces = join(piege, 'traces');
       const appelsPiege = existsSync(traces) ? readFileSync(traces, 'utf8') : '';
       rmSync(piege, { recursive: true, force: true });
-      expect(appelsPiege, 'pkill ou pgrep résolu par le PATH').toBe('');
+      expect(appelsPiege, 'pkill, pgrep ou setpriv résolu par le PATH').toBe('');
     });
 
     // Le démarrage nominal : ExecStartPre dans l'ordre, puis le processus pause né après le
@@ -694,6 +765,75 @@ exit 97
         .filter(({ script, argv }) => /\bp?kill\b/.test(script ?? argv!.join(' ')));
       expect(tueurs.length).toBeGreaterThanOrEqual(2);
       for (const { prefixe } of tueurs) expect(prefixe).toBe('');
+    });
+
+    // D77.4-aq (re-dev 4, revues de cell-gestion et du lab) : root n'ouvre plus rien sous
+    // /run/user/<uid>/libpod, dossier contrôlé par aid-ci. L'ouverture de pause.pid passe par
+    // setpriv, sous l'uid et le gid d'aid-ci, sans groupes ; /proc et l'identité restent à root.
+    const delegations = () =>
+      existsSync(join(racine, 'setpriv-appels'))
+        ? readFileSync(join(racine, 'setpriv-appels'), 'utf8').split('\n').filter(Boolean)
+        : [];
+
+    it('ouvre pause.pid sous l’uid et le gid d’aid-ci, sans groupes, par setpriv, et rien d’autre (D77.4-aq)', () => {
+      demarrer();
+      const pause = fausPause();
+      writeFileSync(fichierPid(), `${pause.pid}\n`);
+
+      const execution = verifier();
+
+      expect(execution.status, execution.stderr).toBe(0);
+      expect(readFileSync(enregistrement(), 'utf8')).toBe(`${pause.pid} ${debut(pause.pid!)}\n`);
+      // Une seule délégation pour un essai réussi : la lecture de pause.pid, et elle seule.
+      const appels = delegations();
+      expect(appels).toHaveLength(1);
+      const [appel] = appels;
+      expect(appel).toMatch(new RegExp(`(?:^|\\s)--reuid[= ]${uid}(?:\\s|$)`));
+      expect(appel).toMatch(new RegExp(`(?:^|\\s)--regid[= ]${gid}(?:\\s|$)`));
+      expect(appel).toMatch(/(?:^|\s)--clear-groups(?:\s|$)/);
+      expect(appel).toContain('python3 -I -c');
+      expect(appel).toContain('os.O_NOFOLLOW');
+      expect(appel).toContain(fichierPid());
+      expect(appel).not.toContain('/proc/');
+      // Aucun python3 hors de setpriv : l'ouverture n'a pas lieu en root.
+      expect(existsSync(join(racine, 'python3-hors-setpriv'))).toBe(false);
+    });
+
+    it('échoue fermé quand la délégation à aid-ci échoue (D77.4-aq)', () => {
+      demarrer();
+      const pause = fausPause();
+      writeFileSync(fichierPid(), `${pause.pid}\n`);
+
+      const debutEssai = Date.now();
+      const execution = verifier({ SETPRIV_ECHEC: '1' });
+
+      expect(execution.error).toBeUndefined();
+      expect(execution.status).not.toBe(0);
+      expect(existsSync(enregistrement())).toBe(false);
+      expect(delegations().length).toBeGreaterThanOrEqual(1);
+      // Le repli n'est jamais une lecture en root.
+      expect(existsSync(join(racine, 'python3-hors-setpriv'))).toBe(false);
+      expect(Date.now() - debutEssai).toBeLessThan(15_000);
+      // La même pause, déléguée normalement, est enregistrée.
+      expect(verifier().status).toBe(0);
+    });
+
+    it.each([
+      ['absent', ''],
+      ['non numérique', 'aid-ci'],
+      ['nul', '0'],
+      ['négatif', '-1'],
+      ['suivi d’une espace', `${gid} `],
+    ])('échoue fermé avec un AID_CI_GID %s (D77.4-aq)', (_cas, valeur) => {
+      demarrer();
+      const pause = fausPause();
+      writeFileSync(fichierPid(), `${pause.pid}\n`);
+
+      const execution = verifier({ AID_CI_GID: valeur });
+
+      expect(execution.status).not.toBe(0);
+      expect(existsSync(enregistrement())).toBe(false);
+      expect(existsSync(join(racine, 'python3-hors-setpriv'))).toBe(false);
     });
   },
 );

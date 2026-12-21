@@ -229,7 +229,44 @@ esac`,
       ecrire(`usr/bin/${nom}`, '');
       chmodSync(chemin(`usr/bin/${nom}`), 0o4755);
     }
-    commande('id', '[[ $* == "-u aid-ci" ]]; echo 1234');
+    // D77.4-aq : le gid d'aid-ci, distinct de son uid, résolu par `id -g aid-ci` (choix du
+    // testeur) ; ID_GID le remplace pour les cas de refus.
+    commande(
+      'id',
+      `case "$*" in
+    '-u aid-ci') echo 1234 ;;
+    '-g aid-ci') echo "\${ID_GID-2345}" ;;
+    *) exit 1 ;;
+esac`,
+    );
+    // D77.4-aq : faux setpriv. Le test n'est pas root : il note ses arguments, exige
+    // --reuid=1234 --regid=2345 --clear-groups, puis exécute la suite (SOUS_SETPRIV=1). Avec
+    // SETPRIV=échec, la délégation échoue sans rien exécuter. Sous root, le PATH est fixé et le
+    // vrai setpriv est appelé : l'injection est ce PATH de test, comme pour id ou systemctl.
+    commande(
+      'setpriv',
+      `printf '%s\\n' "$*" >>"$AID_CI_DEPLOIE_RACINE/trace-setpriv"
+reuid=
+regid=
+vider=0
+while (( $# )); do
+    case $1 in
+        --reuid=*) reuid=\${1#*=}; shift ;;
+        --regid=*) regid=\${1#*=}; shift ;;
+        --reuid) (( $# >= 2 )) || exit 2; reuid=$2; shift 2 ;;
+        --regid) (( $# >= 2 )) || exit 2; regid=$2; shift 2 ;;
+        --clear-groups) vider=1; shift ;;
+        --) shift; break ;;
+        -*) exit 2 ;;
+        *) break ;;
+    esac
+done
+(( $# )) || exit 2
+[[ $reuid == 1234 && $regid == 2345 && $vider == 1 ]] || exit 3
+if [[ \${SETPRIV:-ok} != ok ]]; then exit 1; fi
+export SOUS_SETPRIV=1
+exec "$@"`,
+    );
     commande(
       'getent',
       "echo 'aid-ci-statut:x:1235:1235::/var/lib/aid-ci-statut:/usr/sbin/nologin'",
@@ -546,12 +583,16 @@ esac`,
     '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\n' +
     'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
     'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n';
+  // D77.4-ao (re-dev 4) : Wants= et After=user@<uid>.service à la suite des lignes [Unit]
+  // existantes. D77.4-aq : Environment=AID_CI_GID=<gid> après AID_CI_UID (choix du testeur).
   const hotePause =
     '[Unit]\nAfter=user-runtime-dir@1234.service\nRequires=user-runtime-dir@1234.service\n' +
+    'Wants=user@1234.service\nAfter=user@1234.service\n' +
     '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\n' +
     'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
     'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n' +
     'Environment=XDG_RUNTIME_DIR=/run/user/1234\nEnvironment=AID_CI_UID=1234\n' +
+    'Environment=AID_CI_GID=2345\n' +
     // Review Codex (D77.4-am) : le catatonit résolu au déploiement.
     'Environment=AID_CI_CATATONIT=/usr/bin/catatonit\n';
   const redemarragePause = 'systemctl restart aid-ci-podman-pause.service';
@@ -785,6 +826,13 @@ esac`,
       'pause.pid au-delà de 32 octets',
       {},
       () => ecrire(pidPause, `4242\n${' '.repeat(40)}`),
+      'annulé:sonde',
+    ],
+    // D77.4-aq : la lecture de pause.pid déléguée à aid-ci échoue fermée.
+    [
+      'délégation de la lecture de pause.pid à aid-ci en échec',
+      { SETPRIV: 'échec' },
+      () => {},
       'annulé:sonde',
     ],
   ] as const)(
@@ -1158,4 +1206,120 @@ exec ${vraiTimeout.stdout.trim()} "$@"`,
       expect(lire(`${etat}/historique`)).toBe(refus.stdout);
     },
   );
+
+  // ------------------------------------------------------------------------------------------
+  // 77.4.5, re-dev 4 (21/12) : revues de cell-gestion (DM 127717) et du lab (127721, 127726).
+
+  const sectionUnit = (texte: string) => {
+    const lignes = texte.split('\n');
+    const debutUnit = lignes.indexOf('[Unit]');
+    const debutService = lignes.indexOf('[Service]');
+    expect(debutUnit).toBe(0);
+    expect(debutService).toBeGreaterThan(debutUnit);
+    return lignes.slice(debutUnit + 1, debutService);
+  };
+
+  // D77.4-ao, point 5 : le scope podman-pause-*.scope est créé par le gestionnaire utilisateur
+  // d'aid-ci à chaque boot. Wants= et non Requires=.
+  it('fait attendre à la pause le gestionnaire utilisateur d’aid-ci : Wants= et After=user@, sans Requires= (D77.4-ao)', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const unit = sectionUnit(lire(`${dropInsPause}/60-hote.conf`));
+    expect(unit).toEqual([
+      'After=user-runtime-dir@1234.service',
+      'Requires=user-runtime-dir@1234.service',
+      'Wants=user@1234.service',
+      'After=user@1234.service',
+    ]);
+    expect(lire(`${dropInsPause}/60-hote.conf`)).not.toMatch(/^Requires=.*\buser@/m);
+  });
+
+  // D77.4-aq : le gid d'aid-ci, pour la délégation de la lecture de pause.pid.
+  it('écrit le gid d’aid-ci dans le drop-in de la pause (D77.4-aq)', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(
+      lire(`${dropInsPause}/60-hote.conf`)
+        .split('\n')
+        .filter((ligne) => /^Environment=AID_CI_GID=/.test(ligne)),
+    ).toEqual(['Environment=AID_CI_GID=2345']);
+    // Le drop-in du job n'en a pas besoin.
+    expect(lire(`${dropIns}/60-hote.conf`)).not.toMatch(/AID_CI_GID/);
+  });
+
+  it.each([
+    ['nul', '0'],
+    ['vide', ''],
+    ['non numérique', 'aid-ci'],
+    ['à deux valeurs', '2345 2346'],
+  ])('annule sans rien basculer quand le gid d’aid-ci est %s (D77.4-aq)', (_cas, valeur) => {
+    const avant = instantane();
+
+    const execution = passage({ ID_GID: valeur });
+
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:inventaire-de-l-hôte');
+    expect(instantane()).toEqual(avant);
+    expect(lire('trace')).not.toMatch(/^systemctl (?:stop|restart|daemon-reload)/m);
+  });
+
+  // D77.4-aq, point 6 : root n'ouvre plus rien sous /run/user/<uid>/libpod. La sonde lit
+  // pause.pid sous l'uid et le gid d'aid-ci, sans groupes, par setpriv ; /proc reste à root.
+  it('la sonde lit pause.pid sous aid-ci par setpriv, et rien d’autre (D77.4-aq)', () => {
+    const vraiPython = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf8' });
+    commande(
+      'python3',
+      `if [[ \${SOUS_SETPRIV:-} != 1 && " $* " == *"/libpod/tmp/pause.pid"* ]]; then
+    printf '%s\\n' "$*" >>"$AID_CI_DEPLOIE_RACINE/python3-root-pause"
+fi
+exec ${vraiPython.stdout.trim()} "$@"`,
+    );
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    const appels = existsSync(chemin('trace-setpriv'))
+      ? lire('trace-setpriv').split('\n').filter(Boolean)
+      : [];
+    expect(appels).toHaveLength(1);
+    const [appel] = appels;
+    expect(appel).toMatch(/(?:^|\s)--reuid[= ]1234(?:\s|$)/);
+    expect(appel).toMatch(/(?:^|\s)--regid[= ]2345(?:\s|$)/);
+    expect(appel).toMatch(/(?:^|\s)--clear-groups(?:\s|$)/);
+    expect(appel).toContain('python3 -I -c');
+    expect(appel).toContain('os.O_NOFOLLOW');
+    expect(appel).toContain(`/${pidPause}`);
+    expect(appel).not.toContain('/proc/');
+    // Aucune ouverture de pause.pid par python3 en dehors de setpriv.
+    expect(existsSync(chemin('python3-root-pause'))).toBe(false);
+  });
+
+  it('la sonde annule quand setpriv refuse la délégation, et ne relit pas pause.pid en root (D77.4-aq)', () => {
+    const avant = instantane();
+
+    const execution = passage({ SETPRIV: 'échec' });
+
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:sonde');
+    expect(instantane()).toEqual(avant);
+    expect(lire('trace-setpriv').split('\n').filter(Boolean)).toHaveLength(1);
+  });
+});
+
+// D77.4-aq : la forme de la délégation dans deploie.sh, vérifiable sans Linux.
+it('deploie.sh lit pause.pid par setpriv --reuid --regid --clear-groups, sous la même lecture bornée (D77.4-aq)', () => {
+  // Les lignes de code seulement : un commentaire peut nommer setpriv.
+  const texte = readFileSync(script, 'utf8')
+    .split('\n')
+    .filter((ligne) => !/^\s*#/.test(ligne))
+    .join('\n');
+  expect(texte).toMatch(
+    /(?:^|[\s;|&(!=])(?:\/usr\/bin\/)?setpriv\s+(?:--(?:reuid|regid)[= ]\S+\s+|--clear-groups\s+){3}(?:--\s+)?timeout 5 python3 -I -c/m,
+  );
+  expect(texte.match(/\bsetpriv\b/g)).toHaveLength(1);
+  // Une seule lecture de pause.pid par python3.
+  expect(texte.match(/O_NOFOLLOW/g)).toHaveLength(1);
 });

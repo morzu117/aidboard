@@ -571,3 +571,163 @@ it('distingue l’échec de dépendance systemd de l’échec de la garde du lan
     /garde du lanceur qui échoue : le job finit en panne de l'hôte, avec « Processus pause de Podman absent, hors de son unité, ou \/tmp perdu »/,
   );
 });
+
+// ---------------------------------------------------------------------------------------------
+// 77.4.5, re-dev 4 (21/12) : revues de cell-gestion (DM 127717) et du lab (127721, 127726).
+
+// Une section du guide, de son titre jusqu'au titre suivant de même niveau ou plus haut.
+async function sectionDuGuide(titre: RegExp) {
+  const guide = await lire('docs/ci-locale.md');
+  const entete = new RegExp(`^(#{1,6})\\s+${titre.source}.*$`, 'm').exec(guide);
+  expect(entete, `Section « ${titre.source} » attendue`).not.toBeNull();
+  const niveau = entete![1]!.length;
+  const suite = guide.slice(entete!.index + entete![0].length);
+  const fin = suite.search(new RegExp(`^#{1,${niveau}}\\s`, 'm'));
+  return fin < 0 ? suite : suite.slice(0, fin);
+}
+
+// D77.4-aq : dans l'ExecStartPost (root), l'ouverture de pause.pid passe par setpriv sous l'uid et
+// le gid d'aid-ci, sans groupes ; la lecture de /proc et l'écriture de l'identité restent en root.
+it('ouvre pause.pid sous aid-ci par setpriv dans l’ExecStartPost, le reste en root (D77.4-aq)', async () => {
+  const { valeurs } = await lireSections(`ci/systemd/${unitePause}`);
+  const apres = valeurs('Service', 'ExecStartPost');
+  expect(apres).toHaveLength(1);
+  const post = apres[0]!;
+  // Le préfixe + reste : /proc et /run/aid-ci-pause/identite sont l'affaire de root.
+  expect(/^[-+@:!|]*/.exec(post)![0]).toBe('+');
+  expect(post).toContain('/run/aid-ci-pause/identite');
+  // Choix du testeur : setpriv, nommé seul ou par /usr/bin, porte exactement --reuid, --regid et
+  // --clear-groups, dans n'importe quel ordre, puis la lecture bornée inchangée.
+  expect(post).toMatch(
+    /(?:^|[\s;|&(!])(?:\/usr\/bin\/)?setpriv\s+(?:--(?:reuid|regid)[= ]\S+\s+|--clear-groups\s+){3}(?:--\s+)?timeout 5 python3 -I -c/,
+  );
+  expect(post).toMatch(/--reuid[= ]/);
+  expect(post).toMatch(/--regid[= ]/);
+  expect(post).toMatch(/--clear-groups\b/);
+  // Le gid vient du drop-in (Environment=AID_CI_GID=<gid>) ; ses valeurs sont exercées par
+  // test/ci/unite-pause.test.ts.
+  expect(post).toMatch(/\bAID_CI_GID\b/);
+  expect(valeurs('Service', 'Environment').join(' ')).not.toMatch(/AID_CI_GID/);
+  // Une seule délégation, et un seul python3 : celui qui ouvre pause.pid.
+  expect(post.match(/\bsetpriv\b/g)).toHaveLength(1);
+  expect(post.match(/\bpython3\b/g)).toHaveLength(1);
+});
+
+// D77.4-an, bloquants 1 à 3 de cell-gestion : la migration devient la procédure root de Julien,
+// dans cet ordre. L'ordre est vérifié par position dans la section.
+it('migre par installer.sh sur un clone vérifié, timer arrêté avant le merge, trois unités copiées, puis reboot (D77.4-an)', async () => {
+  const section = await sectionDuGuide(/Migration depuis l'unité provisoire/);
+  // Choix du testeur : la procédure est une liste numérotée ; une étape court jusqu'à la suivante.
+  const etapes = [...section.matchAll(/^\d+\.\s[\s\S]*?(?=^\d+\.\s|(?![\s\S]))/gm)];
+  expect(etapes.length).toBeGreaterThanOrEqual(6);
+  const etapeA = (position: number) =>
+    etapes.find(
+      ({ index, 0: texte }) => index <= position && position < index + texte.length,
+    )?.[0] ?? '';
+  let curseur = -1;
+  const ensuite = (nom: string, motif: RegExp) => {
+    const re = new RegExp(motif.source, motif.flags.replace('g', '') + 'g');
+    re.lastIndex = curseur + 1;
+    const trouve = re.exec(section);
+    expect(trouve, `${nom}, après la position ${curseur}`).not.toBeNull();
+    curseur = trouve!.index;
+    return trouve!.index;
+  };
+
+  // 1. Le timer s'arrête en premier, avant le merge de la PR.
+  const timer = ensuite('arrêt du timer', /systemctl stop aid-ci-deploie\.timer\b/);
+  expect(timer, 'premier systemctl de la migration').toBe(section.search(/\bsystemctl\s/));
+  expect(etapeA(timer)).toMatch(/avant[^.]{0,40}(?:merge|fusion)/i);
+  // 2. Le merge, puis un clone propre du main mergé, tête vérifiée : une étape distincte.
+  const clone = ensuite('clone du main mergé', /\bclone\b/);
+  expect(etapeA(clone)).not.toBe(etapeA(timer));
+  expect(etapeA(clone)).toMatch(/\bmerg|fusionn/i);
+  expect(etapeA(clone)).toMatch(/\bmain\b/);
+  expect(etapeA(clone)).toMatch(/v[ée]rifi/i);
+  // 3. Le superviseur arrêté, puis aucun job actif.
+  ensuite('arrêt du superviseur', /systemctl stop aid-ci-statut\.service\b/);
+  const jobs = ensuite('contrôle d’absence de job', /aid-ci-job@/);
+  expect(etapeA(jobs)).toMatch(/aucun/i);
+  // 4. Les TROIS unités copiées, puis daemon-reload, puis enable de la pause sans la démarrer.
+  const depart = curseur;
+  const copies = [
+    'ci/systemd/aid-ci-job@.service',
+    'ci/systemd/aid-ci-statut.service',
+    'ci/systemd/aid-ci-podman-pause.service',
+  ].map((unite) => {
+    curseur = depart;
+    return ensuite(`copie de ${unite}`, new RegExp(unite.replace(/[.@]/g, '\\$&')));
+  });
+  curseur = Math.max(...copies);
+  expect(etapeA(curseur)).toMatch(/\/etc\/systemd\/system/);
+  ensuite('daemon-reload', /systemctl daemon-reload\b/);
+  const activation = ensuite(
+    'activation de la pause',
+    /systemctl enable aid-ci-podman-pause\.service\b/,
+  );
+  expect(etapeA(activation)).toMatch(/sans[^.]{0,30}d[ée]marr/i);
+  expect(section).not.toMatch(/enable --now/);
+  // 5. L'unité provisoire arrêtée.
+  ensuite('arrêt de l’unité provisoire', /systemctl stop aid-ci-pause-provisoire\.service\b/);
+  // 6. installer.sh sur le clone vérifié, et non plus le déployeur installé.
+  ensuite('installer.sh', /\bbash\s+\S*ci\/deploiement\/installer\.sh\s+<clone[^>]*>/);
+  expect(section).not.toMatch(/systemctl start aid-ci-deploie\.service/);
+  // 7. Les vérifications de « Après un reboot ».
+  ensuite('vérifications', /« Après un reboot »/);
+  // 8. Un reboot, puis la preuve d'écriture du lab (D77.4-ap).
+  ensuite('reboot', /(?<!Après un )\breboot\b/);
+  const reboot = curseur;
+  for (const [nom, motif] of [
+    ['rejugement d’une PR', /rejug/i],
+    ['copie de travail', /\/var\/lib\/aid-ci\/travail\b/],
+    ['node_modules', /node_modules/],
+  ] as const) {
+    curseur = reboot;
+    ensuite(nom, motif);
+  }
+});
+
+// D77.4-an : le timer ne met jamais à jour deploie.sh ; seul installer.sh le fait.
+it('dit que deploie.sh n’est mis à jour que par installer.sh, jamais par le timer (D77.4-an)', async () => {
+  const section = await sectionDuGuide(/Mise à jour de `ci\/`/);
+  const phrases = section.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+/);
+  expect(
+    phrases.some(
+      (phrase) =>
+        /deploie\.sh/.test(phrase) &&
+        /installer\.sh/.test(phrase) &&
+        /timer/.test(phrase) &&
+        /\bque par\b|\bjamais\b|\bseul\b/i.test(phrase),
+    ),
+    'une phrase : deploie.sh mis à jour par installer.sh seul, jamais par le timer',
+  ).toBe(true);
+});
+
+// D77.4-ao, point 5 de cell-gestion : la pause attend le gestionnaire utilisateur d'aid-ci.
+it('documente Wants= et After=user@<UID>.service pour la pause, et leur vérification après un reboot (D77.4-ao)', async () => {
+  const guide = await lire('docs/ci-locale.md');
+  const installation = await sectionDuGuide(/Installation/);
+  expect(installation).toMatch(/`?Wants=`?[^.]{0,80}`?After=`?[^.]{0,80}user@<UID>\.service/);
+  const reboot = await sectionDuGuide(/Après un reboot/);
+  expect(reboot).toContain('systemctl is-active user@<UID>.service');
+  expect(guide).not.toMatch(/Requires=`?\s*`?user@/);
+});
+
+// D77.4-ap, relecture du lab (127726) : la preuve d'écriture par le conteneur, pas un verdict seul.
+it('demande la preuve d’écriture du conteneur après un reboot et dans la migration (D77.4-ap)', async () => {
+  const reboot = await sectionDuGuide(/Après un reboot/);
+  // Le contrôle existant reste.
+  expect(reboot).toMatch(/Deux jobs à la suite passent pasta/);
+  expect(reboot).toMatch(/rejug[^.]*\bPR\b|\bPR\b[^.]*rejug/i);
+  expect(reboot).toMatch(/\/var\/lib\/aid-ci\/travail\b/);
+  expect(reboot).toMatch(/node_modules/);
+  expect(reboot).toMatch(/appartien\w*\s+à\s+`?aid-ci`?|propriét\w*\s+(?:de\s+|d')`?aid-ci`?/i);
+  expect(reboot).toMatch(/mtime[^.]*postérieur[^.]*début du job/i);
+  expect(reboot).toMatch(/traces?[^.]{0,40}e2e|e2e[^.]{0,40}traces?/i);
+  expect(reboot).toMatch(/verdict vert[^.]*ne suffit pas/i);
+  // La migration la demande aussi, après son reboot (ordre vérifié par le test D77.4-an).
+  const migration = await sectionDuGuide(/Migration depuis l'unité provisoire/);
+  expect(migration).toMatch(/node_modules/);
+  expect(migration).toMatch(/\/var\/lib\/aid-ci\/travail\b/);
+  expect(migration).toMatch(/rejug/i);
+});
