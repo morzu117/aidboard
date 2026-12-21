@@ -407,3 +407,119 @@ process.exitCode = fils.status ?? 1;
     );
   });
 });
+
+/*
+ * D77.5-z (§11 du brief, constat 4 de la passe 2) : `ls-tree` strict. Seuls les couples
+ * mode/type de git sont admis (`100644 blob`, `100755 blob`, `120000 blob`, `160000 commit`,
+ * `040000 tree`) ; tout autre couple rend la revue illisible. Un chemin annoncé par le diff et
+ * absent des deux côtés (deux sorties `ls-tree` vides) rend la revue illisible.
+ * Choix du testeur (injection) : le même faux `git` que pour D77.5-s, qui délègue au vrai et
+ * réécrit la seule sortie de `ls-tree` : soit chaque entrée `-z` y reçoit le couple mode/type
+ * donné (l'oid et le chemin restent ceux du vrai git), soit la sortie est vidée. Les cas portent
+ * sur un `package.json` modifié hors `scripts` (revue vide sans le faux `git`), pour qu'un
+ * couple impossible lu comme « autre chose qu'un blob » ne passe pas pour un changement
+ * ordinaire. Couples impossibles retenus : celui du constat (`999999 garbage`), des couples
+ * croisés de deux couples admis, et le mode historique `100664`. Témoins : les couples admis
+ * non ordinaires comptent comme un changement, sans illisibilité.
+ */
+describe('ls-tree strict (D77.5-z)', { timeout: 20_000 }, () => {
+  async function fauxLsTree(reecriture: { couple: string } | 'vide' | 'aucune'): Promise<string> {
+    const dossier = join(racine, `outils-ls-tree-${++compteur}`);
+    await mkdir(dossier);
+    await writeFile(
+      join(dossier, 'git'),
+      `#!${process.execPath}
+const { spawnSync } = require('node:child_process');
+const argv = process.argv.slice(2);
+let sous;
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '-c' || argv[i] === '-C') { i++; continue; }
+  if (argv[i].startsWith('-')) continue;
+  sous = argv[i];
+  break;
+}
+const fils = spawnSync(${JSON.stringify(gitReel)}, argv, {
+  stdio: ['inherit', 'pipe', 'inherit'],
+  maxBuffer: 256 * 1024 * 1024,
+});
+let sortie = fils.stdout ?? Buffer.alloc(0);
+const reecriture = ${JSON.stringify(reecriture)};
+if (sous === 'ls-tree' && reecriture === 'vide') {
+  sortie = Buffer.alloc(0);
+} else if (sous === 'ls-tree' && reecriture !== 'aucune') {
+  const morceaux = [];
+  let debut = 0;
+  for (let fin = sortie.indexOf(0); fin !== -1; fin = sortie.indexOf(0, debut)) {
+    const entree = sortie.subarray(debut, fin);
+    const espace = entree.indexOf(0x20, entree.indexOf(0x20) + 1);
+    morceaux.push(Buffer.from(reecriture.couple, 'latin1'), entree.subarray(espace), Buffer.from([0]));
+    debut = fin + 1;
+  }
+  sortie = Buffer.concat(morceaux);
+}
+process.stdout.write(sortie);
+process.exitCode = fils.status ?? 1;
+`,
+      { mode: 0o755 },
+    );
+    return dossier;
+  }
+
+  const HORS_SCRIPTS = {
+    'package.json': json({ name: 'exemple', version: '2.0.0', scripts: { test: 'vitest run' } }),
+  };
+
+  it('témoin : le faux git sans réécriture, package.json modifié hors scripts, revue vide', async () => {
+    const chemin = await fauxLsTree('aucune');
+    await expect(revueDe({}, HORS_SCRIPTS, chemin)).resolves.toEqual(VIDE);
+  });
+
+  it.each([
+    '999999 garbage',
+    '100644 tree',
+    '100644 commit',
+    '040000 blob',
+    '160000 blob',
+    '120000 commit',
+    '100755 tree',
+    '100664 blob',
+  ])('couple mode/type impossible « %s » : illisible', async (couple) => {
+    const chemin = await fauxLsTree({ couple });
+    await expect(revueDe({}, HORS_SCRIPTS, chemin)).resolves.toEqual(ILLISIBLE);
+  });
+
+  it.each(['120000 blob', '160000 commit', '040000 tree'])(
+    'témoin : couple admis non ordinaire « %s », compte comme un changement',
+    async (couple) => {
+      const chemin = await fauxLsTree({ couple });
+      await expect(revueDe({}, HORS_SCRIPTS, chemin)).resolves.toEqual(revue('package.json'));
+    },
+  );
+
+  it.each<[string, string, string]>([
+    [
+      'package.json',
+      json({ name: 'exemple', scripts: { test: 'vitest run' } }),
+      json({ name: 'exemple', scripts: { test: 'autre' } }),
+    ],
+    ['tox.ini', '[tox]\nenvlist = py3\n', '[tox]\nenvlist = py3\n[pytest]\naddopts = -q\n'],
+    [
+      'setup.cfg',
+      '[metadata]\nname = exemple\n',
+      '[metadata]\nname = exemple\n[tool:pytest]\naddopts = -q\n',
+    ],
+    [
+      'pyproject.toml',
+      '[project]\nname = "exemple"\n',
+      '[tool.pytest.ini_options]\naddopts = "-q"\n',
+    ],
+  ])(
+    '%s annoncé par le diff, ls-tree vide des deux côtés : illisible',
+    async (fichier, avant, apres) => {
+      const chemin = await fauxLsTree('vide');
+      await expect(revueDe({ [fichier]: avant }, { [fichier]: apres }, chemin)).resolves.toEqual(
+        ILLISIBLE,
+      );
+    },
+  );
+});

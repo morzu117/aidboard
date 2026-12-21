@@ -54,6 +54,7 @@ interface Config {
   seuilDisque?: number;
   placeLibre?: (dossier: string) => number | Promise<number>;
   intervalleMs?: number;
+  delaiReessaiDisqueMs?: number;
   sondageMs?: number;
   margeDelaiMs?: number;
 }
@@ -340,6 +341,127 @@ describe('_revue.json impossible à écrire (D77.5-u)', { timeout: 20_000 }, () 
 
     expect(await appelsSystemd()).toBe('');
     expect(await lireJSON(join(dossier(premier), 'bilan.json'))).toEqual(bilanV1(premier));
+    expect((await stat(join(dossier(premier), '_revue.json'))).isDirectory()).toBe(true);
+    expect(await lireJSON(join(dossier(second), 'bilan.json'))).toEqual(bilanV1(second));
+    expect(await lireJSON(join(dossier(second), '_revue.json'))).toEqual(revueJson(second, VIDE));
+  });
+});
+
+/*
+ * D77.5-x (§11 du brief, constat 2 de la passe 2) : pas de famine. Une tête reportée après un
+ * échec d'écriture de la revue repasse derrière les candidats déjà en attente quand son délai
+ * expire (son ancienneté d'ordonnancement est remise à l'instant du report).
+ * Choix du testeur : deux dépôts inscrits ; l'écriture de la revue du premier échoue à chaque
+ * jugement (répertoires `_revue.json` et `revue.json`) ; `delaiReessaiDisqueMs` (20 ms) est
+ * inférieur à `intervalleMs` (120 ms), donc la tête reportée est de nouveau éligible à chaque
+ * découverte. La branche `aid/essai` du second dépôt n'apparaît qu'après le premier jugement du
+ * premier (elle est plus récente que lui). Attendu : en quelques cycles (au plus 8 s, soit
+ * plusieurs dizaines d'intervalles), la tête du second dépôt est jugée (bilan et `_revue.json`
+ * écrits), sans aucun job lancé.
+ */
+describe('report après échec d’écriture, sans famine (D77.5-x)', { timeout: 20_000 }, () => {
+  it('panne persistante sur une tête, délai de reprise inférieur à l’intervalle : la tête plus récente est jugée', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const gitSource = (depot: string, args: string[], entree?: string) =>
+      execFileSync('git', args, {
+        cwd: depot,
+        env: {
+          PATH: process.env.PATH,
+          HOME: racine,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+        input: entree,
+        encoding: 'utf8',
+        timeout: 10_000,
+      }).trim();
+    const declaration = JSON.stringify({
+      schema: 'aid-ci-declaration/1',
+      jobs: [{ nom: 'lint', image: 'node22', etapes: ['echo un'], delaiMinutes: 1 }],
+    });
+    const fichier = (chemin: string, contenu: string) =>
+      `M 100644 inline ${chemin}\ndata ${Buffer.byteLength(contenu)}\n${contenu}\n`;
+    const commit = (ref: string, marque: number, parent: number | null, corps: string) =>
+      `commit ${ref}\nmark :${marque}\ncommitter T <t@example.com> ${1_700_000_000 + marque} +0000\n` +
+      `data 1\nc\n${parent === null ? '' : `from :${parent}\n`}${corps}\n`;
+
+    /**
+     * Un dépôt inscrit : main déclare un job `lint` ; la branche de travail est créée sous
+     * `aid/essai` (visible) ou sous `attente/essai` (hors préfixe, invisible jusqu'à `montrer`).
+     */
+    async function inscrire(id: string, visible: boolean) {
+      const url = join(racine, `${id}.git`);
+      await mkdir(url);
+      gitSource(url, ['init', '--quiet', '--bare', '-b', 'main']);
+      const branche = visible ? 'refs/heads/aid/essai' : 'refs/heads/attente/essai';
+      gitSource(
+        url,
+        ['fast-import', '--quiet'],
+        commit('refs/heads/main', 1, null, fichier('.aid/ci.json', declaration)) +
+          commit(branche, 2, 1, fichier(`${id}.txt`, `${id}\n`)),
+      );
+      const ligne = gitSource(url, ['ls-tree', 'refs/heads/main', '--', '.aid/ci.json']);
+      const tete = teteDepot({
+        depot: id,
+        tete: gitSource(url, ['rev-parse', branche]),
+        main: gitSource(url, ['rev-parse', 'refs/heads/main']),
+        empreinte: /^100644 blob ([0-9a-f]{40})\t/.exec(ligne)![1]!,
+        jobs: [{ nom: 'lint', delaiMinutes: 1 }],
+      });
+      config.depots = [...(config.depots ?? []), { id, url, prefixe: 'aid/' }];
+      // Résultats déjà définitifs : aucun job n'a à être lancé.
+      await ecrireResultats(tete);
+      const montrer = () => gitSource(url, ['update-ref', 'refs/heads/aid/essai', tete.tete]);
+      return { tete, montrer };
+    }
+
+    const aidboard = join(racine, 'aidboard.git');
+    await mkdir(aidboard);
+    gitSource(aidboard, ['init', '--quiet', '--bare']);
+    const { appels, calcul } = calculFictif(VIDE);
+    Object.assign(config, {
+      depot: aidboard,
+      seuilDisque: 15e9,
+      placeLibre: () => 15e9,
+      intervalleMs: 120,
+      delaiReessaiDisqueMs: 20,
+      sondageMs: 20,
+      margeDelaiMs: 1000,
+      calculerRevue: calcul,
+    });
+    const { tete: premier } = await inscrire('depot-premier', true);
+    const { tete: second, montrer } = await inscrire('depot-second', false);
+    await mkdir(join(dossier(premier), '_revue.json'), { recursive: true });
+    await mkdir(join(dossier(premier), 'revue.json'), { recursive: true });
+
+    const controleur = new AbortController();
+    const boucle = api.superviser(config, controleur.signal);
+    let finie = false;
+    void boucle.then(
+      () => (finie = true),
+      () => (finie = true),
+    );
+    const fin = Date.now() + 8_000;
+    try {
+      // Le premier a été jugé une fois (bilan écrit, revue en échec) : la seconde tête paraît.
+      while (!finie && Date.now() < fin) {
+        if (appels.some(({ depot }) => depot === premier.depot)) break;
+        await attendre(20);
+      }
+      montrer();
+      while (!finie && Date.now() < fin) {
+        const ecrite = await lireJSON(join(dossier(second), '_revue.json')).catch(() => null);
+        if (ecrite) break;
+        await attendre(50);
+      }
+    } finally {
+      controleur.abort();
+    }
+    await expect(boucle).resolves.toBeUndefined();
+
+    expect(await appelsSystemd()).toBe('');
+    expect(appels.some(({ depot }) => depot === premier.depot)).toBe(true);
     expect((await stat(join(dossier(premier), '_revue.json'))).isDirectory()).toBe(true);
     expect(await lireJSON(join(dossier(second), 'bilan.json'))).toEqual(bilanV1(second));
     expect(await lireJSON(join(dossier(second), '_revue.json'))).toEqual(revueJson(second, VIDE));
