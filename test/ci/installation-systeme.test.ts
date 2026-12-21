@@ -747,6 +747,21 @@ it('prouve les traces e2e par les artefacts temporaires de Playwright, pendant l
   );
   const worker = await lire('node_modules/playwright/lib/worker/workerProcessEntry.js');
   expect(worker).toMatch(/this\._tracesDir = [\w.]+\.join\(this\._artifactsDir, "traces"\)/);
+  // Review Codex 6 : le cycle de vie que la doc décrit. Sur un test vert, seules les archives
+  // temporaires .zip sont supprimées ; les fichiers bruts .trace et .network restent, et la sortie
+  // du worker supprime le dossier d'artefacts.
+  expect(worker).toMatch(
+    /if \(this\._shouldAbandonTrace\(\)\) \{\s*for \(const file of this\._temporaryTraceFiles\)\s*await [\w.]+\.promises\.unlink\(file\)/,
+  );
+  const coeur = await lire('node_modules/playwright-core/lib/coreBundle.js');
+  expect(coeur).toMatch(/traceFile: [\w.]+\.join\(tracesDir, traceName \+ "\.trace"\)/);
+  expect(coeur).toMatch(/networkFile: [\w.]+\.join\(tracesDir, traceName \+ "\.network"\)/);
+  expect(coeur).toMatch(
+    /if \(params2\.mode === "discard"\)\s*return void 0;\s*this\._fs\.copyFile\(this\._state\.networkFile/,
+  );
+  expect(runner).toMatch(
+    /async onExit\(\) \{\s*await removeFolders\d*\(\[this\._params\.artifactsDir\]\)/,
+  );
 
   const phrases = (texte: string) => texte.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+/);
   const reboot = await sectionDuGuide(/Après un reboot/);
@@ -763,19 +778,50 @@ it('prouve les traces e2e par les artefacts temporaires de Playwright, pendant l
   expect(reboot).toMatch(/pendant l'exécution des tests e2e/);
   expect(reboot).toContain('`<copie>/test-results/.playwright-artifacts-<N>/`');
   expect(reboot).toMatch(/sous `traces\/`/);
-  // L'observation : au moins un fichier d'artefact, chacun à aid-ci, au mtime postérieur au début
-  // du job, dans la même phrase que la commande qui les liste.
+  // Le cycle de vie, review Codex 6 : archives .zip supprimées à la fin d'un test vert, fichiers
+  // bruts .trace et .network conservés jusqu'à la sortie du worker, qui supprime le dossier.
+  expect(
+    enReboot.some(
+      (phrase) =>
+        /archives temporaires `<GUID>\.zip`/.test(phrase) &&
+        /supprimées à la fin de chaque test vert/.test(phrase),
+    ),
+    'une phrase : les archives .zip supprimées à la fin de chaque test vert',
+  ).toBe(true);
+  expect(
+    enReboot.some(
+      (phrase) =>
+        /fichiers bruts `\.trace` et `\.network` restent/.test(phrase) &&
+        /jusqu'à la sortie du worker, qui supprime le dossier `\.playwright-artifacts-<N>\/`/.test(
+          phrase,
+        ),
+    ),
+    "une phrase : les fichiers bruts restent jusqu'à la sortie du worker, qui supprime le dossier",
+  ).toBe(true);
+  expect(reboot).toContain('Playwright 1.64.1');
+  // L'observation : au moins une trace brute, chacune à aid-ci, au mtime postérieur au début du
+  // job, dans la même phrase que la commande qui les liste, filtrée sur traces/*.trace.
+  const preuve =
+    "`find <copie>/test-results -path '*/.playwright-artifacts-*/traces/*.trace' -type f -size +0c -printf '%u %TY-%Tm-%Td %TT %p\\n'`";
   expect(
     enReboot.some(
       (phrase) =>
         /^Pendant que les tests e2e tournent\b/.test(phrase) &&
-        /`find <copie>\/test-results -path '\*\/\.playwright-artifacts-\*' -type f /.test(phrase) &&
-        /au moins un fichier/.test(phrase) &&
-        /chaque fichier[^.]*appartenir à `aid-ci`/.test(phrase) &&
+        phrase.includes(preuve) &&
+        /au moins une trace brute/.test(phrase) &&
+        /chaque trace listée doit appartenir à `aid-ci`/.test(phrase) &&
         /mtime postérieur au début du job/.test(phrase),
     ),
-    'une phrase : pendant les tests e2e, find des artefacts, au moins un fichier, aid-ci, mtime',
+    'une phrase : pendant les tests e2e, find des traces brutes, au moins une, aid-ci, mtime',
   ).toBe(true);
+  // Plus aucun find large sur tout le dossier d'artefacts : tout find qui y descend vise
+  // traces/*.trace, en fichier non vide.
+  const guide = await lire('docs/ci-locale.md');
+  expect(guide).not.toContain("-path '*/.playwright-artifacts-*' ");
+  for (const find of guide.match(/`find [^`]*\.playwright-artifacts-[^`]*`/g) ?? []) {
+    expect(find).toContain("-path '*/.playwright-artifacts-*/traces/*.trace'");
+    expect(find).toMatch(/ -type f -size \+0c /);
+  }
   // Plus aucune preuve par le seul dossier test-results : hors la phrase qui la récuse, toute
   // phrase qui en attend un propriétaire ou un mtime parle des artefacts temporaires.
   for (const phrase of enReboot.filter((p) => /test-results/.test(p))) {
@@ -788,11 +834,12 @@ it('prouve les traces e2e par les artefacts temporaires de Playwright, pendant l
     migration.some(
       (phrase) =>
         /\breboot\b/.test(phrase) &&
-        /`test-results\/\.playwright-artifacts-<N>\/`/.test(phrase) &&
+        /`test-results\/\.playwright-artifacts-<N>\/traces\/\*\.trace`/.test(phrase) &&
+        /la même commande `find`/.test(phrase) &&
         /pendant l'exécution des tests e2e/.test(phrase) &&
         /un dossier `test-results` seul ne prouve rien sur un job vert/.test(phrase),
     ),
-    'étape 8 : artefacts temporaires observés pendant les tests e2e',
+    'étape 8 : traces brutes listées par le même find pendant les tests e2e',
   ).toBe(true);
 });
 
