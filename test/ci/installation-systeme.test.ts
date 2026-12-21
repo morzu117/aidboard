@@ -613,7 +613,7 @@ it('ouvre pause.pid sous aid-ci par setpriv dans l’ExecStartPost, le reste en 
   expect(post.match(/\bpython3\b/g)).toHaveLength(1);
 });
 
-// D77.4-an, bloquants 1 à 3 de cell-gestion : la migration devient la procédure root de Julien,
+// D77.4-an, bloquants 1 à 3 de cell-gestion : la migration devient la procédure root de l'administrateur,
 // dans cet ordre. L'ordre est vérifié par position dans la section.
 it('migre par installer.sh sur un clone vérifié, timer arrêté avant le merge, trois unités copiées, puis reboot (D77.4-an)', async () => {
   const section = await sectionDuGuide(/Migration depuis l'unité provisoire/);
