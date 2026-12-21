@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -56,6 +57,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // --regid égaux à l'uid et au gid attendus et --clear-groups, note ses arguments, puis exécute la
 // suite de la commande en exportant SOUS_SETPRIV=1 ; avec SETPRIV_ECHEC, il échoue sans rien
 // exécuter. Un faux python3 note tout appel fait hors de setpriv. Le piège couvre aussi setpriv.
+// Review Codex 5, constat 1 : le faux note aussi l'issue de chaque délégation dans
+// <racine>/setpriv-resultats (« refus » quand il la refuse, « echec » sous SETPRIV_ECHEC, sinon le
+// code de sortie de la commande déléguée). afterEach exige qu'il n'ait jamais refusé : aucun test ne
+// peut plus devenir vert parce que le faux, et non le contrôle visé, a fait échouer la vérification.
 
 const unite = 'ci/systemd/aid-ci-podman-pause.service';
 const linux = process.platform === 'linux';
@@ -116,6 +121,16 @@ describe.skipIf(!linux)(
     const commandes = lireCommandes();
     const fichierPid = () => join(racine, 'run', 'user', String(uid), 'libpod', 'tmp', 'pause.pid');
     const enregistrement = () => join(racine, 'run-aid-ci-pause', 'identite');
+    // D77.4-aq : les arguments de chaque délégation, notés par le faux setpriv.
+    const delegations = () =>
+      existsSync(join(racine, 'setpriv-appels'))
+        ? readFileSync(join(racine, 'setpriv-appels'), 'utf8').split('\n').filter(Boolean)
+        : [];
+    // Review Codex 5, constat 1 : l'issue de chaque délégation, notée par le faux setpriv.
+    const resultats = () =>
+      existsSync(join(racine, 'setpriv-resultats'))
+        ? readFileSync(join(racine, 'setpriv-resultats'), 'utf8').split('\n').filter(Boolean)
+        : [];
 
     // Constat 1 (review Codex 3) : citation bash d'un chemin quelconque, « : » ou apostrophe compris.
     const citer = (texte: string) => `'${texte.replaceAll("'", "'\\''")}'`;
@@ -343,21 +358,26 @@ while (( $# )); do
         --regid) (( $# >= 2 )) || exit 2; regid=$2; shift 2 ;;
         --clear-groups) vider=1; shift ;;
         --) shift; break ;;
-        -*) exit 2 ;;
+        -*) echo refus >>"$FIXTURE/setpriv-resultats"; exit 2 ;;
         *) break ;;
     esac
 done
-(( $# )) || exit 2
+(( $# )) || { echo refus >>"$FIXTURE/setpriv-resultats"; exit 2; }
 if [[ $reuid != "$ATTENDU_UID" || $regid != "$ATTENDU_GID" || $vider != 1 ]]; then
+    echo refus >>"$FIXTURE/setpriv-resultats"
     echo "setpriv : délégation inattendue" >&2
     exit 3
 fi
 if [[ -n \${SETPRIV_ECHEC:-} ]]; then
+    echo echec >>"$FIXTURE/setpriv-resultats"
     echo "setpriv : échec simulé" >&2
     exit 1
 fi
 export SOUS_SETPRIV=1
-exec "$@"
+code=0
+"$@" || code=$?
+echo "$code" >>"$FIXTURE/setpriv-resultats"
+exit "$code"
 `,
       );
       chmodSync(join(racine, 'faux-bin', 'setpriv'), 0o755);
@@ -402,11 +422,14 @@ exit 97
           // Déjà mort.
         }
       }
+      const issues = resultats();
       rmSync(racine, { recursive: true, force: true });
       const traces = join(piege, 'traces');
       const appelsPiege = existsSync(traces) ? readFileSync(traces, 'utf8') : '';
       rmSync(piege, { recursive: true, force: true });
       expect(appelsPiege, 'pkill, pgrep ou setpriv résolu par le PATH').toBe('');
+      // Review Codex 5, constat 1 : le faux setpriv n'a refusé aucune délégation.
+      expect(issues, 'délégation refusée par le faux setpriv').not.toContain('refus');
     });
 
     // Le démarrage nominal : ExecStartPre dans l'ordre, puis le processus pause né après le
@@ -475,6 +498,9 @@ exit 97
       expect(existsSync(enregistrement())).toBe(false);
       // Le processus refusé n'est pas touché.
       expect(vivant(intrus.pid!)).toBe(true);
+      // Review Codex 5, constat 1 : pause.pid a été lu à chaque essai ; le refus vient du contrôle
+      // visé, non de la délégation.
+      expect(resultats()).toEqual(Array<string>(10).fill('0'));
     });
 
     it('refuse un processus pause né avant le repère', async () => {
@@ -488,6 +514,8 @@ exit 97
 
       expect(execution.status).not.toBe(0);
       expect(existsSync(enregistrement())).toBe(false);
+      // Review Codex 5, constat 1 : délégation réussie à chaque essai, refus par le repère.
+      expect(resultats()).toEqual(Array<string>(10).fill('0'));
     });
 
     it.each([
@@ -574,9 +602,13 @@ exit 97
       expect(verifier().status).toBe(0);
     });
 
+    // Review Codex 5, constat 1 : le processus tourne sous l'uid réel 65534. Avec AID_CI_UID=65533,
+    // la délégation est valide et cohérente (uid et gid 65533 fournis, et attendus par le faux) :
+    // elle réussit à chaque essai, et seul le contrôle de la ligne Uid: peut refuser. Le témoin
+    // positif, même processus et AID_CI_UID=65534, est enregistré.
     it.skipIf(uid !== 0)(
-      'refuse un processus d’un autre uid réel (exige root : seul root lance un processus sous un autre uid)',
-      () => {
+      'refuse un processus d’un autre uid réel, délégation réussie, et l’enregistre sous son vrai uid (exige root : seul root lance un processus sous un autre uid ; review Codex 5, constat 1)',
+      async () => {
         demarrer();
         chmodSync(racine, 0o755);
         chmodSync(join(racine, 'bin'), 0o755);
@@ -588,12 +620,58 @@ exit 97
         });
         enfants.push(autre);
         autre.once('error', () => {});
-        mkdirSync(join(racine, 'run', 'user', '65533', 'libpod', 'tmp'), { recursive: true });
-        writeFileSync(
-          join(racine, 'run', 'user', '65533', 'libpod', 'tmp', 'pause.pid'),
-          `${autre.pid}\n`,
-        );
-        expect(verifier({ AID_CI_UID: '65533' }).status).not.toBe(0);
+        await attendreQue(() => {
+          try {
+            return readFileSync(`/proc/${autre.pid}/cmdline`, 'utf8') === 'catatonit\0-P\0';
+          } catch {
+            return false;
+          }
+        });
+        expect(readFileSync(`/proc/${autre.pid}/status`, 'utf8')).toMatch(/^Uid:\t65534\t/m);
+        // Root sans CAP_SYS_PTRACE (conteneur par défaut) ne lit pas /proc/<pid>/exe d'un autre uid :
+        // le contrôle de l'exécutable refuserait alors avant la ligne Uid:. Précondition explicite.
+        expect(
+          () => readlinkSync(`/proc/${autre.pid}/exe`),
+          'root doit lire /proc/<pid>/exe d’un autre uid (conteneur : --cap-add SYS_PTRACE)',
+        ).not.toThrow();
+        for (const proprietaire of ['65533', '65534']) {
+          const dossier = join(racine, 'run', 'user', proprietaire, 'libpod', 'tmp');
+          mkdirSync(dossier, { recursive: true });
+          writeFileSync(join(dossier, 'pause.pid'), `${autre.pid}\n`);
+        }
+        const deleguerA = (valeur: string) => ({
+          AID_CI_UID: valeur,
+          AID_CI_GID: valeur,
+          ATTENDU_UID: valeur,
+          ATTENDU_GID: valeur,
+        });
+
+        const refus = verifier(deleguerA('65533'));
+
+        expect(refus.error).toBeUndefined();
+        expect(refus.status).not.toBe(0);
+        expect(existsSync(enregistrement())).toBe(false);
+        // Dix essais, dix délégations à 65533 acceptées par le faux, dix lectures réussies.
+        const appels = delegations();
+        expect(appels).toHaveLength(10);
+        for (const appel of appels) {
+          expect(appel).toMatch(
+            /^--reuid=65533 --regid=65533 --clear-groups timeout 5 python3 -I -c /,
+          );
+          expect(appel).toContain(
+            join(racine, 'run', 'user', '65533', 'libpod', 'tmp', 'pause.pid'),
+          );
+        }
+        expect(resultats()).toEqual(Array<string>(10).fill('0'));
+
+        // Le témoin positif : le même processus, AID_CI_UID égal à son vrai uid.
+        const accepte = verifier(deleguerA('65534'));
+
+        expect(accepte.status, accepte.stderr).toBe(0);
+        expect(readFileSync(enregistrement(), 'utf8')).toBe(`${autre.pid} ${debut(autre.pid!)}\n`);
+        expect(delegations().slice(10)).toHaveLength(1);
+        expect(delegations()[10]).toMatch(/^--reuid=65534 --regid=65534 --clear-groups /);
+        expect(resultats()).toEqual(Array<string>(11).fill('0'));
       },
     );
 
@@ -770,10 +848,6 @@ exit 97
     // D77.4-aq (re-dev 4, revues de cell-gestion et du lab) : root n'ouvre plus rien sous
     // /run/user/<uid>/libpod, dossier contrôlé par aid-ci. L'ouverture de pause.pid passe par
     // setpriv, sous l'uid et le gid d'aid-ci, sans groupes ; /proc et l'identité restent à root.
-    const delegations = () =>
-      existsSync(join(racine, 'setpriv-appels'))
-        ? readFileSync(join(racine, 'setpriv-appels'), 'utf8').split('\n').filter(Boolean)
-        : [];
 
     it('ouvre pause.pid sous l’uid et le gid d’aid-ci, sans groupes, par setpriv, et rien d’autre (D77.4-aq)', () => {
       demarrer();
@@ -797,6 +871,8 @@ exit 97
       expect(appel).not.toContain('/proc/');
       // Aucun python3 hors de setpriv : l'ouverture n'a pas lieu en root.
       expect(existsSync(join(racine, 'python3-hors-setpriv'))).toBe(false);
+      // Review Codex 5, constat 1 : la délégation a réussi.
+      expect(resultats()).toEqual(['0']);
     });
 
     it('échoue fermé quand la délégation à aid-ci échoue (D77.4-aq)', () => {
@@ -834,6 +910,11 @@ exit 97
       expect(execution.status).not.toBe(0);
       expect(existsSync(enregistrement())).toBe(false);
       expect(existsSync(join(racine, 'python3-hors-setpriv'))).toBe(false);
+      // Review Codex 5, constat 1 : le gid est rejeté par l'unité, avant toute délégation ; un refus
+      // du faux setpriv ne peut pas rendre ce test vert.
+      expect(delegations()).toEqual([]);
+      // Le témoin : la même pause, avec le gid attendu, est enregistrée.
+      expect(verifier().status).toBe(0);
     });
   },
 );

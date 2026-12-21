@@ -731,3 +731,96 @@ it('demande la preuve d’écriture du conteneur après un reboot et dans la mig
   expect(migration).toMatch(/\/var\/lib\/aid-ci\/travail\b/);
   expect(migration).toMatch(/rejug/i);
 });
+
+// D77.4-ap, review Codex 5, constat 2 : Playwright est en retain-on-failure, un job vert ne garde
+// aucune trace. La preuve des traces e2e porte sur les artefacts temporaires de Playwright,
+// observés pendant l'exécution des tests e2e, et non sur le dossier test-results.
+it('prouve les traces e2e par les artefacts temporaires de Playwright, pendant l’exécution (D77.4-ap, review Codex 5)', async () => {
+  // Le mode de trace et le dossier d'artefacts que la doc cite sont ceux du dépôt.
+  expect(await lire('playwright.config.ts')).toMatch(/trace:\s*'retain-on-failure'/);
+  const runner = await lire('node_modules/playwright/lib/runner/index.js');
+  expect(runner).toMatch(
+    /function artifactsFolderName\(workerIndex\) \{\s*return `\.playwright-artifacts-\$\{workerIndex\}`;/,
+  );
+  expect(runner).toMatch(
+    /artifactsDir: [\w.]+\.join\(options\.outputDir, artifactsFolderName\(workerIndex\)\)/,
+  );
+  const worker = await lire('node_modules/playwright/lib/worker/workerProcessEntry.js');
+  expect(worker).toMatch(/this\._tracesDir = [\w.]+\.join\(this\._artifactsDir, "traces"\)/);
+
+  const phrases = (texte: string) => texte.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+/);
+  const reboot = await sectionDuGuide(/Après un reboot/);
+  const enReboot = phrases(reboot);
+  expect(reboot).toContain("`trace: 'retain-on-failure'`");
+  expect(
+    enReboot.some(
+      (phrase) =>
+        /retain-on-failure/.test(phrase) &&
+        /un dossier `test-results` seul ne prouve rien sur un job vert/.test(phrase),
+    ),
+    'une phrase : retain-on-failure, donc un dossier test-results seul ne prouve rien sur un job vert',
+  ).toBe(true);
+  expect(reboot).toMatch(/pendant l'exécution des tests e2e/);
+  expect(reboot).toContain('`<copie>/test-results/.playwright-artifacts-<N>/`');
+  expect(reboot).toMatch(/sous `traces\/`/);
+  // L'observation : au moins un fichier d'artefact, chacun à aid-ci, au mtime postérieur au début
+  // du job, dans la même phrase que la commande qui les liste.
+  expect(
+    enReboot.some(
+      (phrase) =>
+        /^Pendant que les tests e2e tournent\b/.test(phrase) &&
+        /`find <copie>\/test-results -path '\*\/\.playwright-artifacts-\*' -type f /.test(phrase) &&
+        /au moins un fichier/.test(phrase) &&
+        /chaque fichier[^.]*appartenir à `aid-ci`/.test(phrase) &&
+        /mtime postérieur au début du job/.test(phrase),
+    ),
+    'une phrase : pendant les tests e2e, find des artefacts, au moins un fichier, aid-ci, mtime',
+  ).toBe(true);
+  // Plus aucune preuve par le seul dossier test-results : hors la phrase qui la récuse, toute
+  // phrase qui en attend un propriétaire ou un mtime parle des artefacts temporaires.
+  for (const phrase of enReboot.filter((p) => /test-results/.test(p))) {
+    if (/ne prouve rien/.test(phrase) || !/appartien|propriét|mtime/.test(phrase)) continue;
+    expect(phrase).toMatch(/\.playwright-artifacts-/);
+  }
+  // La migration renvoie à la même observation, après son reboot.
+  const migration = phrases(await sectionDuGuide(/Migration depuis l'unité provisoire/));
+  expect(
+    migration.some(
+      (phrase) =>
+        /\breboot\b/.test(phrase) &&
+        /`test-results\/\.playwright-artifacts-<N>\/`/.test(phrase) &&
+        /pendant l'exécution des tests e2e/.test(phrase) &&
+        /un dossier `test-results` seul ne prouve rien sur un job vert/.test(phrase),
+    ),
+    'étape 8 : artefacts temporaires observés pendant les tests e2e',
+  ).toBe(true);
+});
+
+// D77.4-an, review Codex 5, constat 3 : installer.sh ne relance le superviseur que s'il est activé
+// et si le passage est « installé ». La migration le vérifie avant et après.
+it('vérifie le superviseur activé avant la migration et actif après installer.sh (D77.4-an, review Codex 5)', async () => {
+  const installateur = await lire('ci/deploiement/installer.sh');
+  expect(installateur).toMatch(
+    /if \(\( code == 0 \)\) && \[\[ \$resultat == \*' installé' \]\]; then\s+if systemctl is-enabled --quiet "\$superviseur"; then\s+systemctl start "\$superviseur"/,
+  );
+  const section = await sectionDuGuide(/Migration depuis l'unité provisoire/);
+  const etapes = [...section.matchAll(/^\d+\.\s[\s\S]*?(?=^\d+\.\s|(?![\s\S]))/gm)].map(
+    ([texte]) => texte,
+  );
+  const etape = (numero: number) => etapes.find((texte) => texte.startsWith(`${numero}. `)) ?? '';
+  // Avant la migration : étape 1, avant le merge, le superviseur activé.
+  expect(etape(1)).toMatch(/`systemctl is-enabled aid-ci-statut\.service` répond `enabled`/);
+  expect(etape(1).indexOf('is-enabled')).toBeGreaterThan(
+    etape(1).indexOf('systemctl stop aid-ci-deploie.timer'),
+  );
+  expect(etape(1)).toMatch(/avant de merger/);
+  // Étape 6 : les deux conditions de la relance, puis l'état actif vérifié.
+  const six = etape(6);
+  expect(six).toMatch(/ne relance le superviseur que si/);
+  expect(six).toMatch(/finit par `installé`/);
+  expect(six).toMatch(/le superviseur est activé/);
+  expect(six).not.toMatch(/Si le résultat affiché finit par `installé`, il relance le superviseur/);
+  const actif = six.indexOf('`systemctl is-active aid-ci-statut.service` doit répondre `active`');
+  expect(actif).toBeGreaterThan(six.indexOf('installer.sh'));
+  expect(six.slice(actif)).toMatch(/ne pas passer à l'étape 7/);
+});
