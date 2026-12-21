@@ -14,6 +14,7 @@ import {
   type ConfigPublieur,
 } from './publieur.js';
 import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
+import { validerRevueStockee, type RevueDepot } from './revue-depot.js';
 import { validerBilanDepot, type BilanDepot } from './superviseur.js';
 import { construireVerdictDepot, type VerdictDepot } from './verdict-depot.js';
 
@@ -304,6 +305,29 @@ async function lireBilanValide(dossier: string, id: string, tete: string, emprei
   return null;
 }
 
+/**
+ * La revue du bilan (77.5.1), lue dans `revue.json` : `null` si elle est absente, invalide ou
+ * d'une autre identité que le bilan. Sans revue, aucun verdict n'est publié (D77.5-n).
+ */
+async function lireRevueDuBilan(dossier: string, bilan: BilanDepot): Promise<RevueDepot | null> {
+  try {
+    const lue = validerRevueStockee(
+      JSON.parse(await readFile(join(dossier, 'revue.json'), 'utf8')),
+    );
+    if (
+      lue?.depot === bilan.depot &&
+      lue.tete === bilan.tete &&
+      lue.main === bilan.main &&
+      lue.empreinte === bilan.empreinte
+    ) {
+      return { chemins: lue.chemins, trop_large: lue.trop_large, illisible: lue.illisible };
+    }
+  } catch {
+    // Une revue absente ou illisible ne donne aucun verdict.
+  }
+  return null;
+}
+
 async function lireResultatsDuBilan(
   dossier: string,
   bilan: BilanDepot,
@@ -361,12 +385,19 @@ async function verdictDeLaTete(
     if (!bilan) continue;
     const resultats = await lireResultatsDuBilan(dossier, bilan);
     if (!resultats || resultats.length === 0) continue;
+    const revue = await lireRevueDuBilan(dossier, bilan);
+    if (!revue) continue;
 
     const recence = Math.max(...resultats.map(({ fin }) => Date.parse(fin)));
     if (!Number.isFinite(recence)) continue;
     // `juge_le` est l'instant du dernier job : le verdict d'un même bilan ne change pas d'un
     // passage à l'autre, sans quoi la trace de publication ne retiendrait jamais rien.
-    const verdict = construireVerdictDepot(bilan, resultats, new Date(recence).toISOString());
+    const verdict = construireVerdictDepot(
+      bilan,
+      resultats,
+      new Date(recence).toISOString(),
+      revue,
+    );
     if (!verdict) continue;
 
     const mtime = await stat(join(dossier, 'bilan.json')).then(

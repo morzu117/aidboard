@@ -62,6 +62,7 @@ describe('inscription des dépôts dans la configuration (DM157, D77.4-b)', () =
         url: 'https://example.com/autre/depot',
         nomDepot: 'autre/depot',
         prefixe: '',
+        merge: 'blanc',
       },
     ]);
   }, 1000);
@@ -83,6 +84,7 @@ describe('inscription des dépôts dans la configuration (DM157, D77.4-b)', () =
         url: 'https://example.com/autre/depot.git',
         nomDepot: 'autre/depot',
         prefixe: 'equipe.x-1/',
+        merge: 'blanc',
       },
     ]);
   }, 1000);

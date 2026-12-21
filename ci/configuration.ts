@@ -38,7 +38,9 @@ const ID_DEPOT_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const PREFIXE_DEPOT_RE = /^[a-z0-9]+([._-][a-z0-9]+)*\/$/;
 const LONGUEUR_MAX_ID_DEPOT = 32;
 const MAX_DEPOTS = 20;
-const CHAMPS_DEPOT = ['id', 'url', 'prefixe'];
+const CHAMPS_DEPOT = ['id', 'url', 'prefixe', 'merge'];
+/** D77.5-a : `blanc` par défaut, le VPS juge et publie sans geste de l'App ; `actif` sinon. */
+const MODES_MERGE = ['blanc', 'actif'] as const;
 
 function depots(valeur: unknown, nomDepotPrincipal: string) {
   if (valeur === undefined) return [];
@@ -65,7 +67,10 @@ function depots(valeur: unknown, nomDepotPrincipal: string) {
       if (typeof prefixe !== 'string' || !PREFIXE_DEPOT_RE.test(prefixe)) throw new Error();
       prefixeDepot = prefixe;
     }
-    return { id, url: urlDepot.href, nomDepot, prefixe: prefixeDepot };
+    const { merge } = entree as Record<string, unknown>;
+    const modeMerge = merge === undefined ? 'blanc' : MODES_MERGE.find((mode) => mode === merge);
+    if (!modeMerge) throw new Error();
+    return { id, url: urlDepot.href, nomDepot, prefixe: prefixeDepot, merge: modeMerge };
   });
 }
 

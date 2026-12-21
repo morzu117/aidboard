@@ -228,3 +228,58 @@ La réparation du 18 décembre a recréé le processus pause hors d'un job, par 
 - Le journal d'un job : `journalctl --namespace=aid-ci _SYSTEMD_INVOCATION_ID=<invocation>`, où l'invocation est celle du résultat.
 - Le résultat : `/var/lib/aid-ci-statut/resultats/<SHA>/<job>.json`, au schéma `aid-ci-resultat/1`.
 - Le check run : sur la tête de la PR, publié par l'App, avec le même nom que le job.
+
+## Dépôts inscrits : mode de merge, revue et verdict v2 (77.5.1)
+
+### Le champ `merge`
+
+Chaque entrée de `depots` dans `/etc/aid-ci/config.json` accepte un champ facultatif `merge`, qui vaut `"blanc"` (par défaut) ou `"actif"`. Toute autre valeur arrête le service, comme un champ inconnu. Au 77.5.1, seul `blanc` a un effet : le VPS juge et publie le verdict, mais n'ouvre aucune PR, ne lit aucune demande et ne merge rien. `actif` est lu et validé, sans geste de l'App pour l'instant. Seul l'administrateur bascule un dépôt, puisque la configuration appartient à root.
+
+### La règle de diff, « oui humain requis »
+
+Au bilan d'une tête, le superviseur compare la tête à la base de fusion `merge-base(main, tête)`, avec `git diff --no-renames --name-only -z <base>..<tête>`. Un renommage compte des deux côtés : vers un chemin de la liste comme depuis lui. La liste est fermée :
+
+- `package.json`, à la racine comme dans un sous-dossier, seulement si la valeur JSON de sa clé `scripts` change. Un JSON illisible, d'un côté ou de l'autre, compte comme un changement ;
+- tout fichier dont le nom de base est `conftest.py`, `pytest.ini` ou `.npmrc` ;
+- `tox.ini` et `setup.cfg`, s'ils ont une section `[pytest]` ou `[tool:pytest]`, d'un côté ou de l'autre ;
+- `pyproject.toml`, si la configuration de pytest change. Sans analyseur TOML, la comparaison porte, par prudence, sur tout le fichier à partir de la ligne de la première mention de `pytest`, d'une clé échappée ou d'une chaîne sur plusieurs lignes ;
+- `playwright.config.*`, `vitest.config.*` et `jest.config.*` ;
+- `.aid/ci.json`, à la racine seulement.
+
+Chaque entrée se reconnaît à son nom de base, à la racine comme dans un sous-dossier, sauf `.aid/ci.json`. Un fichier lu au-delà de 1 Mio, un lien symbolique ou un sous-module comptent comme un changement. Les lockfiles, `setup.py`, `noxfile.py` et `Makefile` sont hors de la liste.
+
+Le calcul se fait sous `aid-ci-statut`, dans un dépôt nu propre à la revue, avec la discipline de la lecture de la déclaration : configuration système et globale neutralisées, PATH contrôlé, ni checkout ni hook. `main` et la tête sont récupérés par un fetch partiel `--filter=blob:none`, avec tout leur historique. Les seuls blobs lus, ceux des fichiers comparés, le sont par `git cat-file`. Aucun contenu de la branche n'est exécuté.
+
+La règle ne change ni l'exécution des jobs ni leur conclusion : `bilan.json` reste au schéma `aid-ci-bilan-depot/1`. La revue s'écrit à part, en mode 600, dans `revue.json`, à côté de `bilan.json` (`resultats/depots/<id>/<tête>/<empreinte>/`) :
+
+```json
+{
+  "schema": "aid-ci-revue-depot/1",
+  "depot": "<id>",
+  "tete": "<SHA>",
+  "main": "<SHA>",
+  "empreinte": "<SHA>",
+  "chemins": [],
+  "trop_large": false,
+  "illisible": false
+}
+```
+
+- `chemins` est trié et sans doublon.
+- Au-delà de 50 chemins, ou avec un chemin de plus de 1 024 octets, rien n'est tronqué : `chemins` est vide et `trop_large` vaut `true`.
+- Si le dépôt est injoignable, si la base de fusion ou un blob est introuvable, ou si git échoue, la revue est illisible : `chemins` est vide et `illisible` vaut `true`.
+
+Une revue valide, de même identité et lisible est réutilisée. Sinon, elle est recalculée au jugement suivant de la tête. Un bilan déjà sur disque ne relance aucun job : seule la revue manquante est calculée.
+
+### Le verdict `aid-ci-verdict/2`
+
+Le publieur ne publie un verdict qu'avec la `revue.json` de même identité que le bilan (dépôt, tête, main, empreinte). Sans elle, il ne publie rien, ni v1 ni v2. Le verdict v2 reprend les champs de la v1, et en ajoute trois, obligatoires :
+
+- `revue`, la revue telle qu'elle est écrite dans `revue.json`, sans son identité ;
+- `refus` et `fusion`, qui valent `null` au 77.5.1.
+
+La conclusion est celle du bilan, sauf quand tous les jobs sont `success` et que la revue n'est pas vide (chemins, `trop_large` ou `illisible`) : elle devient alors `action_required`. Un verdict `success` a toujours une revue vide.
+
+Seul un `action_required` dû à `revue.chemins` peut être levé par un humain. Il se reconnaît à `revue.chemins` non vide, `trop_large` et `illisible` à `false`, et aucun job `action_required`. Un `action_required` d'un job reste une panne de l'hôte.
+
+Le validateur partagé (`ci/verdict-depot-schema.ts`) accepte la v1 et la v2, et refuse toute clé inconnue ainsi qu'une v2 sans `revue`, `refus` ou `fusion`. AID continue de lire les verdicts v1.

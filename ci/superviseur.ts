@@ -26,6 +26,14 @@ import { lireDeclaration } from './lecture-declaration.js';
 import { JOUR_MS, purger } from './purge.js';
 import { validerResultat, type Resultat } from './resultat.js';
 import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
+import {
+  lireRevue,
+  REVUE_ILLISIBLE,
+  SCHEMA_REVUE_DEPOT,
+  validerRevueStockee,
+  type RevueDepot,
+} from './revue-depot.js';
+import { validerRevue } from './verdict-depot-schema.js';
 import { INVOCATION_RE, verdictUnite } from './verdict.js';
 
 /** Un dépôt inscrit (DM157) : son identifiant court, son URL et le préfixe de ses branches. */
@@ -80,6 +88,8 @@ interface ConfigSuperviseur {
   travailDeclarations?: string;
   maxBranchesParDepot?: number;
   alarmeAttenteMs?: number;
+  /** Le calcul de la revue d'une tête (77.5.1) ; `lireRevue` sur le dépôt inscrit par défaut. */
+  calculerRevue?: (tete: TeteDepot, signal?: AbortSignal) => Promise<RevueDepot>;
 }
 
 export { purger } from './purge.js';
@@ -486,6 +496,73 @@ export function validerBilanDepot(entree: unknown): BilanDepot | null {
   return { schema, depot, tete, main, empreinte, jobs: jobs as string[], conclusion };
 }
 
+/** La revue par défaut : lue sur le dépôt inscrit de la tête, illisible s'il n'est pas inscrit. */
+async function revueParDefaut(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+  signal?: AbortSignal,
+): Promise<RevueDepot> {
+  const depot = config.depots?.find(({ id }) => id === tete.depot);
+  if (!depot) return REVUE_ILLISIBLE;
+  return lireRevue(
+    { depot: depot.url, chemin: config.chemin, travail: config.travailDeclarations ?? tmpdir() },
+    tete.main,
+    tete.tete,
+    signal,
+  );
+}
+
+/**
+ * Écrit `revue.json` à côté de `bilan.json` (D77.5-n), sauf si une revue valide, de même
+ * identité et lisible y est déjà. Un calcul qui échoue ou rend une revue invalide s'écrit comme
+ * une revue illisible : jamais d'absence silencieuse, jamais de levée.
+ */
+async function assurerRevue(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+  signal?: AbortSignal,
+): Promise<void> {
+  const dossier = dossierEmpreinteDepot(config, tete);
+  const identite = {
+    depot: tete.depot,
+    tete: tete.tete,
+    main: tete.main,
+    empreinte: tete.empreinte,
+  };
+  try {
+    const stockee = validerRevueStockee(
+      JSON.parse(await readFile(join(dossier, 'revue.json'), 'utf8')),
+    );
+    if (
+      stockee?.depot === identite.depot &&
+      stockee.tete === identite.tete &&
+      stockee.main === identite.main &&
+      stockee.empreinte === identite.empreinte &&
+      !stockee.illisible
+    ) {
+      return;
+    }
+  } catch {
+    // Une revue absente ou illisible est calculée.
+  }
+  let revue: RevueDepot;
+  try {
+    const calculee = await (config.calculerRevue
+      ? config.calculerRevue(tete, signal)
+      : revueParDefaut(config, tete, signal));
+    revue = validerRevue(calculee) ?? REVUE_ILLISIBLE;
+  } catch {
+    revue = REVUE_ILLISIBLE;
+  }
+  await ecrireAtomique(dossier, 'revue.json', {
+    schema: SCHEMA_REVUE_DEPOT,
+    ...identite,
+    chemins: revue.chemins,
+    trop_large: revue.trop_large,
+    illisible: revue.illisible,
+  });
+}
+
 /**
  * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
  * puis le bilan de tête dès que tous les résultats sont définitifs.
@@ -542,6 +619,8 @@ export async function jugerTeteDepot(
     const valide = validerBilanDepot(bilan);
     if (!valide) throw new Error('Bilan de CI invalide');
     await ecrireAtomique(dossierEmpreinteDepot(config, tete), 'bilan.json', valide);
+    // La revue (77.5.1) ne change ni l'exécution des jobs ni leur conclusion.
+    await assurerRevue(config, tete, signal);
   }
   return resultats;
 }
