@@ -1451,11 +1451,11 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
     });
   }, 20_000);
 
-  // Cas 23 (review Codex, M3.2 — D77.4-x) : main avance sans changer la déclaration après un
-  // jugement partiel. L'identité d'un résultat réutilisable est dépôt, tête, empreinte et job :
-  // son main peut différer, puisque les mêmes étapes ont été jugées. Le job déjà jugé n'est donc
-  // pas relancé, le manquant l'est sous le nouveau main, et le bilan porte le main de la tête jugée.
-  it('réutilise le résultat d’un job quand main a avancé à empreinte constante', async () => {
+  // Cas 23 (review Codex, M3.2 — D77.4-x, RÉVISÉ par D77.5-w au 77.5.1) : main avance sans
+  // changer la déclaration après un jugement partiel. Le publieur exige que chaque résultat porte
+  // le main du bilan (M2) : un résultat d'un autre main n'est donc pas réutilisable. Le job déjà
+  // jugé sous l'ancien main est relancé sous le nouveau, et bilan et résultats portent tous ce main.
+  it('relance le job jugé sous un autre main, même à empreinte constante (D77.5-w)', async () => {
     const vue = await repriseDepuisBilanIncomplet(
       racine,
       outils,
@@ -1466,17 +1466,18 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
       true,
     );
     expect(vue.mainJuge).not.toBe(vue.mainInitial);
-    expect(vue.demarres.some((unite) => unite.endsWith('-lint.service'))).toBe(false);
-    expect(vue.demarres).toContain(
-      nomUniteDepot(
-        nomInstanceDepot({
-          depot: 'depot-main-avance',
-          tete: vue.sha,
-          main: vue.mainJuge,
-          job: 'tests',
-        }),
-      ),
-    );
+    for (const job of ['lint', 'tests']) {
+      expect(vue.demarres).toContain(
+        nomUniteDepot(
+          nomInstanceDepot({
+            depot: 'depot-main-avance',
+            tete: vue.sha,
+            main: vue.mainJuge,
+            job,
+          }),
+        ),
+      );
+    }
     expect(vue.bilan).toEqual({
       schema: 'aid-ci-bilan-depot/1',
       depot: 'depot-main-avance',
@@ -1493,7 +1494,8 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
       vue.empreinte,
       'lint',
     );
-    expect(lint).toMatchObject({ main: vue.mainInitial, journal: 'lint déjà jugé' });
+    expect(lint).toMatchObject({ main: vue.mainJuge });
+    expect(lint?.journal).not.toBe('lint déjà jugé');
   }, 20_000);
 
   // M3.3 : un jugement satisfait par des résultats déjà stockés se termine en quelques
