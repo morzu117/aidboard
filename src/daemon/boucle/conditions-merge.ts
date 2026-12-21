@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import type { ResumeVerdict } from './verdict-vps.js';
 
 interface GroupesMerge {
   livraison: { phase: string; categories: readonly string[]; planIntact: boolean };
@@ -14,16 +15,26 @@ interface GroupesMerge {
   };
   tetes: { locale: string; poussee: string; pr: string; propre: boolean };
   base: { sha: string; incluse: boolean };
-  ci: {
-    headRefOid: string;
-    mergeable: string;
-    checks: readonly { status: string; conclusion: string | null }[];
-  };
+  ci:
+    | {
+        headRefOid: string;
+        mergeable: string;
+        checks: readonly { status: string; conclusion: string | null }[];
+      }
+    | CiVps;
   sources: SourcesMerge;
   arret: { demande: boolean };
   pr: { brouillon: boolean; base: string; baseAttendue: string; fork: boolean };
   protection: { strict: boolean };
   isolation: { active: boolean };
+}
+
+/** La condition `ci` lue dans le verdict du VPS (D77.6-d) ; sans `source`, c'est le rollup de gh. */
+export interface CiVps {
+  source: 'vps';
+  lecture: 'absent' | 'illisible' | 'lu';
+  verdict: ResumeVerdict | null;
+  empreinteMain: string | null;
 }
 
 export interface SourcesMerge {
@@ -77,7 +88,21 @@ function memeTete(attendue: string, ...tetes: string[]): Evaluation {
   return tetes.every((tete) => tete === attendue);
 }
 
+function evaluerCiVps(ci: CiVps, tete: string): Evaluation {
+  if (ci.lecture === 'absent') return 'attendre';
+  if (ci.lecture !== 'lu' || !ci.verdict) return 'illisible';
+  if (!shaLisible(tete) || ci.verdict.tete !== tete) return 'illisible';
+  if (!shaLisible(ci.empreinteMain)) return 'illisible';
+  // DM157 : la déclaration de main a changé, le VPS rejugera la tête.
+  if (ci.empreinteMain !== ci.verdict.empreinte) return 'attendre';
+  if (ci.verdict.conclusion === 'success') return true;
+  if (ci.verdict.conclusion === 'failure' || ci.verdict.conclusion === 'action_required')
+    return false;
+  return 'illisible';
+}
+
 function evaluerCi(ci: GroupesMerge['ci'], tete: string): Evaluation {
+  if ('source' in ci) return evaluerCiVps(ci, tete);
   const teteConforme = memeTete(tete, ci.headRefOid);
   if (teteConforme !== true) return teteConforme;
   if (!texteLisible(ci.mergeable) || !Array.isArray(ci.checks)) return 'illisible';
