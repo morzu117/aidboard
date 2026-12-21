@@ -42,6 +42,7 @@ const paquet = [
   'Containerfile.labo',
   'Containerfile.node',
   'Containerfile.python',
+  'Containerfile.e2e',
   'docker-imbrique',
   'lanceur.mjs',
   'seccomp.json',

@@ -14,7 +14,7 @@ Podman lance chaque conteneur de job avec `--init` pour que son PID 1 récolte l
 
 | Chemin | Propriétaire | Mode | Contenu |
 |---|---|---|---|
-| `/opt/aid-ci/dist-ci/` | root | 755 | Le paquet construit depuis `main` : `lanceur.mjs`, `statut.mjs`, `seccomp.json`, `Containerfile`, `Containerfile.labo`, `docker-imbrique`. Les fichiers installés y sont lus par le lanceur, jamais ceux du checkout (DM131) |
+| `/opt/aid-ci/dist-ci/` | root | 755 | Le paquet construit depuis `main` : `lanceur.mjs`, `statut.mjs`, `seccomp.json`, `Containerfile`, `Containerfile.labo`, `Containerfile.node`, `Containerfile.python`, `Containerfile.e2e`, `docker-imbrique`. Les fichiers installés y sont lus par le lanceur, jamais ceux du checkout (DM131) |
 | `/opt/aid-ci/node/` | root | 755 | Node 22, installé pour la CI, hors de tout compte d'agent |
 | `/etc/aid-ci/config.json` | root | 644 | La configuration : dépôt, API, identifiants de l'App, chemins. Aucun secret |
 | `/var/lib/aid-ci/` | aid-ci | 711 | Le domicile d'`aid-ci` |
@@ -28,6 +28,14 @@ Podman lance chaque conteneur de job avec `--init` pour que son PID 1 récolte l
 | `/etc/systemd/journald@aid-ci.conf` | root | 644 | Les plafonds de l'espace de journal des jobs |
 
 `/var/lib/aid-ci` est en mode 711 pour que le superviseur puisse lire la place libre de `travail` (garde des 15 Go) sans pouvoir y lister ni y lire quoi que ce soit.
+
+## Images déclarables
+
+Dans `.aid/ci.json`, le champ `image` de chaque job accepte uniquement les valeurs suivantes.
+
+- `node20`, `node22` et `node24` pour les jobs Node.js.
+- `python3.10`, `python3.11`, `python3.12`, `python3.13` et `python3.14` pour les jobs Python avec uv.
+- `node22-uv-playwright` pour les tests e2e sous Node.js 22 qui utilisent Chromium et WebKit et lancent un serveur Python 3.12 avec uv.
 
 ## Installation
 
@@ -184,6 +192,11 @@ La règle polkit et les unités de base (`aid-ci-job@.service`, `aid-ci-statut.s
 n'en produit que les drop-ins. Après toute installation de la règle polkit, vérifier
 `journalctl -u polkit` : une règle illisible y est signalée, et `aid-ci-statut`
 perd alors ses verbes `start` et `stop`.
+
+Pour déployer `node22-uv-playwright`, relancer `ci/deploiement/installer.sh` en root
+depuis un clone vérifié de `main` qui contient la nouvelle recette. Le déployeur
+ne copiera `Containerfile.e2e` qu’après cette réinstallation, qui met à jour
+sa liste de fichiers dans `artefacts.py`.
 
 ## Redémarrages du noyau
 
