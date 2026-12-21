@@ -23,9 +23,10 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
  * suivant » : un nouvel appel de `jugerTeteDepot` sur la même tête. « Le tour continue » : la
  * boucle `superviser` juge un second dépôt inscrit après le premier, puis s'arrête sans erreur.
  *
- * D77.5-v : un bilan `aid-ci-bilan-depot/1` valide de même identité déjà sur disque ne relance
- * aucun job, même si un résultat individuel manque ou est illisible ; seule la revue manquante
- * est calculée, et le bilan reste tel quel.
+ * D77.5-v (révisé par l'orchestrateur, §10 du brief) : l'absence de revue ne relance jamais de
+ * job (D77.5-n, couvert par `superviseur-revue.test.ts`) ; un résultat individuel manquant ou
+ * illisible garde la règle M3 du 77.4.3b (le job est relancé), couverte par le cas 17 de
+ * `superviseur-depots.test.ts`. Aucun cas dédié ici.
  */
 
 interface RevueDepot {
@@ -344,33 +345,3 @@ describe('_revue.json impossible à écrire (D77.5-u)', { timeout: 20_000 }, () 
     expect(await lireJSON(join(dossier(second), '_revue.json'))).toEqual(revueJson(second, VIDE));
   });
 });
-
-describe(
-  'bilan v1 existant, résultat individuel manquant ou illisible (D77.5-v)',
-  { timeout: 20_000 },
-  () => {
-    it.each([
-      ['manquant', null],
-      ['illisible', '{ pas du json'],
-    ])('résultat de test %s : aucun job relancé, la revue est calculée', async (_l, contenu) => {
-      const tete = teteDepot();
-      await ecrireResultats(tete, ['test']);
-      if (contenu !== null) {
-        await writeFile(join(dossier(tete), 'test.json'), contenu, { mode: 0o600 });
-      }
-      const bilanStocke = bilanV1(tete);
-      await writeFile(join(dossier(tete), 'bilan.json'), JSON.stringify(bilanStocke), {
-        mode: 0o600,
-      });
-      const { appels, calcul } = calculFictif(TOUCHEE);
-      config.calculerRevue = calcul;
-
-      await api.jugerTeteDepot(tete, config);
-
-      expect(await appelsSystemd()).toBe('');
-      expect(appels).toHaveLength(1);
-      expect(await lireJSON(join(dossier(tete), 'bilan.json'))).toEqual(bilanStocke);
-      expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(revueJson(tete, TOUCHEE));
-    });
-  },
-);

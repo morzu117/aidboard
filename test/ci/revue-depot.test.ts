@@ -405,6 +405,13 @@ describe(
         { 'svc/pyproject.toml': PYPROJECT('-q') },
         ['svc/pyproject.toml'],
       ],
+      [
+        // D77.5-p : faux positif admis, un côté contient « pytest » et les octets diffèrent.
+        'pyproject.toml modifié hors de la table pytest, inchangée (faux positif admis, D77.5-p)',
+        {},
+        { 'pyproject.toml': PYPROJECT('-q', '2.0.0') },
+        ['pyproject.toml'],
+      ],
       // Liste étendue (§8, réponse 1).
       [
         '.aid/ci.json modifié',
@@ -495,11 +502,6 @@ describe('règle de diff : témoins négatifs (D77.5-b)', { timeout: 20_000 }, (
       'setup.cfg modifié sans section pytest d’aucun côté',
       {},
       { 'setup.cfg': '[metadata]\nname = autre\n' },
-    ],
-    [
-      'pyproject.toml modifié hors de la table pytest, inchangée',
-      {},
-      { 'pyproject.toml': PYPROJECT('-q', '2.0.0') },
     ],
     ['package-lock.json', {}, { 'package-lock.json': json({ lockfileVersion: 3 }) }],
     ['yarn.lock', {}, { 'yarn.lock': '# yarn\n' }],
