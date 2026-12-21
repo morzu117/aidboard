@@ -277,6 +277,9 @@ fi
 resultat=annulé:inventaire-de-l-hôte
 uid=$(id -u aid-ci)
 [[ $uid =~ ^[0-9]+$ && $uid != 0 ]]
+# 77.4.5 (D77.4-aq) : le gid d'aid-ci, pour lire pause.pid sous aid-ci ; jamais 0.
+gid=$(id -g aid-ci)
+[[ $gid =~ ^[1-9][0-9]*$ ]]
 runtime=/run/user/$uid
 IFS=: read -r _ _ _ _ _ domicile _ < <(getent passwd aid-ci-statut)
 chemin_sur() {
@@ -308,8 +311,12 @@ hote_pause=$nouveaux_drop_ins_pause/60-hote.conf
 {
     printf '[Unit]\nAfter=user-runtime-dir@%s.service\nRequires=user-runtime-dir@%s.service\n' \
         "$uid" "$uid"
+    # D77.4-ao : le gestionnaire utilisateur d'aid-ci crée le scope podman-pause-*.scope à
+    # chaque boot. Wants= et non Requires=.
+    printf 'Wants=user@%s.service\nAfter=user@%s.service\n' "$uid" "$uid"
     grep -vFx 'PrivateTmp=yes' "$hote"
     printf 'Environment=XDG_RUNTIME_DIR=%s\nEnvironment=AID_CI_UID=%s\n' "$runtime" "$uid"
+    printf 'Environment=AID_CI_GID=%s\n' "$gid"
     printf 'Environment=AID_CI_CATATONIT=%s\n' "$catatonit"
 } >"$hote_pause"
 # D77.4-af : la pause ne redémarre que si son drop-in ou son unité a changé. L'unité appliquée
@@ -413,7 +420,10 @@ debut_pause=${BASH_REMATCH[2]}
 # et pas un lien, 32 octets au plus sous timeout 5, un pid décimal suivi au plus d'un saut de ligne.
 fichier_pid=$racine$runtime/libpod/tmp/pause.pid
 # Review Codex 2, constat 4 : ouvert sans suivre de lien, puis vérifié sur le descripteur ouvert.
-octets_pid=$(timeout 5 python3 -I -c 'import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)' "$fichier_pid" | od -An -v -w64 -tu1) || annuler sonde
+# D77.4-aq : ouvert sous l'uid et le gid d'aid-ci, sans groupes supplémentaires : root n'ouvre
+# rien sous /run/user/<uid>/libpod. Un échec de la délégation annule, sans relecture en root.
+# Sous une racine de test, le PATH fournit le faux setpriv ; sous root, il est fixé (en tête).
+octets_pid=$(setpriv --reuid="$uid" --regid="$gid" --clear-groups timeout 5 python3 -I -c 'import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)' "$fichier_pid" | od -An -v -w64 -tu1) || annuler sonde
 read -r -a liste_pid <<<"$octets_pid"
 pid_lu=
 for i in "${!liste_pid[@]}"; do

@@ -11,6 +11,10 @@ Description=Processus pause de Podman pour la CI locale
 # Attention : systemctl restart de cette unité tue les conteneurs en cours, et Requires= arrête
 # ou redémarre avec elle les jobs et le superviseur. On ne la redémarre que sans job actif.
 # XDG_RUNTIME_DIR et AID_CI_UID viennent du drop-in 60-hote.conf produit par deploie.sh.
+# AID_CI_GID aussi (D77.4-aq) : le gid d'aid-ci, résolu par `id -g aid-ci` au déploiement.
+# Ce drop-in porte aussi Wants= et After=user@<uid>.service (D77.4-ao) : le gestionnaire
+# utilisateur d'aid-ci, qui crée le scope podman-pause-*.scope, est là à chaque boot. Wants= et
+# non Requires= : son arrêt n'emporte pas cette unité.
 # AID_CI_CATATONIT aussi : le binaire catatonit de Podman sur l'hôte, résolu au déploiement.
 
 [Service]
@@ -31,8 +35,12 @@ KillMode=control-group
 # getconf CLK_TCK) est écrit dans /run/aid-ci-pause/repere. ExecStartPost n'accepte que le
 # processus né après ce repère (starttime, champ 22 de stat, supérieure ou égale), d'exécutable
 # exactement AID_CI_CATATONIT (résolu par deploie.sh), de cmdline exactement « catatonit -P »
-# et d'uid réel AID_CI_UID. pause.pid, contrôlé par aid-ci, est ouvert par python3 -I sans suivre
-# de lien (O_NOFOLLOW, O_NONBLOCK) ; le descripteur ouvert doit être un fichier ordinaire (fstat)
+# et d'uid réel AID_CI_UID. D77.4-aq : root n'ouvre rien sous /run/user/<uid>/libpod, dossier
+# contrôlé par aid-ci (O_NOFOLLOW ne protège que le dernier composant). pause.pid est ouvert sous
+# l'uid et le gid d'aid-ci, sans groupes supplémentaires (setpriv --reuid --regid --clear-groups,
+# util-linux), par python3 -I sans suivre de lien (O_NOFOLLOW, O_NONBLOCK) ; un échec de cette
+# délégation compte comme un essai raté, jamais de repli en root. La lecture de /proc/<pid> et
+# l'écriture de l'identité restent en root. Le descripteur ouvert doit être un fichier ordinaire (fstat)
 # de 32 octets au plus, lu sous timeout 5 (review Codex 2, constat 4) : un pid décimal suivi au
 # plus d'un saut de ligne. Dix essais espacés de 0,2 s, puis échec fermé. ExecStartPost enregistre
 # alors `<pid> <starttime>` dans /run/aid-ci-pause/identite, propriété de root : la garde du
@@ -71,12 +79,14 @@ ExecStart=/usr/bin/podman unshare true
 ExecStartPost=+/bin/bash -euo pipefail -c 'uid="$$AID_CI_UID"; \
     exe="$$AID_CI_CATATONIT"; \
     [[ "$$uid" =~ ^[1-9][0-9]*$$ ]]; \
+    gid="$$AID_CI_GID"; \
+    [[ "$$gid" =~ ^[1-9][0-9]*$$ ]]; \
     [[ "$$exe" =~ ^/[A-Za-z0-9_./-]+$$ ]]; \
     repere="$$(cat -- /run/aid-ci-pause/repere)"; \
     [[ "$$repere" =~ ^[0-9]+$$ ]]; \
     fichier="/run/user/$$uid/libpod/tmp/pause.pid"; \
     verifier() { \
-        octets="$$(timeout 5 python3 -I -c "import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)" "$$fichier" | od -An -v -w64 -tu1)" || return 1; \
+        octets="$$(/usr/bin/setpriv --reuid="$$uid" --regid="$$gid" --clear-groups timeout 5 python3 -I -c "import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)" "$$fichier" | od -An -v -w64 -tu1)" || return 1; \
         read -r -a liste <<< "$$octets"; \
         pid=""; \
         for i in "$${!liste[@]}"; do \

@@ -45,6 +45,7 @@ Chaque étape se fait depuis le compte d'administration (DM129), jamais depuis u
 7. **Les unités.** Copier `ci/systemd/aid-ci-job@.service` et `ci/systemd/aid-ci-statut.service` dans `/etc/systemd/system/`, puis `systemctl daemon-reload`.
    - Copier aussi `ci/systemd/aid-ci-podman-pause.service` dans `/etc/systemd/system/` avec les deux autres, puis `systemctl enable --now aid-ci-podman-pause.service`. Cette unité crée au boot le processus pause de Podman, avant tout job (77.4.5). Elle tient son UID et son runtime du drop-in produit par le déployeur : sur un hôte neuf, elle échoue jusqu'au premier passage du déployeur, qui la démarre.
    - L'ordre est donc : l'unité pause et son drop-in (premier passage du déployeur), puis le démarrage et la vérification de la pause (section « Après un reboot »), et seulement ensuite la construction des images de l'étape 5. Tout `podman` lancé avant sous `aid-ci` crée un processus pause hors de l'unité : son `ExecStartPre` le tue au démarrage, avec tout autre processus `catatonit -P` d'`aid-ci`, enregistré ou non.
+   - Le drop-in de la pause porte aussi `Wants=` et `After=user@<UID>.service` (D77.4-ao) : le gestionnaire utilisateur d'`aid-ci`, que le linger de l'étape 2 démarre au boot, crée le scope `podman-pause-*.scope` avant que l'unité pause démarre, de la même façon à chaque boot. `Wants=` et non `Requires=` : un arrêt du gestionnaire utilisateur n'arrête pas l'unité pause. Il porte enfin `AID_CI_GID`, le gid d'`aid-ci` résolu par `id -g aid-ci`, sous lequel l'unité lit `pause.pid` (D77.4-aq).
 8. **La règle polkit.** Copier `ci/polkit/50-aid-ci.rules` dans `/etc/polkit-1/rules.d/`. Elle permet à `aid-ci-statut` les seuls verbes `start` et `stop`, sur les seules unités dont le nom suit `^aid-ci-job@[0-9a-f]{40}-[a-z0-9-]+\.service$`.
 9. **L'espace de journal des jobs** (DM137). Copier `ci/systemd/journald@aid-ci.conf` dans `/etc/systemd/`, puis démarrer `systemd-journald@aid-ci.socket`. Une fois le dossier `/var/log/journal/<machine-id>.aid-ci` créé, y poser une ACL de lecture pour `aid-ci-statut` et la même ACL par défaut (`setfacl -m u:aid-ci-statut:rX -m d:u:aid-ci-statut:r`). Vérifier sous `aid-ci-statut` que `journalctl --namespace=aid-ci` se lit, et que `journalctl` seul ne montre rien d'autre.
 10. **Vérification à blanc.** Sous `aid-ci-statut`, `systemctl start` d'une unité au nom valide est accepté. Un nom avec une espace, un autre suffixe ou le verbe `restart` sont refusés.
@@ -156,6 +157,20 @@ marqueur n'est publié qu'une fois les sondes passées et le superviseur relanc�
 annulation, même par une interruption qui suit sa publication, rétablit l'ancien
 marqueur ou son absence.
 
+Le drop-in de la pause porte aussi `Wants=` et `After=` sur `user@<UID>.service`, et
+`AID_CI_GID`, le gid d'`aid-ci` résolu par `id -g aid-ci` à l'inventaire : un gid nul,
+vide ou ambigu annule le passage (`annulé:inventaire-de-l-hôte`) avant toute bascule.
+La sonde, comme l'unité pause, ouvre `pause.pid` sous l'uid et le gid d'`aid-ci`, sans
+groupes supplémentaires (`setpriv --reuid --regid --clear-groups`, de util-linux) : root
+n'ouvre rien sous `/run/user/<UID>/libpod`, dossier qu'`aid-ci` contrôle. Un échec de
+cette délégation annule le passage (`annulé:sonde`), sans relecture en root ; la lecture
+de `/proc/<PID>` et de l'enregistrement reste à root.
+
+`deploie.sh` n'est mis à jour que par `installer.sh`, jamais par le timer : le timer
+relance le `deploie.sh` déjà installé dans `/opt/aid-ci-deploie/`, qui déploie le paquet
+de `main` sans se remplacer lui-même. Un changement de `ci/deploiement/` mergé n'agit
+donc qu'après le geste root de l'installateur.
+
 Le déployeur se met à jour en relançant l'installateur depuis un clone vérifié
 par l'administrateur. Pour modifier les unités de base `aid-ci-job@.service`
 et `aid-ci-statut.service`, la règle polkit ou la configuration journald,
@@ -180,10 +195,12 @@ Le noyau est la dernière barrière entre le code d'une PR et l'hôte (DM130). I
 job. Le lanceur ne le crée pas lui-même : il exige le processus enregistré par l'unité. Vérifier en root, avant de compter sur les jobs :
 
 - `systemctl status aid-ci-podman-pause.service` est `active (exited)`, sans processus : Podman range le processus pause dans un scope `podman-pause-*.scope` du gestionnaire utilisateur d'`aid-ci`, hors de l'unité.
+- `systemctl is-active user@<UID>.service` donne `active` : le gestionnaire utilisateur d'`aid-ci`, que le drop-in de la pause attend (`Wants=` et `After=`), tourne et porte le scope de la pause.
 - `/run/aid-ci-pause/identite`, propriété de root, contient `<PID> <STARTTIME>`, et `/run/user/<UID>/libpod/tmp/pause.pid` contient le même `<PID>`.
 - `readlink /proc/<PID>/exe` donne le `AID_CI_CATATONIT` du drop-in, `/proc/<PID>/cmdline` vaut `catatonit -P`, et `<STARTTIME>` n'est pas inférieure au contenu de `/run/aid-ci-pause/repere`. L'unité l'a vérifié avant d'enregistrer ; un échec de ces vérifications fait échouer l'unité.
 - Le champ 22 de `/proc/<PID>/stat` vaut `<STARTTIME>`, la ligne `Uid:` de `/proc/<PID>/status` commence par l'UID d'`aid-ci`, et `/proc/<PID>/root/tmp` existe.
 - Deux jobs à la suite passent pasta.
+- La preuve d'écriture par le conteneur (relecture du lab) : faire rejuger une PR d'aidboard, en poussant une nouvelle tête sur une PR ouverte. Pendant son job `e2e`, et avant sa fin, car le lanceur supprime la copie de travail en fin de job : `systemctl status aid-ci-job@<SHA>-e2e.service` montre son `podman run`, dont le `--volume <copie>:/src` désigne la copie de travail de ce job sous `/var/lib/aid-ci/travail`. Dans cette copie, `stat -c '%U %y' <copie>/node_modules` doit montrer que `node_modules` existe, appartient à `aid-ci`, et que son mtime est postérieur au début du job (`systemctl show -p ActiveEnterTimestamp aid-ci-job@<SHA>-e2e.service`). De même pour les traces e2e : le dossier `test-results` que Playwright écrit dans la même copie pendant `npm run gate:e2e`, qui doit appartenir à `aid-ci` avec un mtime postérieur au début du job. Un verdict vert seul ne suffit pas : des gates qui auraient tourné sur un cache ne prouveraient pas que le conteneur écrit dans sa copie.
 
 Si un point manque, deux échecs se distinguent. Si l'unité pause a échoué à démarrer, `Requires=` et `After=` empêchent le démarrage des jobs : échec de dépendance systemd, le lanceur ne tourne pas et n'écrit aucun message, et c'est `systemctl status aid-ci-podman-pause.service` qui donne la cause. Si l'unité est active mais que sa pause manque ou n'est plus la sienne, c'est la garde du lanceur qui échoue : le job finit en panne de l'hôte, avec « Processus pause de Podman absent, hors de son unité, ou /tmp perdu » dans son journal. Le lanceur ne relance pas le processus pause. Arrêter `aid-ci-statut.service`, vérifier qu'aucun job n'est actif, puis `systemctl restart aid-ci-podman-pause.service` et redémarrer le superviseur.
 
@@ -195,13 +212,16 @@ Deux limites de la vérification sont admises. Le repère de temps a la granular
 
 ## Migration depuis l'unité provisoire
 
-La réparation du 18 décembre a recréé le processus pause hors d'un job, par l'unité transitoire `aid-ci-pause-provisoire`. Pour passer à l'unité dédiée, en root :
+La réparation du 18 décembre a recréé le processus pause hors d'un job, par l'unité transitoire `aid-ci-pause-provisoire`. Le passage à l'unité dédiée est une procédure de Julien, en root, depuis le compte d'administration. Les étapes se font dans cet ordre, sans en sauter : l'étape 1 avant le merge de la PR du 77.4.5, l'étape 2 est ce merge, et toutes les suivantes après lui. Une étape ne commence que si la précédente a réussi ; en cas d'échec, s'arrêter et ne pas improviser la suite.
 
-1. `systemctl stop aid-ci-statut.service`, puis vérifier qu'aucune unité `aid-ci-job@` n'est active.
-2. Copier l'unité pause comme à l'étape 7 de l'installation, puis `systemctl daemon-reload` et `systemctl enable aid-ci-podman-pause.service`, sans encore la démarrer.
-3. Arrêter l'unité provisoire : `systemctl stop aid-ci-pause-provisoire.service`. Son arrêt ne tue pas le processus pause, rangé hors de son cgroup. Ne pas le tuer à la main en root : c'est l'`ExecStartPre` de l'unité pause, exécuté sous `aid-ci`, qui le tue à son démarrage, à l'étape suivante.
-4. `systemctl start aid-ci-deploie.service` : le déployeur produit le drop-in de la pause, démarre l'unité et la sonde. Si le drop-in existait déjà, `systemctl restart aid-ci-podman-pause.service`.
-5. Faire les vérifications de la section « Après un reboot », puis `systemctl start aid-ci-statut.service`.
+1. **Avant le merge de la PR**, arrêter le timer du déployeur : `systemctl stop aid-ci-deploie.timer`. Attendre ensuite que `systemctl is-active aid-ci-deploie.service` réponde `inactive` ou `failed` : un passage en cours se termine. Sans cet arrêt, l'ancien timer déploierait, dans les dix minutes qui suivent le merge, le nouveau `dist-ci` de `main`, dont la garde exige `/run/aid-ci-pause/identite`, que seule l'unité pause écrit : tous les jobs tomberaient en panne de l'hôte. Jusqu'au merge, la CI continue de juger avec le paquet en place.
+2. **Le merge, puis un clone vérifié.** Merger la PR du 77.4.5 sur GitHub, hors de l'hôte. Puis, sur l'hôte, faire un clone propre de `main` dans un dossier neuf, et vérifier que sa tête (`git -C <clone> rev-parse HEAD`) est exactement le commit de merge que GitHub affiche pour la PR. `<clone>` désigne ce dossier dans toute la suite.
+3. `systemctl stop aid-ci-statut.service`, puis vérifier qu'aucune unité `aid-ci-job@` n'est active : `systemctl list-units --plain --no-legend --state=active,activating,deactivating,reloading 'aid-ci-job@*.service'` n'affiche rien. Sinon, attendre la fin des jobs en cours et refaire cette vérification.
+4. Copier les trois unités du clone dans `/etc/systemd/system/`, propriété de root, en mode 644 : `install -o root -g root -m 0644 <clone>/ci/systemd/aid-ci-job@.service <clone>/ci/systemd/aid-ci-statut.service <clone>/ci/systemd/aid-ci-podman-pause.service /etc/systemd/system/`. Puis `systemctl daemon-reload`, puis `systemctl enable aid-ci-podman-pause.service`, sans la démarrer : son drop-in n'est produit par le déployeur qu'à l'étape 6.
+5. Arrêter l'unité provisoire : `systemctl stop aid-ci-pause-provisoire.service`. Son arrêt ne tue pas le processus pause, rangé hors de son cgroup. Ne pas le tuer à la main en root : c'est l'`ExecStartPre` de l'unité pause, exécuté sous `aid-ci`, qui le tue à son démarrage, à l'étape suivante.
+6. Lancer l'installateur du clone : `bash <clone>/ci/deploiement/installer.sh <clone>`. Ne pas démarrer à sa place le service du déployeur : le `deploie.sh` installé dans `/opt/aid-ci-deploie/` est l'ancien, que le timer ne met pas à jour, et il ne produit pas le drop-in de la pause. L'installateur arrête le timer, installe le nouveau `deploie.sh`, arrête le superviseur, puis fait un passage du déployeur : drop-in de la pause, démarrage de l'unité pause et sonde. Si le résultat affiché finit par `installé`, il relance le superviseur ; dans tous les cas, il réactive le timer. Si le résultat n'est pas `installé`, le superviseur reste arrêté : s'arrêter là, lire `journalctl -u aid-ci-deploie.service` et `systemctl status aid-ci-podman-pause.service`, et ne pas passer à l'étape 7.
+7. Faire toutes les vérifications de la section « Après un reboot », sans attendre de redémarrage : le gestionnaire utilisateur d'`aid-ci`, l'unité pause, son enregistrement et `pause.pid`, deux jobs à la suite qui passent pasta, et la preuve d'écriture par le conteneur.
+8. Un reboot, au calendrier fixé avec Julien (section « Redémarrages du noyau »), puis de nouveau toutes les vérifications de « Après un reboot », preuve du lab comprise : faire rejuger une PR d'aidboard et, pendant son job `e2e`, constater dans la copie de travail de ce job sous `/var/lib/aid-ci/travail` que `node_modules` existe, appartient à `aid-ci` et a un mtime postérieur au début du job, et de même pour les traces e2e. Un verdict vert seul ne suffit pas.
 
 ## Vérifier un verdict
 
