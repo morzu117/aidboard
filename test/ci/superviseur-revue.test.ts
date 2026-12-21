@@ -15,12 +15,12 @@ import { validerBilanDepot } from '../../ci/superviseur.js';
  * `lireRevue` (`ci/revue-depot.ts`) sur l'URL du dépôt inscrit `tete.depot` de `config.depots`,
  * avec `config.chemin` et `config.travailDeclarations ?? tmpdir()`.
  *
- * Choix du testeur (format, D77.5-n) : la revue s'écrit à part, dans `revue.json`, à côté de
+ * Choix du testeur (format, D77.5-n) : la revue s'écrit à part, dans `_revue.json`, à côté de
  * `bilan.json` (`<resultats>/depots/<id>/<tête>/<empreinte>/`), en mode 600 :
  *   { schema: 'aid-ci-revue-depot/1', depot, tete, main, empreinte,
  *     chemins: string[], trop_large: boolean, illisible: boolean }
  * Le bilan garde le schéma `aid-ci-bilan-depot/1`, sans champ de revue, et la conclusion des
- * seuls jobs. Une `revue.json` valide, de même identité et lisible, est réutilisée sans nouveau
+ * seuls jobs. Une `_revue.json` valide, de même identité et lisible, est réutilisée sans nouveau
  * calcul ; sinon la revue est (re)calculée. Un calcul qui échoue, ou qui rend une revue
  * invalide, s'écrit comme une revue illisible : jamais d'absence silencieuse, jamais `success`,
  * et `jugerTeteDepot` ne lève pas pour autant.
@@ -182,7 +182,7 @@ afterEach(async () => {
 }, 20_000);
 
 describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout: 20_000 }, () => {
-  it('jobs déjà définitifs et revue non vide : aucun job relancé, revue.json écrit, bilan inchangé', async () => {
+  it('jobs déjà définitifs et revue non vide : aucun job relancé, _revue.json écrit, bilan inchangé', async () => {
     const tete = teteDepot();
     await ecrireResultats(tete);
     const { appels, calcul } = calculFictif(REVUE_TOUCHEE);
@@ -202,12 +202,12 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
     const bilan = await lireJSON(join(dossier(tete), 'bilan.json'));
     expect(bilan).toEqual(bilanV1(tete, 'success'));
     expect(validerBilanDepot(bilan)).toEqual(bilan);
-    const chemin = join(dossier(tete), 'revue.json');
+    const chemin = join(dossier(tete), '_revue.json');
     expect(await lireJSON(chemin)).toEqual(revueJson(tete, REVUE_TOUCHEE));
     expect((await stat(chemin)).mode & 0o777).toBe(0o600);
   });
 
-  it('revue vide : revue.json écrit aussi, avec des chemins vides', async () => {
+  it('revue vide : _revue.json écrit aussi, avec des chemins vides', async () => {
     const tete = teteDepot();
     await ecrireResultats(tete);
     config.calculerRevue = calculFictif({
@@ -216,7 +216,7 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
       illisible: false,
     }).calcul;
     await api.jugerTeteDepot(tete, config);
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(
       revueJson(tete, { chemins: [], trop_large: false, illisible: false }),
     );
   });
@@ -236,23 +236,23 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
     expect(await appelsSystemd()).toBe('');
     expect(appels).toHaveLength(1);
     expect(await lireJSON(join(dossier(tete), 'bilan.json'))).toEqual(bilanStocke);
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(
       revueJson(tete, REVUE_TOUCHEE),
     );
   });
 
-  it('une revue.json valide de même identité est réutilisée, sans nouveau calcul', async () => {
+  it('une _revue.json valide de même identité est réutilisée, sans nouveau calcul', async () => {
     const tete = teteDepot();
     await ecrireResultats(tete);
     const stockee = revueJson(tete, REVUE_TOUCHEE);
-    await writeFile(join(dossier(tete), 'revue.json'), JSON.stringify(stockee), { mode: 0o600 });
+    await writeFile(join(dossier(tete), '_revue.json'), JSON.stringify(stockee), { mode: 0o600 });
     const { appels, calcul } = calculFictif({ chemins: [], trop_large: false, illisible: false });
     config.calculerRevue = calcul;
 
     await api.jugerTeteDepot(tete, config);
 
     expect(appels).toHaveLength(0);
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(stockee);
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(stockee);
   });
 
   it.each([
@@ -264,12 +264,12 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
     ['à clé inconnue', (t: TeteDepot) => ({ ...revueJson(t, REVUE_TOUCHEE), motif: 'x' })],
     ['d’un autre schéma', (t: TeteDepot) => ({ ...revueJson(t, REVUE_TOUCHEE), schema: 'x/1' })],
     ['illisible en JSON', () => '{ pas du json'],
-  ])('une revue.json %s est recalculée', async (_label, fabriquer) => {
+  ])('une _revue.json %s est recalculée', async (_label, fabriquer) => {
     const tete = teteDepot();
     await ecrireResultats(tete);
     const contenu = fabriquer(tete);
     await writeFile(
-      join(dossier(tete), 'revue.json'),
+      join(dossier(tete), '_revue.json'),
       typeof contenu === 'string' ? contenu : JSON.stringify(contenu),
       { mode: 0o600 },
     );
@@ -280,7 +280,7 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
     await api.jugerTeteDepot(tete, config);
 
     expect(appels).toHaveLength(1);
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(revueJson(tete, vide));
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(revueJson(tete, vide));
   });
 
   it('un calcul de revue qui échoue s’écrit comme une revue illisible, sans faire lever le jugement', async () => {
@@ -291,7 +291,7 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
     await expect(api.jugerTeteDepot(tete, config)).resolves.toBeDefined();
 
     expect(await lireJSON(join(dossier(tete), 'bilan.json'))).toEqual(bilanV1(tete, 'success'));
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(revueJson(tete, ILLISIBLE));
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(revueJson(tete, ILLISIBLE));
   });
 
   it.each([
@@ -310,7 +310,7 @@ describe('revue calculée au bilan d’une tête (D77.5-b, D77.5-n)', { timeout:
     await ecrireResultats(tete);
     config.calculerRevue = calculFictif(rendue as RevueDepot).calcul;
     await api.jugerTeteDepot(tete, config);
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(revueJson(tete, ILLISIBLE));
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(revueJson(tete, ILLISIBLE));
   });
 });
 
@@ -370,7 +370,7 @@ describe('calcul par défaut, sur le dépôt inscrit (D77.5-m)', { timeout: 30_0
 
     expect(await appelsSystemd()).toBe('');
     expect(await lireJSON(join(dossier(tete), 'bilan.json'))).toEqual(bilanV1(tete, 'success'));
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(
       revueJson(tete, { chemins: ['tests/conftest.py'], trop_large: false, illisible: false }),
     );
   });
@@ -382,6 +382,6 @@ describe('calcul par défaut, sur le dépôt inscrit (D77.5-m)', { timeout: 30_0
 
     await api.jugerTeteDepot(tete, config);
 
-    expect(await lireJSON(join(dossier(tete), 'revue.json'))).toEqual(revueJson(tete, ILLISIBLE));
+    expect(await lireJSON(join(dossier(tete), '_revue.json'))).toEqual(revueJson(tete, ILLISIBLE));
   });
 });

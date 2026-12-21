@@ -95,7 +95,7 @@ async function ecrireBilan(id: string, tete: string, empreinte: string, bilan: o
   await writeFile(join(dossier, 'bilan.json'), JSON.stringify(bilan), { mode: 0o600 });
   // 77.5.1 : une revue valide et vide, de même identité que le bilan, sans quoi rien ne se publie.
   await writeFile(
-    join(dossier, 'revue.json'),
+    join(dossier, '_revue.json'),
     JSON.stringify({
       schema: 'aid-ci-revue-depot/1',
       depot: id,

@@ -11,8 +11,8 @@ import { validerVerdictDepot } from '../../ci/verdict-depot-schema.js';
  * `refus: null` et `fusion: null` (D77.5-c, D77.5-o), et aucun verdict n'est publié sans revue
  * calculée (D77.5-n).
  *
- * Choix du testeur : le publieur lit `revue.json` à côté de `bilan.json` (format fixé dans
- * `superviseur-revue.test.ts`) ; une `revue.json` absente, invalide ou d'une autre identité que
+ * Choix du testeur : le publieur lit `_revue.json` à côté de `bilan.json` (format fixé dans
+ * `superviseur-revue.test.ts`) ; une `_revue.json` absente, invalide ou d'une autre identité que
  * le bilan (dépôt, tête, main, empreinte) ne donne aucun verdict pour ce bilan, ni v1 ni v2.
  */
 
@@ -141,7 +141,7 @@ async function ecrireTete(
 
 async function ecrireRevue(revue: unknown): Promise<void> {
   await writeFile(
-    join(dossier(), 'revue.json'),
+    join(dossier(), '_revue.json'),
     typeof revue === 'string' ? revue : JSON.stringify(revue),
     { mode: 0o600 },
   );
@@ -194,7 +194,7 @@ function publie(): Record<string, unknown> {
 }
 
 describe('publication du verdict aid-ci-verdict/2 (D77.5-c, D77.5-n)', { timeout: 20_000 }, () => {
-  it('sans revue.json : rien n’est publié, aucune écriture', async () => {
+  it('sans _revue.json : rien n’est publié, aucune écriture', async () => {
     await ecrireTete();
     expect(await api.publierDepots(config)).toBe(0);
     expect(ecritures).toBe(0);
@@ -265,7 +265,7 @@ describe('publication du verdict aid-ci-verdict/2 (D77.5-c, D77.5-n)', { timeout
       revueJson({ chemins: ['b', 'a'], trop_large: false, illisible: false }),
     ],
     ['illisible en JSON', '{ pas du json'],
-  ])('revue.json %s : rien n’est publié', async (_l, revue) => {
+  ])('_revue.json %s : rien n’est publié', async (_l, revue) => {
     await ecrireTete();
     await ecrireRevue(revue);
     expect(await api.publierDepots(config)).toBe(0);
