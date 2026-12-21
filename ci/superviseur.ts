@@ -70,6 +70,7 @@ const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 50;
 const AVERTISSEMENT_DECLARATION = 'Déclaration de CI absente ou invalide sur main du dépôt';
 const AVERTISSEMENT_PLAFOND = 'Branches au-delà du plafond ignorées pour le dépôt';
 const AVERTISSEMENT_ATTENTE = 'Tête candidate en attente de jugement depuis trop longtemps';
+const AVERTISSEMENT_REVUE = 'Revue de CI non écrite, nouvelle tentative au prochain jugement';
 const ALARME_ATTENTE_MS_DEFAUT = 2 * 60 * 60_000;
 
 interface ConfigSuperviseur {
@@ -513,15 +514,17 @@ async function revueParDefaut(
 }
 
 /**
- * Écrit `revue.json` à côté de `bilan.json` (D77.5-n), sauf si une revue valide, de même
- * identité et lisible y est déjà. Un calcul qui échoue ou rend une revue invalide s'écrit comme
- * une revue illisible : jamais d'absence silencieuse, jamais de levée.
+ * Écrit `_revue.json` à côté de `bilan.json` (D77.5-n, D77.5-q), sauf si une revue valide, de
+ * même identité et lisible y est déjà. Un calcul qui échoue ou rend une revue invalide s'écrit
+ * comme une revue illisible : jamais d'absence silencieuse, jamais de levée. Rend `false` si
+ * l'écriture échoue (D77.5-u) : le fichier manque, rien n'est publié, le jugement suivant
+ * retente.
  */
 async function assurerRevue(
   config: ConfigSuperviseur,
   tete: TeteDepot,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
   const dossier = dossierEmpreinteDepot(config, tete);
   const identite = {
     depot: tete.depot,
@@ -531,7 +534,7 @@ async function assurerRevue(
   };
   try {
     const stockee = validerRevueStockee(
-      JSON.parse(await readFile(join(dossier, 'revue.json'), 'utf8')),
+      JSON.parse(await readFile(join(dossier, '_revue.json'), 'utf8')),
     );
     if (
       stockee?.depot === identite.depot &&
@@ -540,7 +543,7 @@ async function assurerRevue(
       stockee.empreinte === identite.empreinte &&
       !stockee.illisible
     ) {
-      return;
+      return true;
     }
   } catch {
     // Une revue absente ou illisible est calculée.
@@ -554,23 +557,32 @@ async function assurerRevue(
   } catch {
     revue = REVUE_ILLISIBLE;
   }
-  await ecrireAtomique(dossier, 'revue.json', {
-    schema: SCHEMA_REVUE_DEPOT,
-    ...identite,
-    chemins: revue.chemins,
-    trop_large: revue.trop_large,
-    illisible: revue.illisible,
-  });
+  try {
+    await ecrireAtomique(dossier, '_revue.json', {
+      schema: SCHEMA_REVUE_DEPOT,
+      ...identite,
+      chemins: revue.chemins,
+      trop_large: revue.trop_large,
+      illisible: revue.illisible,
+    });
+  } catch {
+    // Texte fixe : aucun chemin du disque, aucun contenu venu du dépôt.
+    console.warn(AVERTISSEMENT_REVUE);
+    return false;
+  }
+  return true;
 }
 
 /**
  * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
  * puis le bilan de tête dès que tous les résultats sont définitifs.
+ * `suivi.revueEcrite` passe à `false` si `_revue.json` n'a pas pu être écrit (D77.5-u).
  */
 export async function jugerTeteDepot(
   tete: TeteDepot,
   config: ConfigSuperviseur,
   signal?: AbortSignal,
+  suivi?: { revueEcrite: boolean },
 ): Promise<ResultatDepot[]> {
   const resultats: ResultatDepot[] = [];
   for (const job of tete.jobs) {
@@ -620,7 +632,8 @@ export async function jugerTeteDepot(
     if (!valide) throw new Error('Bilan de CI invalide');
     await ecrireAtomique(dossierEmpreinteDepot(config, tete), 'bilan.json', valide);
     // La revue (77.5.1) ne change ni l'exécution des jobs ni leur conclusion.
-    await assurerRevue(config, tete, signal);
+    const ecrite = await assurerRevue(config, tete, signal);
+    if (suivi) suivi.revueEcrite = ecrite;
   }
   return resultats;
 }
@@ -996,8 +1009,9 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
           const controleur = new AbortController();
           const signalJugement = AbortSignal.any([signalBoucle, controleur.signal]);
           const teteDepot = decision.tetes.get(action.cle);
+          const suivi = { revueEcrite: true };
           const juge = teteDepot
-            ? jugerTeteDepot(teteDepot, config, signalJugement)
+            ? jugerTeteDepot(teteDepot, config, signalJugement, suivi)
             : jugerTete(action.cle, config, signalJugement);
           const fin = juge
             .then((resultats: readonly Bilan[]) => {
@@ -1011,6 +1025,18 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
                 // Report : surtout pas de réveil. Le jugement a rendu la main aussitôt, et un
                 // délai de réessai court relancerait la découverte git sans la moindre pause —
                 // le tour suivant attend `intervalleMs`, comme avant.
+                etat = reporter(
+                  etat,
+                  action.cle,
+                  maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                );
+                return;
+              }
+              if (!suivi.revueEcrite) {
+                // D77.5-u : la revue n'a pas pu être écrite, la tête n'est pas terminée. Elle est
+                // rejugée après le délai de réessai ; ses résultats définitifs sur disque ne
+                // relancent aucun job (D77.5-n), et le délai laisse passer les autres têtes si
+                // l'écriture échoue encore.
                 etat = reporter(
                   etat,
                   action.cle,

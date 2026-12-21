@@ -44,6 +44,9 @@ interface Candidat {
   verdict: VerdictDepot;
   recence: number;
   mtime: number;
+  dossier: string;
+  bilan: BilanDepot;
+  resultats: ResultatDepot[];
 }
 
 /**
@@ -306,13 +309,13 @@ async function lireBilanValide(dossier: string, id: string, tete: string, emprei
 }
 
 /**
- * La revue du bilan (77.5.1), lue dans `revue.json` : `null` si elle est absente, invalide ou
+ * La revue du bilan (77.5.1), lue dans `_revue.json` (D77.5-q) : `null` si elle est absente, invalide ou
  * d'une autre identité que le bilan. Sans revue, aucun verdict n'est publié (D77.5-n).
  */
 async function lireRevueDuBilan(dossier: string, bilan: BilanDepot): Promise<RevueDepot | null> {
   try {
     const lue = validerRevueStockee(
-      JSON.parse(await readFile(join(dossier, 'revue.json'), 'utf8')),
+      JSON.parse(await readFile(join(dossier, '_revue.json'), 'utf8')),
     );
     if (
       lue?.depot === bilan.depot &&
@@ -362,6 +365,8 @@ async function lireResultatsDuBilan(
  * Le verdict à publier pour une tête : celui du bilan le plus récent (D77.4-z), c'est-à-dire
  * celui dont le plus grand `fin` de ses jobs est le plus tardif, le mtime de `bilan.json`
  * départageant les ex æquo. Un bilan invalide ou dont le verdict ne se construit pas est ignoré.
+ * La revue n'entre pas dans ce choix (D77.5-t) : elle est exigée ensuite, pour le bilan retenu
+ * seul ; si elle manque ou ne correspond pas, rien n'est publié, jamais un bilan plus ancien.
  */
 async function verdictDeLaTete(
   dossierDepot: string,
@@ -385,19 +390,12 @@ async function verdictDeLaTete(
     if (!bilan) continue;
     const resultats = await lireResultatsDuBilan(dossier, bilan);
     if (!resultats || resultats.length === 0) continue;
-    const revue = await lireRevueDuBilan(dossier, bilan);
-    if (!revue) continue;
 
     const recence = Math.max(...resultats.map(({ fin }) => Date.parse(fin)));
     if (!Number.isFinite(recence)) continue;
     // `juge_le` est l'instant du dernier job : le verdict d'un même bilan ne change pas d'un
     // passage à l'autre, sans quoi la trace de publication ne retiendrait jamais rien.
-    const verdict = construireVerdictDepot(
-      bilan,
-      resultats,
-      new Date(recence).toISOString(),
-      revue,
-    );
+    const verdict = construireVerdictDepot(bilan, resultats, new Date(recence).toISOString());
     if (!verdict) continue;
 
     const mtime = await stat(join(dossier, 'bilan.json')).then(
@@ -409,10 +407,18 @@ async function verdictDeLaTete(
       recence > meilleur.recence ||
       (recence === meilleur.recence && mtime > meilleur.mtime)
     ) {
-      meilleur = { verdict, recence, mtime };
+      meilleur = { verdict, recence, mtime, dossier, bilan, resultats };
     }
   }
-  return meilleur?.verdict ?? null;
+  if (!meilleur) return null;
+  const revue = await lireRevueDuBilan(meilleur.dossier, meilleur.bilan);
+  if (!revue) return null;
+  return construireVerdictDepot(
+    meilleur.bilan,
+    meilleur.resultats,
+    new Date(meilleur.recence).toISOString(),
+    revue,
+  );
 }
 
 function empreinteVerdict(contenu: string): string {

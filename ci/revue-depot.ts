@@ -24,7 +24,7 @@ const executer = promisify(execFile);
 /** La revue d'une tête : `{ chemins, trop_large, illisible }`, clés exactes. */
 export type RevueDepot = RevueVerdict;
 
-/** Le fichier `revue.json`, à côté de `bilan.json` (D77.5-n). */
+/** Le fichier `_revue.json`, à côté de `bilan.json` (D77.5-n, D77.5-q). */
 export const SCHEMA_REVUE_DEPOT = 'aid-ci-revue-depot/1';
 
 export interface RevueDepotStockee extends RevueVerdict {
@@ -58,7 +58,7 @@ const REVUE_TROP_LARGE: RevueDepot = Object.freeze({
   illisible: false,
 });
 
-/** Accepte un `revue.json` strictement conforme à `aid-ci-revue-depot/1` et en rend une copie. */
+/** Accepte un `_revue.json` strictement conforme à `aid-ci-revue-depot/1` et en rend une copie. */
 export function validerRevueStockee(entree: unknown): RevueDepotStockee | null {
   if (!entree || typeof entree !== 'object' || Array.isArray(entree)) return null;
   if (
@@ -142,36 +142,61 @@ function regle(chemin: string): Regle | null {
   return null;
 }
 
-/** Un côté d'un fichier comparé : absent, lisible, ou autre (lien, sous-module, trop gros). */
+/**
+ * Un côté d'un fichier comparé : absent, lu, ou autre (lien, sous-module, trop gros). Un blob lu
+ * garde ses octets ; son texte vaut `null` s'il n'est pas de l'UTF-8 strict (D77.5-r).
+ */
 type Cote =
   | { readonly etat: 'absent' }
   | { readonly etat: 'autre' }
-  | { readonly etat: 'texte'; readonly texte: string };
+  | { readonly etat: 'texte'; readonly octets: Buffer; readonly texte: string | null };
 
 const ABSENT: Cote = { etat: 'absent' };
 const AUTRE: Cote = { etat: 'autre' };
 
-/** Lit un chemin à une révision, par `ls-tree` puis `cat-file`, sans checkout. */
+/**
+ * Lit un chemin à une révision, par `ls-tree` puis `cat-file`, sans checkout. Toute sortie de
+ * forme inattendue (D77.5-s) lève, donc rend la revue illisible.
+ */
 async function lireCote(g: Git, revision: string, chemin: string): Promise<Cote> {
-  const sortie = (
-    await g(['--literal-pathspecs', 'ls-tree', '-z', revision, '--', chemin])
-  ).toString('utf8');
-  const entrees = sortie.split('\0').filter(Boolean);
+  const entrees = decouper(
+    await g(['--literal-pathspecs', 'ls-tree', '-z', revision, '--', chemin]),
+  );
   if (entrees.length === 0) return ABSENT;
-  const lue = /^(\d{6}) ([a-z]+) ([0-9a-f]{40})\t([\s\S]*)$/.exec(entrees[0]!);
-  if (entrees.length !== 1 || !lue || lue[4] !== chemin) return AUTRE;
+  const entree = entrees[0]!;
+  const tabulation = entree.indexOf(0x09);
+  const lue =
+    entrees.length === 1 && tabulation !== -1
+      ? /^(\d{6}) ([a-z]+) ([0-9a-f]{40})$/.exec(entree.subarray(0, tabulation).toString('latin1'))
+      : null;
+  if (!lue || !entree.subarray(tabulation + 1).equals(Buffer.from(chemin, 'utf8'))) {
+    throw new Error('Sortie de ls-tree illisible');
+  }
   const [, mode, type, oid] = lue as unknown as [string, string, string, string];
   if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) return AUTRE;
-  const taille = Number((await g(['cat-file', '-s', oid])).toString('utf8').trim());
-  if (!Number.isSafeInteger(taille) || taille < 0) throw new Error('Taille de blob illisible');
+  const annonce = (await g(['cat-file', '-s', oid])).toString('latin1');
+  if (!/^\d+\n$/.test(annonce)) throw new Error('Taille de blob illisible');
+  const taille = Number(annonce.trim());
+  if (!Number.isSafeInteger(taille)) throw new Error('Taille de blob illisible');
   if (taille > TAILLE_MAX_BLOB) return AUTRE;
   const contenu = await g(['cat-file', 'blob', oid], { maxBuffer: TAILLE_MAX_BLOB + 1 });
-  return { etat: 'texte', texte: contenu.toString('utf8') };
+  if (contenu.length !== taille) throw new Error('Blob incomplet');
+  return { etat: 'texte', octets: contenu, texte: decoderStrict(contenu) };
+}
+
+/** Le texte UTF-8 strict d'un blob, BOM gardé, ou `null` s'il n'en est pas (D77.5-r). */
+function decoderStrict(octets: Buffer): string | null {
+  try {
+    return UTF8_STRICT.decode(octets);
+  } catch {
+    return null;
+  }
 }
 
 /** La valeur JSON de `scripts`, ou `null` si le fichier n'est pas un objet JSON lisible. */
 function scripts(cote: Cote): { valeur: unknown } | null {
   if (cote.etat !== 'texte') return { valeur: undefined };
+  if (cote.texte === null) return null;
   let lu: unknown;
   try {
     lu = JSON.parse(cote.texte);
@@ -188,18 +213,19 @@ function scripts(cote: Cote): { valeur: unknown } | null {
 const SECTION_PYTEST = /^[\uFEFF \t]*\[[ \t]*(?:pytest|tool:pytest)[ \t]*\]/im;
 
 /**
- * La partie de `pyproject.toml` qui peut porter la configuration de pytest, sans analyseur
- * TOML : tout, depuis le début de la ligne de la première mention de `pytest`, d'une barre
- * oblique inverse (clé échappée) ou d'une chaîne sur plusieurs lignes. Ce qui précède ne
- * contient que des lignes autonomes, qui ne peuvent rien dire de la table pytest. Approximation
- * prudente : un changement après ce point compte, même hors de la table.
+ * `pyproject.toml` sans analyseur TOML (D77.5-p) : une clé TOML ne nomme `pytest` qu'en l'écrivant
+ * en clair ou par un échappement. Le fichier compte comme changé dès que ses deux blobs diffèrent
+ * et que l'un des côtés contient `pytest` ou une barre oblique inverse, ou n'est pas de l'UTF-8
+ * strict. Faux positifs admis, aucun faux négatif.
  */
-function regionPytest(texte: string): string {
-  const indices = ['pytest', '\\', '"""', "'''"]
-    .map((motif) => texte.indexOf(motif))
-    .filter((indice) => indice >= 0);
-  if (indices.length === 0) return '';
-  return texte.slice(texte.lastIndexOf('\n', Math.min(...indices)) + 1);
+function pyprojectChange(avant: Cote, apres: Cote): boolean {
+  const octets = (cote: Cote) => (cote.etat === 'texte' ? cote.octets : Buffer.alloc(0));
+  if (octets(avant).equals(octets(apres))) return false;
+  return [avant, apres].some(
+    (cote) =>
+      cote.etat === 'texte' &&
+      (cote.texte === null || cote.octets.includes('pytest') || cote.octets.includes('\\')),
+  );
 }
 
 async function changement(
@@ -221,14 +247,18 @@ async function changement(
       const b = scripts(apres);
       return !a || !b || !isDeepStrictEqual(a.valeur, b.valeur);
     }
-    case 'ini':
-      return SECTION_PYTEST.test(texte(avant)) || SECTION_PYTEST.test(texte(apres));
+    case 'ini': {
+      // Un blob qui n'est pas de l'UTF-8 strict compte comme un changement (D77.5-r).
+      const a = texte(avant);
+      const b = texte(apres);
+      return a === null || b === null || SECTION_PYTEST.test(a) || SECTION_PYTEST.test(b);
+    }
     case 'pyproject':
-      return regionPytest(texte(avant)) !== regionPytest(texte(apres));
+      return pyprojectChange(avant, apres);
   }
 }
 
-/** Les chemins d'une sortie `-z`, en octets. */
+/** Les éléments d'une sortie `-z`, en octets ; non vide sans NUL final, elle lève (D77.5-s). */
 function decouper(sortie: Buffer): Buffer[] {
   const morceaux: Buffer[] = [];
   let debut = 0;
@@ -236,11 +266,12 @@ function decouper(sortie: Buffer): Buffer[] {
     morceaux.push(sortie.subarray(debut, fin));
     debut = fin + 1;
   }
-  if (debut < sortie.length) morceaux.push(sortie.subarray(debut));
+  if (debut < sortie.length) throw new Error('Sortie -z incomplète');
   return morceaux;
 }
 
-const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
+// D77.5-r : le BOM fait partie du nom d'un chemin et du contenu d'un blob, il n'est jamais retiré.
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 async function calculer(g: Git, main: string, tete: string): Promise<RevueDepot> {
   await g(
@@ -281,10 +312,7 @@ async function calculer(g: Git, main: string, tete: string): Promise<RevueDepot>
     }
     touches.add(chemin);
     // B3 : jamais de troncature.
-    if (
-      touches.size > MAX_CHEMINS_REVUE ||
-      Buffer.byteLength(chemin, 'utf8') > MAX_OCTETS_CHEMIN_REVUE
-    ) {
+    if (touches.size > MAX_CHEMINS_REVUE || octets.length > MAX_OCTETS_CHEMIN_REVUE) {
       return REVUE_TROP_LARGE;
     }
   }
