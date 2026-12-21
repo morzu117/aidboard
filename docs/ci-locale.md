@@ -268,10 +268,13 @@ La règle ne change ni l'exécution des jobs ni leur conclusion : `bilan.json` r
 - `chemins` est trié et sans doublon.
 - Au-delà de 50 chemins, ou avec un chemin de plus de 1 024 octets, rien n'est tronqué : `chemins` est vide et `trop_large` vaut `true`.
 - Si le dépôt est injoignable, si la base de fusion ou un blob est introuvable, ou si git échoue, la revue est illisible : `chemins` est vide et `illisible` vaut `true`. Il en va de même si une sortie `-z` non vide ne finit pas par un NUL, si un blob n'a pas exactement la taille annoncée par `git cat-file -s`, ou si la sortie de `git ls-tree` n'a pas la forme attendue.
+- `git ls-tree` n'est lu qu'avec les couples mode/type de git : `100644 blob`, `100755 blob`, `120000 blob`, `160000 commit` et `040000 tree`. Tout autre couple rend la revue illisible, comme un chemin annoncé par le diff et absent des deux côtés.
 
-Une revue valide, de même identité et lisible est réutilisée. Sinon, elle est recalculée au jugement suivant de la tête. L'absence de revue ne relance jamais de job : si les résultats de la tête sont tous sur disque et lisibles, seule la revue manquante est calculée. Un résultat individuel manquant ou illisible, lui, fait relancer son job, comme avant la revue : le publieur ne publie pas un bilan dont un résultat manque.
+Une revue valide, de même identité et lisible est réutilisée. Sinon, elle est recalculée au jugement suivant de la tête. L'absence de revue ne relance jamais de job : si les résultats de la tête sont tous sur disque, lisibles et du `main` en cours, seule la revue manquante est calculée. Un résultat individuel manquant ou illisible, lui, fait relancer son job, comme avant la revue : le publieur ne publie pas un bilan dont un résultat manque.
 
-Si `_revue.json` ne peut pas être écrit, le superviseur le signale par un message à texte fixe et passe à la suite : le tour et les autres dépôts continuent. Le fichier manque, donc rien n'est publié pour cette identité. La tête n'est pas tenue pour terminée : elle est rejugée après le délai de réessai, sans relancer de job.
+Un résultat n'est réutilisé que s'il porte le `main` du jugement en cours. Si `main` a avancé depuis, même sans changer `.aid/ci.json`, son job est relancé : le bilan, la revue et les résultats ne mélangent jamais deux `main`, et le publieur, qui exige le `main` du bilan sur chaque résultat, peut publier.
+
+L'ancienne `_revue.json` est supprimée avant toute réécriture ; un échec de cette suppression compte comme un échec d'écriture. Si `_revue.json` ne peut pas être écrit, le superviseur le signale par un message à texte fixe et passe à la suite : le tour et les autres dépôts continuent. Le fichier manque, donc rien n'est publié pour cette identité. La tête n'est pas tenue pour terminée : elle est rejugée après le délai de réessai, sans relancer de job si `main` n'a pas avancé. À l'expiration de ce délai, elle repasse derrière les têtes déjà en attente au moment du report.
 
 ### Le verdict `aid-ci-verdict/2`
 

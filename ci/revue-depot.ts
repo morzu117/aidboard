@@ -153,6 +153,13 @@ type Cote =
 
 const ABSENT: Cote = { etat: 'absent' };
 const AUTRE: Cote = { etat: 'autre' };
+const COUPLES_ADMIS = new Set([
+  '100644 blob',
+  '100755 blob',
+  '120000 blob',
+  '160000 commit',
+  '040000 tree',
+]);
 
 /**
  * Lit un chemin à une révision, par `ls-tree` puis `cat-file`, sans checkout. Toute sortie de
@@ -173,6 +180,8 @@ async function lireCote(g: Git, revision: string, chemin: string): Promise<Cote>
     throw new Error('Sortie de ls-tree illisible');
   }
   const [, mode, type, oid] = lue as unknown as [string, string, string, string];
+  // Seuls les couples mode/type de git sont admis ; tout autre rend la revue illisible (D77.5-z).
+  if (!COUPLES_ADMIS.has(`${mode} ${type}`)) throw new Error('Sortie de ls-tree illisible');
   if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) return AUTRE;
   const annonce = (await g(['cat-file', '-s', oid])).toString('latin1');
   if (!/^\d+\n$/.test(annonce)) throw new Error('Taille de blob illisible');
@@ -237,6 +246,10 @@ async function changement(
 ): Promise<boolean> {
   const avant = await lireCote(g, base, chemin);
   const apres = await lireCote(g, tete, chemin);
+  // Un chemin annoncé par le diff et absent des deux côtés rend la revue illisible (D77.5-z).
+  if (avant.etat === 'absent' && apres.etat === 'absent') {
+    throw new Error('Chemin du diff absent des deux côtés');
+  }
   // Un lien, un sous-module ou un blob trop gros compte comme un changement.
   if (avant.etat === 'autre' || apres.etat === 'autre') return true;
   const texte = (cote: Cote) => (cote.etat === 'texte' ? cote.texte : '');

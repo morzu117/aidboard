@@ -435,6 +435,8 @@ async function lireResultatDepotDefinitif(
     if (
       resultat?.depot === tete.depot &&
       resultat.tete === tete.tete &&
+      // D77.5-w : un résultat d'un autre main est relancé, bilan et revue n'en mélangent jamais deux.
+      resultat.main === tete.main &&
       resultat.empreinte === tete.empreinte &&
       resultat.job === job &&
       resultatDepotDefinitif(resultat)
@@ -558,6 +560,9 @@ async function assurerRevue(
     revue = REVUE_ILLISIBLE;
   }
   try {
+    // D77.5-y : l'ancienne revue disparaît d'abord ; si la suppression ou l'écriture échoue,
+    // aucune revue de cette identité ne reste publiable.
+    await rm(join(dossier, '_revue.json'), { force: true });
     await ecrireAtomique(dossier, '_revue.json', {
       schema: SCHEMA_REVUE_DEPOT,
       ...identite,
@@ -1037,10 +1042,13 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
                 // rejugée après le délai de réessai ; ses résultats définitifs sur disque ne
                 // relancent aucun job (D77.5-n), et le délai laisse passer les autres têtes si
                 // l'écriture échoue encore.
+                // D77.5-x : elle repasse derrière les candidats déjà en attente, son ancienneté
+                // d'ordonnancement étant remise à l'instant du report.
                 etat = reporter(
                   etat,
                   action.cle,
                   maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                  maintenant(),
                 );
                 return;
               }
