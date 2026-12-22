@@ -507,7 +507,7 @@ async function lireTrace(id: string, tete: string): Promise<Record<string, unkno
 
 /** Une copie sans les champs nommés. */
 function sans<T extends object>(objet: T, ...champs: string[]): T {
-  const copie: Record<string, unknown> = { ...objet };
+  const copie = { ...objet } as Record<string, unknown>;
   for (const champ of champs) delete copie[champ];
   return copie as T;
 }
