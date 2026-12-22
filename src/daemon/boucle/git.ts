@@ -44,7 +44,7 @@ export function environnementGate(temporaire?: string): NodeJS.ProcessEnv {
   };
 }
 
-const protectionsGit = [
+export const protectionsGit = [
   '-c',
   'core.useReplaceRefs=false',
   '-c',

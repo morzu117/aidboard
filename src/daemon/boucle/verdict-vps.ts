@@ -5,7 +5,12 @@ import {
   type ConclusionVerdict,
   type JobVerdict,
 } from '../../../ci/verdict-depot-schema.js';
-import { gitBoucle, gitLivraison } from './git.js';
+import { execFile } from 'node:child_process';
+import { accessSync, constants, existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { delimiter, isAbsolute, join } from 'node:path';
+import { empreinteSignataires } from '../signataires.js';
+import { gitBoucle, gitLivraison, protectionsGit } from './git.js';
 import { depotValide, lireRefDistante, shaValide } from './mergeur.js';
 
 /**
@@ -53,6 +58,90 @@ async function exigerType(depot: string, oid: string, type: string, raison: stri
   exiger(lu.trim() === type, raison);
 }
 
+/** 77.6.3a (D77.6-q) : toute vérification de signature en échec, sans détail. */
+export const RAISON_SIGNATURE = 'Signature du verdict invalide.';
+export const RAISON_SIGNATAIRES = 'Signataires du verdict illisibles.';
+
+// Le PATH maîtrisé de `verify-commit` : ssh-keygen y est pris, jamais dans le PATH du processus.
+const PATH_SIGNATURE = '/usr/bin:/bin';
+// Présent sous macOS comme sous Linux, contrairement à /bin/false.
+const REFUS = '/usr/bin/false';
+
+/** Le git du daemon, résolu une fois dans son PATH, comme ses autres appels git. */
+function gitDuDaemon() {
+  for (const dossier of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dossier)) continue;
+    try {
+      accessSync(join(dossier, 'git'), constants.X_OK);
+      return join(dossier, 'git');
+    } catch {
+      // Dossier suivant.
+    }
+  }
+}
+
+/**
+ * D77.6-q et §7 : le commit de verdict est signé par l'unique clé ed25519 de `signataires`.
+ * Sur la ligne de commande, l'outil de chaque format est imposé (git choisit l'outil d'après la
+ * signature, pas d'après `gpg.format`) ; ni configuration système ou globale, ni PATH du
+ * compte. Le succès exige le code 0 ET l'empreinte de la clé du fichier.
+ */
+async function verifierSignature(depot: string, commit: string, signataires: unknown) {
+  const attendue = await etape(RAISON_SIGNATAIRES, async () =>
+    typeof signataires === 'string' && isAbsolute(signataires)
+      ? empreinteSignataires(await readFile(signataires, 'utf8'))
+      : null,
+  );
+  exiger(attendue, RAISON_SIGNATAIRES);
+  const sshKeygen = PATH_SIGNATURE.split(':')
+    .map((dossier) => join(dossier, 'ssh-keygen'))
+    .find((chemin) => existsSync(chemin));
+  const git = gitDuDaemon();
+  exiger(sshKeygen && git && shaValide(commit), RAISON_SIGNATURE);
+  const sortie = await etape(
+    RAISON_SIGNATURE,
+    () =>
+      new Promise<string>((resoudre, rejeter) => {
+        const enfant = execFile(
+          git,
+          [
+            ...protectionsGit,
+            '-c',
+            'gpg.format=ssh',
+            '-c',
+            `gpg.ssh.allowedSignersFile=${signataires as string}`,
+            '-c',
+            `gpg.ssh.program=${sshKeygen}`,
+            '-c',
+            `gpg.program=${REFUS}`,
+            '-c',
+            `gpg.x509.program=${REFUS}`,
+            'verify-commit',
+            commit,
+          ],
+          {
+            cwd: depot,
+            env: {
+              PATH: PATH_SIGNATURE,
+              GIT_CONFIG_NOSYSTEM: '1',
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_TERMINAL_PROMPT: '0',
+              GIT_OPTIONAL_LOCKS: '0',
+              LC_ALL: 'C',
+            },
+            timeout: 10_000,
+            killSignal: 'SIGKILL',
+          },
+          (erreur, stdout, stderr) => (erreur ? rejeter(erreur) : resoudre(`${stdout}\n${stderr}`)),
+        );
+        enfant.stdin?.end();
+      }),
+  );
+  const empreinte =
+    /^Good "git" signature for .+ with ED25519 key (SHA256:[A-Za-z0-9+/]{43})$/m.exec(sortie)?.[1];
+  exiger(empreinte === attendue, RAISON_SIGNATURE);
+}
+
 async function formatSha1(depot: string): Promise<boolean> {
   return (await gitBoucle(depot, ['rev-parse', '--show-object-format'])).trim() === 'sha1';
 }
@@ -60,12 +149,13 @@ async function formatSha1(depot: string): Promise<boolean> {
 /**
  * Lit le verdict publié par le VPS dans `refs/aid-ci/<tête>` d'`origin` (D77.6-b).
  * Le commit est récupéré par son SHA : aucune ref locale créée, `FETCH_HEAD` intact.
+ * 77.6.3a : sa signature est vérifiée avant toute lecture de son arbre (D77.6-q).
  * Ne lève jamais : toute erreur rend `illisible` (§9 b).
  */
 export async function lireVerdictVps(
   depot: string,
   tete: string,
-  { id }: { id: string },
+  { id, signataires }: { id: string; signataires: string },
 ): Promise<LectureVerdictVps> {
   try {
     exiger(shaValide(tete), 'Tête illisible.');
@@ -92,6 +182,7 @@ export async function lireVerdictVps(
     );
 
     await exigerType(depot, commit, 'commit', 'Commit de verdict illisible.');
+    await verifierSignature(depot, commit, signataires);
     const objet = await etape('Commit de verdict illisible.', () =>
       gitBoucle(depot, ['cat-file', 'commit', commit]),
     );

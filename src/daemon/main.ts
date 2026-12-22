@@ -384,7 +384,15 @@ export async function startDaemon(
           const entree = Object.entries(config.github.depots).find(
             ([cle]) => cle.toLowerCase() === depotGitHub?.toLowerCase(),
           )?.[1];
-          return entree?.ci === 'vps' && entree.id ? { ci: 'vps', id: entree.id } : { ci: 'gh' };
+          // 77.6.3a : la configuration exige github.signataires dès qu'un dépôt est en vps.
+          return entree?.ci === 'vps' && entree.id
+            ? {
+                ci: 'vps',
+                id: entree.id,
+                signataires: config.github.signataires ?? '',
+                ...(entree.garde && { garde: entree.garde }),
+              }
+            : { ci: 'gh' };
         },
       }),
       planifierMemoireEnAttente: () => {

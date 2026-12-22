@@ -1,7 +1,7 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { afterAll, describe, expect, test } from 'vitest';
 import {
   type AidConfig,
   ConfigError,
@@ -10,10 +10,20 @@ import {
   parseConfig,
 } from '../src/daemon/config.js';
 import { ensureHome, resolvePaths } from '../src/daemon/paths.js';
+import { creerCle, ecrireSignataires } from './helpers/verdict-signe.js';
 
 // Le type fixé par le brief 77.6.1 (D77.6-e).
 type ModeDepot = { ci: 'gh' | 'vps'; id?: string };
 const depotsDe = (config: AidConfig): Record<string, ModeDepot> => config.github.depots;
+
+// 77.6.3a (D77.6-q) : un dépôt en vps exige un github.signataires valide.
+const dossierCles = mkdtempSync(join(tmpdir(), 'aid-cfg-depots-cles-'));
+afterAll(() => rmSync(dossierCles, { recursive: true, force: true }));
+const signataires = ecrireSignataires(
+  join(dossierCles, 'allowed_signers'),
+  creerCle(dossierCles, 'vps'),
+);
+const GITHUB = `github:\n  signataires: ${JSON.stringify(signataires)}\n`;
 
 describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
   test('par défaut, aucun dépôt : tout reste en gh', () => {
@@ -28,6 +38,7 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
     const config = parseConfig(
       [
         'github:',
+        `  signataires: ${JSON.stringify(signataires)}`,
         '  depots:',
         '    exemple/depot: { ci: vps, id: mon-depot }',
         '    Autre.Org/autre_depot: { ci: gh }',
@@ -44,7 +55,7 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
   test('accepte un id de 32 caractères', () => {
     const id = 'a'.repeat(32);
     expect(
-      depotsDe(parseConfig(`github:\n  depots:\n    exemple/depot: { ci: vps, id: ${id} }\n`)),
+      depotsDe(parseConfig(`${GITHUB}  depots:\n    exemple/depot: { ci: vps, id: ${id} }\n`)),
     ).toEqual({ 'exemple/depot': { ci: 'vps', id } });
   });
 
@@ -53,7 +64,7 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
     ensureHome(paths);
     writeFileSync(
       paths.config,
-      'github:\n  depots:\n    exemple/depot: { ci: vps, id: mon-depot }\n',
+      `${GITHUB}  depots:\n    exemple/depot: { ci: vps, id: mon-depot }\n`,
     );
     expect(depotsDe(loadConfig(paths))).toEqual({
       'exemple/depot': { ci: 'vps', id: 'mon-depot' },
@@ -94,7 +105,7 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
   test('refuse aidboard en vps, avec une erreur qui nomme github.depots', () => {
     // Témoin : la même entrée sous un autre nom passe ; seul le nom aidboard est refusé.
     expect(
-      depotsDe(parseConfig('github:\n  depots:\n    morzu117/autre: { ci: vps, id: aidboard }\n')),
+      depotsDe(parseConfig(`${GITHUB}  depots:\n    morzu117/autre: { ci: vps, id: aidboard }\n`)),
     ).toEqual({ 'morzu117/autre': { ci: 'vps', id: 'aidboard' } });
     expect(() =>
       parseConfig('github:\n  depots:\n    morzu117/aidboard: { ci: vps, id: aidboard }\n'),
@@ -106,7 +117,7 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
 
   test('refuse en vps tout dépôt nommé aidboard, quel que soit le propriétaire', () => {
     expect(
-      depotsDe(parseConfig('github:\n  depots:\n    exemple/depot: { ci: vps, id: mon-depot }\n')),
+      depotsDe(parseConfig(`${GITHUB}  depots:\n    exemple/depot: { ci: vps, id: mon-depot }\n`)),
     ).toEqual({ 'exemple/depot': { ci: 'vps', id: 'mon-depot' } });
     expect(() =>
       parseConfig('github:\n  depots:\n    exemple/aidboard: { ci: vps, id: mon-depot }\n'),
@@ -118,7 +129,7 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
     ensureHome(paths);
     writeFileSync(
       paths.config,
-      'github:\n  depots:\n    morzu117/autre: { ci: vps, id: aidboard }\n',
+      `${GITHUB}  depots:\n    morzu117/autre: { ci: vps, id: aidboard }\n`,
     );
     expect(depotsDe(loadConfig(paths))).toEqual({
       'morzu117/autre': { ci: 'vps', id: 'aidboard' },

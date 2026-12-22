@@ -164,6 +164,7 @@ Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test
 - **Ne jamais merger une tête qui n'est pas exactement celle qui a été jugée**, ni une tête qui ne contient pas le `main` courant.
 - **Ne jamais donner la clé de l'App à un agent**, ni la mettre dans un dépôt, sur le Mac ou dans le mesh.
 - **Ne jamais retirer les workflows de test d'un dépôt avant que son ruleset n'exige l'App.** Sinon, son `main` resterait un temps sans filet.
+  - **Exception écrite, décision de Julien du 22 décembre 2026 (77.6.3a).** Pendant la transition, un dépôt en mode `vps` peut retirer ses workflows de test dès que son ruleset de transition est posé (`deletion`, `non_fast_forward` et `pull_request` sur `main`) et que les verdicts signés sont vérifiés par AID. L'exception prend fin au premier des deux termes : le merge du 77.5.4, ou le vendredi 8 janvier 2027.
 - **Ne jamais exposer `aid-ci-statut` sur le réseau.** Tout passe par git (DM150).
 - **Ne jamais mettre un secret dans un job.**
 

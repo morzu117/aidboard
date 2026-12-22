@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, expectTypeOf, test, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, expectTypeOf, test, vi } from 'vitest';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import { empreinteDepot, empreinteMetadonnees } from '../../src/daemon/boucle/controles.js';
@@ -25,11 +25,11 @@ import { seedTopic, startTestDaemon } from '../helpers/daemon.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
 import {
   JOURNAL_SECRET,
-  publierVerdict,
   resumeAttendu,
   verdictValide,
   type ConclusionVerdictTest,
 } from '../helpers/verdict-vps.js';
+import { creerCle, ecrireSignataires, publierVerdictSigne } from '../helpers/verdict-signe.js';
 
 // Re-dev 1 : les dépendances que main.ts passe au service sont relevées, le service reste le vrai.
 const depsConstruites = vi.hoisted(() => [] as Array<Record<string, unknown>>);
@@ -44,8 +44,15 @@ vi.mock('../../src/daemon/boucle/service.js', async (importOriginal) => {
   return { ...module, ServiceBoucle };
 });
 
-// La dépendance facultative fixée par le brief 77.6.1 (D77.6-g).
-type ModeCi = { ci: 'gh' } | { ci: 'vps'; id: string };
+// La dépendance facultative fixée par le brief 77.6.1 (D77.6-g), étendue au 77.6.3a.
+type ModeCi =
+  | { ci: 'gh' }
+  | {
+      ci: 'vps';
+      id: string;
+      signataires: string;
+      garde?: 'ruleset' | { type: 'aid'; jusqu_au: string };
+    };
 type DependancesService = ConstructorParameters<typeof ServiceBoucle>[0];
 // Les empreintes du GO, portées par l'état interne du service.
 type EtatAvecEmpreintes = EtatBoucle & {
@@ -71,6 +78,18 @@ const declaration = JSON.stringify({
   schema: 'aid-ci-declaration/1',
   jobs: [{ nom: 'gate-24', image: 'node22', etapes: ['npm ci'], delaiMinutes: 15 }],
 });
+
+// 77.6.3a (D77.6-q) : les verdicts sont signés par la clé du VPS, celle de `signataires`.
+const dossierCles = mkdtempSync(join(tmpdir(), 'aid-merge-vps-cles-'));
+afterAll(() => rmSync(dossierCles, { recursive: true, force: true }));
+const cle = creerCle(dossierCles, 'vps');
+const signataires = ecrireSignataires(join(dossierCles, 'allowed_signers'), cle);
+// D77.6-o : le ruleset de transition, servi avec la règle de checks du mode gh.
+const reglesTransition = [
+  { type: 'deletion' },
+  { type: 'non_fast_forward' },
+  { type: 'pull_request', parameters: { required_approving_review_count: 0 } },
+];
 
 const nettoyages: Array<() => void | Promise<void>> = [];
 
@@ -123,7 +142,7 @@ async function preparer(options: Options = {}) {
       : verdictValide({ depot: id, tete, main: go, empreinte, conclusion: options.verdict });
   if (verdict) {
     expect(validerVerdictDepot(verdict)).toEqual(verdict);
-    publierVerdict(origin, tete, JSON.stringify(verdict));
+    publierVerdictSigne(origin, verdict, cle);
   }
 
   const protection = `repos/${repo}/branches/main/protection`;
@@ -139,6 +158,7 @@ async function preparer(options: Options = {}) {
         type: 'required_status_checks',
         parameters: { required_status_checks: [{ context: ruleset, integration_id: 5 }] },
       },
+      ...reglesTransition,
     ],
     [checks]: { total_count: 2, check_runs: [check, { ...check, name: ruleset, app: { id: 5 } }] },
     [statuts]: [],
@@ -283,7 +303,8 @@ function persistance(montage: Montage) {
   ]);
 }
 
-const modeVps = () => vi.fn<(depotGitHub: string | null) => ModeCi>(() => ({ ci: 'vps', id }));
+const modeVps = () =>
+  vi.fn<(depotGitHub: string | null) => ModeCi>(() => ({ ci: 'vps', id, signataires }));
 const modeGh = () => vi.fn<(depotGitHub: string | null) => ModeCi>(() => ({ ci: 'gh' }));
 
 test('ServiceBoucle accepte une dépendance facultative modeCi(depotGitHub)', () => {
@@ -564,7 +585,7 @@ describe('reprise après un refus du verdict (§9, D77.6-i)', () => {
       conclusion: 'success',
     });
     const avant = sh(montage.origin, 'rev-parse', `refs/aid-ci/${montage.tete}`);
-    const apres = publierVerdict(montage.origin, montage.tete, JSON.stringify(vert));
+    const apres = publierVerdictSigne(montage.origin, vert, cle);
     expect(apres).not.toBe(avant);
 
     // Aucun geste humain ne ramène aujourd'hui un merge_refuse en livraison_prete :
@@ -618,7 +639,7 @@ describe('mode porté par merge_demarre (D77.6-l)', () => {
     expect(premiere?.etat).toMatchObject({ phase: 'merge_en_cours' });
     expect(premiere!.etat.etapes.at(-1)).toMatchObject({
       type: 'merge',
-      modeCi: { ci: 'vps', id },
+      modeCi: { ci: 'vps', id, signataires },
     });
     enregistrer(montage.db, premiere as Parameters<typeof enregistrer>[1]);
 
@@ -673,7 +694,7 @@ describe('identité du dépôt illisible au démarrage du merge (D77.6-m)', () =
     const journal = await gitJournalise(montage, true);
     // Comme main.ts : vps pour le dépôt configuré, gh sinon.
     const modeCi = vi.fn<(depotGitHub: string | null) => ModeCi>((depotGitHub) =>
-      depotGitHub === repo ? { ci: 'vps', id } : { ci: 'gh' },
+      depotGitHub === repo ? { ci: 'vps', id, signataires } : { ci: 'gh' },
     );
     const service = creerService(montage, modeCi);
 
@@ -691,7 +712,7 @@ describe('identité du dépôt illisible au démarrage du merge (D77.6-m)', () =
     expect(lireDerniere(montage.db, sujetId)!.etat.etapes.at(-1)).toMatchObject({
       type: 'merge',
       tentative: 1,
-      modeCi: { ci: 'vps', id },
+      modeCi: { ci: 'vps', id, signataires },
     });
     expect(conditionCi(service)).toMatchObject({
       vraie: true,
@@ -734,7 +755,7 @@ describe('config locale illisible au démarrage du merge, sortie 1 (D77.6-m)', (
     const montage = await preparer({ verdict: 'success', rollup: [] });
     const refusee = await gitConfigIllisibleUneFois(montage);
     const modeCi = vi.fn<(depotGitHub: string | null) => ModeCi>((depotGitHub) =>
-      depotGitHub === repo ? { ci: 'vps', id } : { ci: 'gh' },
+      depotGitHub === repo ? { ci: 'vps', id, signataires } : { ci: 'gh' },
     );
     const service = creerService(montage, modeCi);
 
@@ -752,7 +773,7 @@ describe('config locale illisible au démarrage du merge, sortie 1 (D77.6-m)', (
     expect(lireDerniere(montage.db, sujetId)!.etat.etapes.at(-1)).toMatchObject({
       type: 'merge',
       tentative: 1,
-      modeCi: { ci: 'vps', id },
+      modeCi: { ci: 'vps', id, signataires },
     });
     expect(conditionCi(service)).toMatchObject({
       vraie: true,
@@ -765,7 +786,7 @@ describe('config locale illisible au démarrage du merge, sortie 1 (D77.6-m)', (
 async function modeCiDuDaemon(depots: Record<string, { ci: 'gh' | 'vps'; id?: string }>) {
   const avant = depsConstruites.length;
   const { d } = await startTestDaemon(undefined, {
-    config: { github: { bin: '', depots } },
+    config: { github: { bin: '', signataires, depots } },
   });
   await d.stop();
   const deps = depsConstruites.slice(avant);
@@ -807,7 +828,7 @@ describe('main.ts : modeCi injecté seulement si un dépôt est en vps', () => {
     });
     expect(modeCi).toBeTypeOf('function');
     for (const depot of ['Exemple/Depot', 'exemple/depot', 'EXEMPLE/depot', 'exemple/DEPOT'])
-      expect(modeCi!(depot), depot).toEqual({ ci: 'vps', id });
+      expect(modeCi!(depot), depot).toEqual({ ci: 'vps', id, signataires });
     expect(modeCi!('Exemple/Autre')).toEqual({ ci: 'gh' });
     expect(modeCi!('exemple/inconnu')).toEqual({ ci: 'gh' });
     expect(modeCi!(null)).toEqual({ ci: 'gh' });

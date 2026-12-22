@@ -423,3 +423,31 @@ La clé publique, `/etc/aid-ci/verdict_ed25519.pub`, est ce qu'il faut transmett
 ### Limite connue
 
 La signature prouve l'origine d'un verdict, pas sa fraîcheur. Qui peut écrire `refs/aid-ci/*` peut y remettre un ancien verdict signé de la même tête. Côté AID, il faut donc comparer `depot` et `tete` du verdict signé à la ref lue, et lire le verdict dans l'arbre du commit vérifié, jamais la conclusion dans le message.
+
+## Côté AID : le mode `vps` sans Actions (77.6.3a)
+
+Dans `~/.aid/config.yaml`, `github.depots` choisit, par dépôt `owner/repo`, la source de la condition `ci` du merge : `gh`, le rollup des checks (par défaut), ou `vps`, le verdict publié dans `refs/aid-ci/<tête>` sous l'`id` du dépôt inscrit au VPS. `aidboard` reste en `gh`. Le mode est figé au démarrage du merge, avec les signataires et la garde.
+
+```yaml
+github:
+  signataires: /chemin/absolu/allowed_signers
+  depots:
+    exemple/b: { ci: vps, id: depot-b }
+    exemple/c: { ci: vps, id: depot-c, garde: { type: aid, jusqu_au: '2027-01-08' } }
+```
+
+### `github.signataires` : le verdict signé
+
+- Le chemin absolu d'un fichier `allowedSigners`, exigé dès qu'un dépôt est en `vps`. Le fichier est lu au chargement de la configuration : exactement une ligne utile, `<principal> namespaces="git" ssh-ed25519 <clé>`. Les commentaires (`#`) et les lignes vides sont ignorés. Un fichier absent, vide, à plusieurs entrées, ou une clé autre qu'ed25519, fait refuser la configuration.
+- AID vérifie la signature du commit de verdict après l'avoir récupéré par son SHA, avant toute lecture de son arbre. La commande est `git verify-commit`, avec sur la ligne de commande `gpg.format=ssh`, `gpg.ssh.allowedSignersFile=<fichier>`, `gpg.ssh.program=/usr/bin/ssh-keygen`, `gpg.program=/usr/bin/false` et `gpg.x509.program=/usr/bin/false` : git choisit l'outil d'après la signature et non d'après `gpg.format`, donc chaque outil est imposé. L'environnement est réduit à `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` et un PATH maîtrisé, `/usr/bin:/bin`. La configuration du dépôt ne change donc rien.
+- Le succès exige le code 0 et l'empreinte de la clé du fichier. Sinon, le verdict est `illisible`, jamais `absent`, avec la raison fixe `Signature du verdict invalide.` (`Signataires du verdict illisibles.` si le fichier ne se relit pas). `illisible` refuse le merge, puis escalade.
+- Rejeu : AID retient, par dépôt et par tête, le `juge_le` le plus récent qu'il a lu dans un verdict vérifié (`verdictsLus`, persisté avec la boucle). Un verdict signé plus ancien est `illisible` : `Verdict plus ancien que le dernier lu.` Limite connue : un rejeu fait avant toute lecture par AID passe inaperçu.
+
+### Les conditions du merge en mode `vps`
+
+- **Plus de checks requis.** AID ne lit ni la protection classique de la branche, ni les règles `required_status_checks`, ni les check runs, ni les statuts. La condition `sources` reste dans la liste, vraie, avec la valeur `{ source: 'vps' }`. `boucle.checks_attendus` est sans effet. La condition `ci`, lue dans le verdict signé, garde le merge.
+- **`protection`, garde `ruleset`** (par défaut, ou `garde: ruleset`). AID lit `repos/<owner>/<repo>/rules/branches/<base>`, paginé, sans droit d'admin. La condition est vraie si et seulement si les règles actives contiennent `deletion`, `non_fast_forward` et `pull_request`. Une règle manquante la rend fausse, une réponse illisible la rend `illisible`. `strict` n'est plus exigé : la condition `base`, la relecture du SHA de `main` juste avant le merge, `--match-head-commit` et le verrou de merge le remplacent. La valeur persiste `regles` et `required_approving_review_count`, sans l'exiger : au-delà de 0, chaque merge d'AID passe par le contournement de l'admin.
+- **`protection`, garde `aid`**, pour un dépôt sans ruleset : `garde: { type: aid, jusqu_au: 'AAAA-MM-JJ' }`, en `vps` seulement, au plus tard le 2027-01-08. AID ne lit aucune règle. La condition est vraie jusqu'au jour dit inclus (date UTC), fausse ensuite. AID signale chaque commit de `main` depuis le GO qu'aucune de ses boucles n'a mergé : `horsAid` et l'alerte `Commit de main non mergé par AID.`, dans les conditions persistées et dans le journal du daemon. L'alerte ne bloque pas.
+- **Juste avant `gh pr merge`**, AID relit les règles (sauf en garde `aid`), le SHA de `main` et le verdict signé de la tête : il doit être `success`, viser la même tête et porter l'empreinte de la déclaration du `main` relu. Tout écart rend une erreur 409 à texte fixe, sans merge. Un verrou par dépôt et par base, en mémoire du daemon, tient de la relecture de `main` jusqu'à la réponse de `gh pr merge` : AID ne se double pas lui-même, à condition de n'avoir qu'un processus daemon.
+- **Après le merge**, AID lit le commit rendu. En squash, il a un seul parent, le `main` relu ; en merge, le premier parent est le `main` relu et le second la tête. Sinon, la boucle escalade en `merge_hors_base`, avec le constat `merge-hors-base : cet arbre n’a jamais été testé.` Le merge reste consigné.
+- En mode `gh`, rien ne change.

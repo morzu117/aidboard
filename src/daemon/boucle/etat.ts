@@ -85,8 +85,19 @@ export interface HandoffEtape {
   };
 }
 
-/** La source de la condition `ci` d'un dépôt (D77.6-e) : le rollup de gh ou le verdict du VPS. */
-export type ModeCi = { ci: 'gh' } | { ci: 'vps'; id: string };
+/**
+ * La source de la condition `ci` d'un dépôt (D77.6-e) : le rollup de gh ou le verdict du VPS.
+ * 77.6.3a : en vps, le fichier `allowedSigners` du verdict signé (D77.6-q) et la garde de `main`
+ * (D77.6-p, D77.6-u ; absente : `ruleset`).
+ */
+export type ModeCi =
+  | { ci: 'gh' }
+  | {
+      ci: 'vps';
+      id: string;
+      signataires: string;
+      garde?: 'ruleset' | { type: 'aid'; jusqu_au: string };
+    };
 
 export interface Tentative {
   type: Etape | 'triage' | 'merge';
@@ -182,6 +193,8 @@ export interface EtatBoucle {
   passagesEscalade?: AidPassage[];
   positionsPassagesEscalade?: Record<string, number>;
   groupes?: GroupeBoucle[];
+  /** 77.6.3a (D77.6-v) : par `<id>/<tête>`, le `juge_le` le plus récent lu dans un verdict vérifié. */
+  verdictsLus?: Record<string, string>;
 }
 
 export type EvenementBoucle =

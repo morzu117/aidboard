@@ -1,12 +1,13 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, describe, expect, test } from 'vitest';
 import { validerVerdictDepot } from '../../ci/verdict-depot-schema.js';
 import { conditionsMerge, type FaitsMerge } from '../../src/daemon/boucle/conditions-merge.js';
 import { lireVerdictVps, type ResumeVerdict } from '../../src/daemon/boucle/verdict-vps.js';
 import { makeOriginAndClone, sh } from '../helpers/git.js';
-import { publierVerdict, resumeAttendu, verdictValide } from '../helpers/verdict-vps.js';
+import { resumeAttendu, verdictValide } from '../helpers/verdict-vps.js';
+import { creerCle, ecrireSignataires, publierVerdictSigne } from '../helpers/verdict-signe.js';
 
 /*
  * Acceptation du 77.5.1 côté AID : `lireVerdictVps` lit un verdict `aid-ci-verdict/2` par le
@@ -17,6 +18,20 @@ import { publierVerdict, resumeAttendu, verdictValide } from '../helpers/verdict
  */
 
 const id = 'mon-depot';
+
+// 77.6.3a (D77.6-q) : les verdicts sont signés par la clé du VPS ; un refus garde sa raison.
+const RAISON_SCHEMA = 'Verdict refusé par le schéma aid-ci-verdict/1.';
+const dossierCles = mkdtempSync(join(tmpdir(), 'aid-verdict-vps-v2-cles-'));
+afterAll(() => rmSync(dossierCles, { recursive: true, force: true }));
+const cle = creerCle(dossierCles, 'vps');
+const signataires = ecrireSignataires(join(dossierCles, 'allowed_signers'), cle);
+
+/** Publie le verdict signé, comme le VPS. */
+function publierVerdict(depotNu: string, tete: string, contenu: string) {
+  const verdict = JSON.parse(contenu) as { tete: string; conclusion: string; juge_le: string };
+  expect(verdict.tete).toBe(tete);
+  return publierVerdictSigne(depotNu, verdict, cle);
+}
 
 /** Une copie de l'objet sans les clés données. */
 function sans(objet: object, ...cles: string[]): Record<string, unknown> {
@@ -91,7 +106,7 @@ function faits(
 }
 
 async function conditionCi(montage: ReturnType<typeof preparer>) {
-  const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+  const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
   const verdict = lecture.etat === 'lu' ? lecture.verdict : null;
   return conditionsMerge(faits(montage.tete, verdict, lecture.etat)).find(
     ({ nom }) => nom === 'ci',
@@ -105,7 +120,7 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
     expect(validerVerdictDepot(verdict)).toEqual(verdict);
     const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
 
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
     expect(lecture).toMatchObject({
       etat: 'lu',
       commit,
@@ -120,7 +135,7 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
     expect(validerVerdictDepot(verdict)).toEqual(verdict);
     publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
 
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
     expect(lecture).toMatchObject({
       etat: 'lu',
       verdict: {
@@ -145,7 +160,9 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
         montage.tete,
         JSON.stringify(verdictV2(montage.tete, 'action_required', revue)),
       );
-      expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+      expect((await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).etat).toBe(
+        'lu',
+      );
       expect((await conditionCi(montage))?.vraie).toBe(false);
     },
   );
@@ -154,8 +171,9 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
     const montage = preparer();
     const sansRevue = sans(verdictV2(montage.tete, 'success', VIDE), 'revue');
     publierVerdict(montage.origin, montage.tete, JSON.stringify(sansRevue));
-    expect(await lireVerdictVps(montage.clone, montage.tete, { id })).toMatchObject({
+    expect(await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).toEqual({
       etat: 'illisible',
+      raison: RAISON_SCHEMA,
     });
     expect((await conditionCi(montage))?.vraie).toBe(false);
   });
@@ -167,8 +185,9 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
       montage.tete,
       JSON.stringify(verdictV2(montage.tete, 'success', TOUCHEE)),
     );
-    expect(await lireVerdictVps(montage.clone, montage.tete, { id })).toMatchObject({
+    expect(await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).toEqual({
       etat: 'illisible',
+      raison: RAISON_SCHEMA,
     });
     expect((await conditionCi(montage))?.vraie).toBe(false);
   });
@@ -180,8 +199,9 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
       montage.tete,
       JSON.stringify({ ...verdictV2(montage.tete, 'success', VIDE), signature: 'x' }),
     );
-    expect(await lireVerdictVps(montage.clone, montage.tete, { id })).toMatchObject({
+    expect(await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).toEqual({
       etat: 'illisible',
+      raison: RAISON_SCHEMA,
     });
   });
 });

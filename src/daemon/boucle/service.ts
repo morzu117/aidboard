@@ -7,6 +7,7 @@ import {
   construirePreuve,
   depotPr,
   lireProtection,
+  lireReglesBase,
   lireSourcesMerge,
   gh,
   lirePrMerge,
@@ -100,6 +101,11 @@ import {
   type MesuresEtape,
 } from './mesures.js';
 import { depotGitHubLocal, empreinteDeclarationMain, lireVerdictVps } from './verdict-vps.js';
+
+// 77.6.3a : textes fixes de la garde du merge en mode vps.
+const RAISON_REJEU = 'Verdict plus ancien que le dernier lu.';
+const ALERTE_HORS_AID = 'Commit de main non mergé par AID.';
+const MERGE_HORS_BASE = 'merge-hors-base : cet arbre n’a jamais été testé.';
 
 type DependancesConducteur = Parameters<typeof executer>[2];
 type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
@@ -2657,9 +2663,23 @@ export class ServiceBoucle {
             );
           }));
         if (!verifierCommit) boucle.etat.ecart = 'base_ecart';
+        // D77.6-t (b), en mode vps seulement : squash sur le main relu, ou merge du main relu
+        // et de la tête. Sinon, l'arbre mergé n'a jamais été jugé.
+        const horsBase =
+          etape.modeCi?.ci === 'vps' &&
+          (await lire(async () => {
+            const entetes = (await this.git(sujet, 'cat-file', 'commit', sha!)).split('\n\n')[0]!;
+            return entetes
+              .split('\n')
+              .filter((ligne) => ligne.startsWith('parent '))
+              .map((ligne) => ligne.slice('parent '.length))
+              .join(' ');
+          })) !==
+            (reglages.strategieMerge === 'merge' ? [preuve.base, tete] : [preuve.base]).join(' ');
         if (this.deps.evenements) publier('topic.state', { state: 'merged' });
         else this.deps.db.prepare("UPDATE topics SET state = 'merged' WHERE id = ?").run(sujet.id);
         await this.appliquer(boucle, sujet, { type: 'merge_termine' });
+        if (horsBase) await this.escalader(boucle, 'merge_hors_base', [MERGE_HORS_BASE]);
         return true;
       };
       if (etape.sousEtat === 'merger' && etape.tentativeMerge) {
@@ -2693,8 +2713,10 @@ export class ServiceBoucle {
       this.sauver(boucle);
       // D77.6-g, D77.6-i : en mode vps, le verdict est relu à chaque relecture, jamais gardé.
       const modeCi = etape.modeCi;
-      const lectureVerdict =
-        modeCi?.ci === 'vps' ? lireVerdictVps(depot, tete, { id: modeCi.id }) : null;
+      const vps = modeCi?.ci === 'vps' ? modeCi : null;
+      const lectureVerdict = vps
+        ? lireVerdictVps(depot, tete, { id: vps.id, signataires: vps.signataires })
+        : null;
       const [vue, distante, shaBase, locale, statut, diff, rapport, controles] = await Promise.all([
         lire(() => lirePrMerge(depot, pr)),
         lire(() => lireRefDistante(depot, `refs/heads/${branch}`)),
@@ -2733,11 +2755,40 @@ export class ServiceBoucle {
         })),
       ]);
       const repo = depotPr(vue);
-      const protection = repo ? await lire(() => lireProtection(depot, repo, base)) : null;
+      // 77.6.3a (D77.6-n) : en mode vps, ni protection classique ni sources des checks.
+      const protection = repo && !vps ? await lire(() => lireProtection(depot, repo, base)) : null;
       const sources =
         repo && protection && vue?.headRefOid === tete
           ? await lire(() => lireSourcesMerge(depot, repo, base, tete, protection.checksRequis))
           : null;
+      const garde = typeof vps?.garde === 'object' ? vps.garde : null;
+      // D77.6-o : le ruleset de transition, sauf en garde aid (D77.6-p).
+      const reglesBase =
+        vps && !garde && repo ? await lire(() => lireReglesBase(depot, repo, base)) : null;
+      // D77.6-u : les commits de main depuis le GO qu'aucune boucle d'AID n'a mergés.
+      const horsAid =
+        garde && shaValide(shaBase)
+          ? await lire(async () => {
+              const nosMerges = new Set(
+                (
+                  this.deps.db
+                    .prepare(
+                      "SELECT json_extract(donnees, '$.shaMerge') AS sha FROM boucles WHERE json_extract(donnees, '$.shaMerge') IS NOT NULL",
+                    )
+                    .all() as { sha: string }[]
+                ).map(({ sha }) => sha),
+              );
+              const commits = await this.git(
+                sujet,
+                'rev-list',
+                '--first-parent',
+                `${go}..${shaBase}`,
+              );
+              return commits.split('\n').filter((commit) => commit && !nosMerges.has(commit));
+            })
+          : null;
+      if (horsAid?.length)
+        console.error(`${ALERTE_HORS_AID} ${repo ?? depot} : ${horsAid.join(', ')}`);
       const triage = etat.etapes.findLast(({ type }) => type === 'triage');
       const verdicts = etat.etapes.findLast(({ type }) => type === 'revue')?.verdictsMerge;
       const horsPerimetre =
@@ -2800,7 +2851,7 @@ export class ServiceBoucle {
                 })),
               }
             : null,
-        sources,
+        sources: vps ? { source: 'vps' } : sources,
         arret: { demande: this.chercher(sujet.id)?.etat.phase !== 'merge_en_cours' },
         pr:
           vue && vue.number === pr && vue.state === 'OPEN' && vue.headRefName === branch
@@ -2811,16 +2862,39 @@ export class ServiceBoucle {
                 fork: vue.isCrossRepository,
               }
             : null,
-        protection: protection && { strict: protection.strict },
+        protection: garde
+          ? horsAid && {
+              garde: 'aid',
+              jusqu_au: garde.jusqu_au,
+              horsAid,
+              ...(horsAid.length > 0 && { alerte: ALERTE_HORS_AID }),
+            }
+          : vps
+            ? reglesBase
+            : protection && { strict: protection.strict },
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
+        maintenant,
       };
-      if (lectureVerdict) {
-        const lecture = await lectureVerdict;
+      if (vps && lectureVerdict) {
+        let lecture = await lectureVerdict;
+        // D77.6-v : un verdict vérifié plus ancien que le dernier lu pour cette tête est un rejeu.
+        if (lecture.etat === 'lu') {
+          const cle = `${vps.id}/${tete}`;
+          const dernier = boucle.etat.verdictsLus?.[cle];
+          if (dernier !== undefined && Date.parse(lecture.verdict.juge_le) < Date.parse(dernier))
+            lecture = { etat: 'illisible', raison: RAISON_REJEU };
+          else
+            boucle.etat.verdictsLus = {
+              ...boucle.etat.verdictsLus,
+              [cle]: lecture.verdict.juge_le,
+            };
+        }
         faits.ci = {
           source: 'vps',
           lecture: lecture.etat,
           verdict: lecture.etat === 'lu' ? lecture.verdict : null,
           empreinteMain: shaValide(shaBase) ? await empreinteDeclarationMain(depot, shaBase) : null,
+          ...(lecture.etat === 'illisible' && { raison: lecture.raison }),
         };
       }
       const conditions = conditionsMerge(faits, reglages.checksAttendus);
