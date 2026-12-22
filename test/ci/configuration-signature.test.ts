@@ -112,3 +112,23 @@ describe('champ signature de la configuration (D77.5-ae)', () => {
     1000,
   );
 });
+
+// 77.5.2, D77.5-ao (tri de la passe 1 de Codex, constat 5) : configuration.ts applique au chemin
+// `signature` la règle de deploie.sh, `^/[A-Za-z0-9_./-]+$` sans `..`. Choix du testeur : comme
+// deploie.sh refuse toute occurrence de `..`, et non le seul segment, un `..` à l'intérieur d'un
+// nom est refusé aussi ; sinon le service accepterait un chemin dont le redéploiement est refusé.
+describe('chemin signature, même règle que deploie.sh (D77.5-ao)', () => {
+  it.each([
+    ['une espace', '/etc/aid-ci/verdict ed25519'],
+    ['un segment ..', '/etc/aid-ci/../aid-ci/verdict_ed25519'],
+    ['un .. final', '/etc/aid-ci/..'],
+    ['un .. dans un nom', '/etc/aid-ci/verdict..ed25519'],
+    ['un caractère non ASCII', '/etc/aid-ci/clé_ed25519'],
+  ])(
+    'refuse signature avec %s',
+    async (_cas, signature) => {
+      await expect(lire({ signature })).rejects.toThrow();
+    },
+    1000,
+  );
+});

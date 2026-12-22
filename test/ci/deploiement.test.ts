@@ -1438,3 +1438,86 @@ it('deploie.sh lit pause.pid par setpriv --reuid --regid --clear-groups, sous la
   // Une seule lecture de pause.pid par python3.
   expect(texte.match(/O_NOFOLLOW/g)).toHaveLength(1);
 });
+
+// 77.5.2, D77.5-ak (tri de la passe 1 de Codex, constat 1) : la sonde de deploie.sh refuse
+// explicitement une clé lisible par aid-ci. Le corps RÉEL de la sonde et ses arguments réels sont
+// extraits de deploie.sh, puis exécutés sous bash avec les options du script (dont `-e`), sur les
+// combinaisons de lisibilité de `cle` et de `signature`. Choix du testeur :
+// - seul `unshare` est remplacé, par un faux du PATH qui répond `0` (l'espace de noms
+//   utilisateur n'est pas l'objet du test) ; `test` est la primitive de bash ;
+// - les arguments sont évalués tels qu'écrits dans deploie.sh, avec `runtime`, `cle` et
+//   `signature` posés (vide quand la configuration n'a pas de `signature`) ;
+// - un fichier lisible a le mode 0600, un fichier illisible le mode 0000 ; sous root, `test -r`
+//   réussit toujours, d'où le saut ;
+// - la sonde réussit si et seulement si `cle` est illisible et `signature` absente ou illisible.
+it.skipIf(process.getuid?.() === 0)(
+  'la sonde, exécutée réellement, échoue dès que la clé de l’App ou la clé de signature est lisible (D77.5-ak)',
+  () => {
+    const texte = readFileSync(script, 'utf8');
+    const trouve = texte.match(
+      /-p User=aid-ci "\$\{arguments\[@\]\}" \\\n\s*\/bin\/bash ([^\n']*?)\s*-c '([^']*)' sonde ([^<\n]*?)\s*<\/dev\/null/,
+    );
+    expect(trouve, 'appel de la sonde introuvable dans deploie.sh').not.toBeNull();
+    const [, options, corps, argumentsSonde] = trouve!;
+    expect(options).toMatch(/(?:^|\s)-[a-z]*e/);
+
+    const banc = mkdtempSync(join(tmpdir(), 'aid-sonde-'));
+    try {
+      const outils = join(banc, 'outils');
+      const runtime = join(banc, 'runtime');
+      mkdirSync(outils);
+      mkdirSync(runtime, { mode: 0o700 });
+      writeFileSync(join(outils, 'unshare'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
+
+      const executer = (cleLisible: boolean, signature: 'absente' | 'lisible' | 'illisible') => {
+        const cle = join(banc, 'cle.pem');
+        const cheminSignature = join(banc, 'verdict_ed25519');
+        rmSync(cle, { force: true });
+        rmSync(cheminSignature, { force: true });
+        writeFileSync(cle, 'clé de test\n');
+        chmodSync(cle, cleLisible ? 0o600 : 0o000);
+        if (signature !== 'absente') {
+          writeFileSync(cheminSignature, 'clé de test\n');
+          chmodSync(cheminSignature, signature === 'lisible' ? 0o600 : 0o000);
+        }
+        const execution = spawnSync(
+          '/bin/bash',
+          [
+            '-c',
+            `corps=$1; runtime=$2; cle=$3; signature=$4\nexec /bin/bash ${options} -c "$corps" sonde ${argumentsSonde}`,
+            'banc',
+            corps!,
+            runtime,
+            cle,
+            signature === 'absente' ? '' : cheminSignature,
+          ],
+          {
+            encoding: 'utf8',
+            env: { PATH: `${outils}:/usr/bin:/bin`, HOME: banc },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 10_000,
+          },
+        );
+        expect(execution.error).toBeUndefined();
+        return execution.status;
+      };
+
+      const obtenus: Record<string, number | null> = {};
+      const attendus: Record<string, string> = {};
+      for (const cleLisible of [true, false]) {
+        for (const signature of ['absente', 'lisible', 'illisible'] as const) {
+          const cas = `cle ${cleLisible ? 'lisible' : 'illisible'}, signature ${signature}`;
+          obtenus[cas] = executer(cleLisible, signature);
+          attendus[cas] = !cleLisible && signature !== 'lisible' ? 'réussite' : 'échec';
+        }
+      }
+      expect(
+        Object.fromEntries(
+          Object.entries(obtenus).map(([cas, code]) => [cas, code === 0 ? 'réussite' : 'échec']),
+        ),
+      ).toEqual(attendus);
+    } finally {
+      rmSync(banc, { recursive: true, force: true });
+    }
+  },
+);

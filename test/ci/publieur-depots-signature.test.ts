@@ -1173,3 +1173,315 @@ describe(
     });
   },
 );
+
+/*
+ * Retours de Codex, passe 1 (tri D77.5-al à ap, §15 du brief 77.5). Choix du testeur :
+ * - « requête de publication » : toute requête sous `/repos/<dépôt>/git/` (blob, arbre, commit,
+ *   ref). Une signature qui ne vient pas de la clé validée, ou une date hors plage, n'en émet
+ *   aucune pour ce dépôt ; le jeton de l'App n'est pas contraint ;
+ * - l'échec de D77.5-al et de D77.5-ap a le texte fixe de l'échec de signature
+ *   (`Signature du verdict impossible pour le dépôt inscrit <id>`), et la trace de ce dépôt ne
+ *   passe jamais à `publie: true` ;
+ * - une réponse perdue est simulée en enveloppant `fetch` : la requête atteint le faux GitHub,
+ *   qui l'applique, puis le publieur reçoit une erreur réseau ;
+ * - un passage est suspendu sur une requête réseau, par la même enveloppe de `fetch`, pour
+ *   modifier `config` entre deux dépôts, donc après la validation de la clé ;
+ * - D77.5-ap : bornes testées sans ambiguïté de troncature, 1970-01-01T00:00:00.000Z et
+ *   9999-12-31T23:59:59.000Z acceptés, 1969-12-31T23:59:59.999Z et +010000-01-01T00:00:00.000Z
+ *   refusés. Chaque test met un dépôt dans la plage et un dépôt hors plage dans le même
+ *   passage : l'échec ne touche que ce dépôt.
+ */
+
+const requetesDepot = (nomDepot: string) =>
+  requetes.filter((r) => r.chemin.startsWith(`/repos/${nomDepot}/git/`));
+
+/** Une copie de la clé configurée et de sa clé publique, pour la rétablir plus tard. */
+async function copierCle(nom: string): Promise<string> {
+  const copie = join(racine, nom);
+  await copyFile(cleSignature, copie);
+  await chmod(copie, 0o600);
+  await copyFile(`${cleSignature}.pub`, `${copie}.pub`);
+  return copie;
+}
+
+/** Remplace l'enveloppeur `ssh-keygen` du PATH de test par un script sans journal. */
+async function enveloppeur(corps: string): Promise<void> {
+  await writeFile(join(outils, 'ssh-keygen'), `#!/bin/bash\n${corps}\n`, { mode: 0o755 });
+}
+
+/**
+ * Enveloppe `fetch` : chaque requête atteint le faux GitHub ; `apres` voit la méthode, le chemin
+ * et le statut, et peut rendre `'perdre'` pour que le publieur reçoive une erreur réseau.
+ */
+function envelopperFetch(
+  apres: (methode: string, chemin: string, statut: number) => void | 'perdre',
+): void {
+  const reel = globalThis.fetch.bind(globalThis);
+  vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async (entree: string | URL | Request, init?: RequestInit) => {
+      const reponse = await reel(entree, init);
+      const adresse = entree instanceof Request ? entree.url : String(entree);
+      const methode = init?.method ?? (entree instanceof Request ? entree.method : 'GET');
+      if (apres(methode, new URL(adresse).pathname, reponse.status) === 'perdre') {
+        await reponse.body?.cancel().catch(() => {});
+        throw new TypeError('fetch failed');
+      }
+      return reponse;
+    },
+  );
+}
+
+/** Une tête valide dont le job finit à `fin`, et commence au même instant. */
+async function publierTeteDatee(options: { id: string; tete: string; fin: number }) {
+  await publierTeteValide({ id: options.id, tete: options.tete, finJob: options.fin });
+  const fichier = join(dossierTete(options.id, options.tete), empreinteA, `${jobNom}.json`);
+  const resultat = JSON.parse(await readFile(fichier, 'utf8')) as Record<string, unknown>;
+  await writeFile(fichier, JSON.stringify({ ...resultat, debut: iso(options.fin) }), {
+    mode: 0o600,
+  });
+}
+
+async function tracePubliee(id: string, tete: string): Promise<boolean> {
+  if (!(await existe(cheminTrace(id, tete)))) return false;
+  return (await lireTrace(id, tete)).publie === true;
+}
+
+describe(
+  'la signature vient de la clé validée pour le passage (D77.5-al)',
+  { timeout: delaiTest },
+  () => {
+    it('l’enveloppeur signe avec une autre clé que celle validée : rien n’est publié, texte fixe', async () => {
+      const autre = join(racine, 'autre_ed25519');
+      genererCle(autre);
+      await enveloppeur(`if [[ " $* " == *' -Y '* ]]; then
+    args=(); suivant=0
+    for a in "$@"; do
+        if (( suivant )); then args+=('${autre}'); suivant=0; else args+=("$a"); fi
+        if [[ $a == -f ]]; then suivant=1; fi
+    done
+    exec '${sshKeygenReel}' "\${args[@]}"
+fi
+exec '${sshKeygenReel}' "$@"`);
+      await publierTeteValide();
+
+      expect(await api.publierDepots(config)).toBe(0);
+
+      expect(requetesDepot(nomDepotA)).toEqual([]);
+      expect(refs.size).toBe(0);
+      expect(await tracePubliee(idA, teteA)).toBe(false);
+      expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+    });
+
+    it('la clé est remplacée entre la validation et la signature du second dépôt : ce dépôt n’est pas publié', async () => {
+      config.depots = [
+        { id: idA, nomDepot: nomDepotA },
+        { id: idB, nomDepot: nomDepotB },
+      ];
+      const autre = join(racine, 'autre_ed25519');
+      genererCle(autre);
+      const compteur = join(racine, 'signatures.compte');
+      // au second `-Y sign`, la clé configurée et sa clé publique sont remplacées par une autre
+      // paire, au même chemin (ssh-keygen -Y sign refuse une clé publique qui ne correspond pas)
+      await enveloppeur(`if [[ " $* " == *' -Y '* ]]; then
+    n=0; if [[ -f '${compteur}' ]]; then n=$(<'${compteur}'); fi
+    n=$((n + 1)); printf '%s' "$n" >'${compteur}'
+    if (( n == 2 )); then
+        /bin/cp -f '${autre}' '${cleSignature}.nouvelle' &&
+            /bin/chmod 600 '${cleSignature}.nouvelle' &&
+            /bin/cp -f '${autre}.pub' '${cleSignature}.pub.nouvelle' &&
+            /bin/mv -f '${cleSignature}.pub.nouvelle' '${cleSignature}.pub' &&
+            /bin/mv -f '${cleSignature}.nouvelle' '${cleSignature}' || exit 99
+    fi
+fi
+exec '${sshKeygenReel}' "$@"`);
+      await publierTeteValide({ id: idA, tete: teteA });
+      await publierTeteValide({ id: idB, tete: teteB });
+      const empreinteValidee = empreinteCle(cleSignature);
+      const empreinteAutre = empreinteCle(autre);
+
+      expect(await api.publierDepots(config)).toBe(1);
+      // la substitution a bien eu lieu, au second `-Y sign`
+      expect(readFileSync(compteur, 'utf8')).toBe('2');
+      expect(readFileSync(cleSignature, 'utf8')).toBe(readFileSync(autre, 'utf8'));
+      expect(empreinteCle(cleSignature)).toBe(empreinteAutre);
+
+      // le premier dépôt est publié, signé par la clé validée
+      const commitA = refPubliee(nomDepotA, teteA);
+      assert(commitA, 'ref du premier dépôt absente');
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteValidee,
+      });
+      // le second, signé par une autre clé, ne l'est pas
+      expect(requetesDepot(nomDepotB)).toEqual([]);
+      expect(refPubliee(nomDepotB, teteB)).toBeUndefined();
+      expect(await tracePubliee(idB, teteB)).toBe(false);
+      expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idB}`);
+    });
+  },
+);
+
+describe(
+  'la mémoire ne masque pas une intention plus récente (D77.5-am)',
+  { timeout: delaiTest },
+  () => {
+    it('publié avec A, puis B avec la réponse du PATCH perdue, puis retour à A : republié signé par A', async () => {
+      const cleA = await copierCle('cle_a_ed25519');
+      const cleB = join(racine, 'cle_b_ed25519');
+      genererCle(cleB);
+      await publierTeteValide();
+
+      // passage 1 : publié avec A
+      expect(await api.publierDepots(config)).toBe(1);
+      const commitA = refPubliee(nomDepotA, teteA);
+      assert(commitA, 'ref absente');
+
+      // passage 2 : clé B ; le PATCH est appliqué par GitHub, mais sa réponse est perdue
+      await remplacerCle(cleB);
+      envelopperFetch((methode) => (methode === 'PATCH' ? 'perdre' : undefined));
+      expect(await api.publierDepots(config)).toBe(0);
+      const commitB = refPubliee(nomDepotA, teteA);
+      assert(commitB, 'ref absente');
+      expect(commitB).not.toBe(commitA);
+      expect((await prouverParGit(commitB, cleB)).code).toBe(0);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: false,
+        cle_signature: empreinteCle(cleB),
+      });
+      vi.mocked(globalThis.fetch).mockRestore();
+
+      // passage 3, même processus : retour à A, la tête est republiée signée par A
+      await remplacerCle(cleA);
+      requetes.length = 0;
+      expect(await api.publierDepots(config)).toBe(1);
+      const repare = refPubliee(nomDepotA, teteA);
+      assert(repare, 'ref absente');
+      expect(repare).toBe(commitA);
+      expect((await prouverParGit(repare, cleA)).code).toBe(0);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteCle(cleA),
+      });
+    });
+  },
+);
+
+describe(
+  'le mode de publication est fixé une fois par passage (D77.5-an)',
+  { timeout: delaiTest },
+  () => {
+    /** Deux dépôts ; `modifier` s'applique une fois, après la ref du premier, passage suspendu. */
+    async function passageModifie(modifier: () => void): Promise<number> {
+      config.depots = [
+        { id: idA, nomDepot: nomDepotA },
+        { id: idB, nomDepot: nomDepotB },
+      ];
+      await publierTeteValide({ id: idA, tete: teteA });
+      await publierTeteValide({ id: idB, tete: teteB });
+      let fait = false;
+      envelopperFetch((methode, chemin) => {
+        if (!fait && methode === 'POST' && chemin === `/repos/${nomDepotA}/git/refs`) {
+          fait = true;
+          modifier();
+        }
+      });
+      const publies = await api.publierDepots(config);
+      expect(fait).toBe(true);
+      return publies;
+    }
+
+    const commitDe = (nomDepot: string) => commits().find((r) => r.chemin.includes(nomDepot));
+
+    it('signature supprimée de la configuration pendant le passage : le second commit reste signé', async () => {
+      const empreinteValidee = empreinteCle(cleSignature);
+
+      expect(await passageModifie(() => delete config.signature)).toBe(2);
+
+      const commitB = refPubliee(nomDepotB, teteB);
+      assert(commitB, 'ref du second dépôt absente');
+      expect(commitDe(nomDepotB)?.corps.signature).toMatch(ARMURE_RE);
+      expect((await prouverParGit(commitB, cleSignature)).code).toBe(0);
+      expect(await lireTrace(idB, teteB)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteValidee,
+      });
+    });
+
+    it('signature remplacée par une autre clé pendant le passage : le second commit est signé par la clé validée', async () => {
+      const autre = join(racine, 'autre_ed25519');
+      genererCle(autre);
+      const empreinteValidee = empreinteCle(cleSignature);
+
+      expect(
+        await passageModifie(() => {
+          config.signature = autre;
+        }),
+      ).toBe(2);
+
+      const commitB = refPubliee(nomDepotB, teteB);
+      assert(commitB, 'ref du second dépôt absente');
+      expect((await prouverParGit(commitB, cleSignature)).code).toBe(0);
+      expect(await lireTrace(idB, teteB)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteValidee,
+      });
+    });
+
+    it('signature ajoutée pendant un passage non signé : le second commit reste non signé, trace null', async () => {
+      delete config.signature;
+
+      expect(
+        await passageModifie(() => {
+          config.signature = cleSignature;
+        }),
+      ).toBe(2);
+
+      expect(commitDe(nomDepotB)?.corps).toEqual({
+        message: `aid-ci success ${teteB}`,
+        tree: expect.any(String),
+        parents: [],
+      });
+      expect(refPubliee(nomDepotB, teteB)).toBe(commitDe(nomDepotB)?.reponse.sha);
+      expect(await lireTrace(idB, teteB)).toMatchObject({ publie: true, cle_signature: null });
+      expect(appels()).toEqual([]);
+    });
+  },
+);
+
+describe('plage de dates du commit signé (D77.5-ap)', { timeout: delaiTest }, () => {
+  async function passageDate(dansPlage: number, horsPlage: number) {
+    config.depots = [
+      { id: idA, nomDepot: nomDepotA },
+      { id: idB, nomDepot: nomDepotB },
+    ];
+    await publierTeteDatee({ id: idA, tete: teteA, fin: dansPlage });
+    await publierTeteDatee({ id: idB, tete: teteB, fin: horsPlage });
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    // dans la plage : publié, daté de juge_le tronqué à la seconde
+    const commitA = commits().find((r) => r.chemin.includes(nomDepotA));
+    assert(commitA, 'commit du dépôt dans la plage absent');
+    expect((commitA.corps.author as Identite).date).toBe(isoSeconde(dansPlage));
+    expect(refPubliee(nomDepotA, teteA)).toBe(commitA.reponse.sha);
+    // hors plage : échec de signature à texte fixe, sans publication
+    expect(requetesDepot(nomDepotB)).toEqual([]);
+    expect(refPubliee(nomDepotB, teteB)).toBeUndefined();
+    expect(await tracePubliee(idB, teteB)).toBe(false);
+    expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idB}`);
+  }
+
+  it('borne basse : 1970-01-01T00:00:00Z publié, 1969-12-31T23:59:59.999Z refusé', async () => {
+    expect(iso(0)).toBe('1970-01-01T00:00:00.000Z');
+    expect(iso(-1)).toBe('1969-12-31T23:59:59.999Z');
+    await passageDate(0, -1);
+  });
+
+  it('borne haute : 9999-12-31T23:59:59Z publié, +010000-01-01T00:00:00Z refusé', async () => {
+    const haute = Date.UTC(9999, 11, 31, 23, 59, 59);
+    const etendue = Date.UTC(10000, 0, 1);
+    expect(iso(haute)).toBe('9999-12-31T23:59:59.000Z');
+    expect(iso(etendue)).toBe('+010000-01-01T00:00:00.000Z');
+    await passageDate(haute, etendue);
+  });
+});
