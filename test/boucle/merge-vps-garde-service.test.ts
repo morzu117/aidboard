@@ -1,0 +1,637 @@
+import { join } from 'node:path';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
+import * as conditionsMerge from '../../src/daemon/boucle/conditions-merge.js';
+import { creer, enregistrer, lireDerniere } from '../../src/daemon/boucle/depot.js';
+import type { EtatBoucle } from '../../src/daemon/boucle/etat.js';
+import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
+import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
+import { creerActionsConfirmation } from '../../src/daemon/confirmations/actions.js';
+import { creerPorte } from '../../src/daemon/confirmations/porte.js';
+import { EventStore } from '../../src/daemon/events/store.js';
+import { MemoryMirror } from '../../src/daemon/memory/mirror.js';
+import { MemoryService } from '../../src/daemon/memory/service.js';
+import { MemoryStore } from '../../src/daemon/memory/store.js';
+import { resolvePaths } from '../../src/daemon/paths.js';
+import { StructuralService } from '../../src/daemon/structural/service.js';
+import { startTestDaemon } from '../helpers/daemon.js';
+import { sh } from '../helpers/git.js';
+import {
+  appelsApi,
+  appelsMerge,
+  bouclePrete,
+  ID,
+  nettoyerMontages,
+  preparerMontage,
+  REPO,
+  reglesTransition,
+  type ModeCiGarde,
+  type Montage,
+  type OptionsMontage,
+} from '../helpers/montage-garde-vps.js';
+import { sshKeygenDisponible } from '../helpers/verdict-signe.js';
+import { publierVerdict, verdictValide } from '../helpers/verdict-vps.js';
+
+/*
+ * 77.6.3a au niveau du service (piloterMerge), sur le modèle de merge-vps-service.test.ts :
+ * un vrai git, un faux origin qui porte la ref de verdict signée, un faux gh journalisé.
+ *
+ * Choix du testeur (en plus de ceux de merge-conditions-garde.test.ts) :
+ * - `modeCi(depotGitHub)` rend en vps `{ ci: 'vps', id, signataires, garde? }` : main.ts y met
+ *   `config.github.signataires` et la `garde` du dépôt (absente = ruleset). Tout est figé dans
+ *   l'étape à `merge_demarre` (D77.6-f), y compris pour `executerMergeDaemon`.
+ * - Garde aid : `protection` vaut `{ garde: 'aid', jusqu_au, horsAid, alerte? }`, vraie tant
+ *   que la date UTC de `maintenant()` (dépendance du service) est au plus `jusqu_au`, jour
+ *   compris ; fausse ensuite, sans raison.
+ * - Commits hors AID (D77.6-u) : AID retient ses propres merges par `etat.shaMerge` de ses
+ *   boucles, déjà persisté en SQLite. `horsAid` = les commits de
+ *   `git rev-list --first-parent <go>..<main relu>` qui ne sont le `shaMerge` d'aucune boucle.
+ *   S'il y en a : `alerte` = ALERTE_HORS_AID dans la valeur persistée, et le même texte dans
+ *   le journal du daemon (`console.error`). Non bloquant.
+ * - Verdict illisible : la valeur de `ci` porte la raison à texte fixe (`raison`).
+ * - Rejeu (D77.6-v) : la mémoire est `etat.verdictsLus`, persistée avec la boucle,
+ *   `{ "<id>/<tête>": "<juge_le le plus récent lu dans un verdict vérifié>" }`. Un `juge_le`
+ *   égal est relu normalement ; plus ancien, `illisible` (RAISON_REJEU).
+ * - Après le merge (D77.6-t b, précision de l'orchestrateur) : le commit rendu est lu comme
+ *   aujourd'hui (`gh pr view --json state,mergeCommit`, puis fetch par SHA et lecture des
+ *   parents). Squash : un seul parent, égal au main relu. Merge : deux parents, le main relu
+ *   puis la tête. Sinon : escalade `merge_hors_base`, constat MERGE_HORS_BASE, le merge reste
+ *   consigné (`shaMerge`).
+ */
+
+const RAISON_SIGNATURE = 'Signature du verdict invalide.';
+const RAISON_REJEU = 'Verdict plus ancien que le dernier lu.';
+const ALERTE_HORS_AID = 'Commit de main non mergé par AID.';
+const MERGE_HORS_BASE = 'merge-hors-base : cet arbre n’a jamais été testé.';
+
+const NOMS_CONDITIONS = [
+  'livraison',
+  'gate',
+  'acceptation',
+  'revue',
+  'fournisseurs',
+  'perimetre',
+  'controles',
+  'tetes',
+  'base',
+  'ci',
+  'sources',
+  'arret',
+  'pr',
+  'protection',
+  'isolation',
+];
+
+// Les dépendances que main.ts passe au service sont relevées ; le service reste le vrai.
+const depsConstruites = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock('../../src/daemon/boucle/service.js', async (importOriginal) => {
+  const module = await importOriginal<typeof import('../../src/daemon/boucle/service.js')>();
+  const ServiceBoucle = new Proxy(module.ServiceBoucle, {
+    construct(cible, args, nouvelle) {
+      depsConstruites.push(args[0] as Record<string, unknown>);
+      return Reflect.construct(cible, args, nouvelle) as object;
+    },
+  });
+  return { ...module, ServiceBoucle };
+});
+
+const fermetures: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  try {
+    for (const fermer of fermetures.splice(0).reverse()) await fermer();
+  } finally {
+    await nettoyerMontages();
+  }
+});
+
+interface Horloge {
+  heure: number;
+}
+
+function creerService(montage: Montage, modeCi: ModeCiGarde, horloge: Horloge) {
+  const { db, dossier } = montage;
+  const store = new EventStore(db);
+  const queue = new WorkspaceQueue();
+  const mirror = new MemoryMirror(join(dossier, 'memoire'));
+  vi.spyOn(mirror, 'scheduleCommit').mockImplementation(() => {});
+  const memory = new MemoryService({ store: new MemoryStore(db), mirror, events: store, queue });
+  const porte = creerPorte({
+    db,
+    config: DEFAULT_CONFIG,
+    file: () => null,
+    actions: creerActionsConfirmation({
+      db,
+      config: DEFAULT_CONFIG,
+      actions: { store, queue, paths: resolvePaths(join(dossier, 'aid')) },
+      engine: new StructuralService({ engine: 'off' }),
+    }),
+  });
+  const service = new ServiceBoucle({
+    db,
+    memory,
+    porte,
+    maintenant: () => horloge.heure,
+    agents: {
+      lancer: async () => {
+        throw new Error('Aucun agent ne doit être lancé');
+      },
+      arreter: async () => {},
+      ecrire: async () => {},
+    },
+    modeCi: (() => modeCi) as never,
+  });
+  fermetures.push(() => service.fermer());
+  return service;
+}
+
+/** Hors du périmètre du 77.6.3a, ces conditions sont tenues vraies pour atteindre le merge. */
+const HORS_PERIMETRE = new Set([
+  'livraison',
+  'gate',
+  'acceptation',
+  'revue',
+  'fournisseurs',
+  'perimetre',
+  'controles',
+  'isolation',
+]);
+function tenirHorsPerimetre() {
+  const evaluer = conditionsMerge.conditionsMerge;
+  vi.spyOn(conditionsMerge, 'conditionsMerge').mockImplementation((faits, attendus) =>
+    evaluer(faits, attendus).map((condition) => {
+      if (!HORS_PERIMETRE.has(condition.nom)) return condition;
+      const tenue = { ...condition, vraie: true };
+      delete tenue.raison;
+      return tenue;
+    }),
+  );
+}
+
+function conditions(montage: Montage) {
+  const etape = lireDerniere(montage.db, montage.premier.id)!.etat.etapes.at(-1)!;
+  expect(etape.type).toBe('merge');
+  const liste = etape.conditionsMerge ?? [];
+  return Object.fromEntries(liste.map((condition) => [condition.nom, condition])) as Record<
+    string,
+    { nom: string; vraie: boolean; valeur: unknown; raison?: string; check?: string }
+  >;
+}
+
+const midi = (jour: string) => ({ heure: Date.parse(`${jour}T12:00:00.000Z`) });
+
+async function unTic(
+  options: OptionsMontage & { garde?: Parameters<Montage['modeVps']>[0] } = {},
+  preparer?: (montage: Montage) => void | Promise<void>,
+  horloge: Horloge = midi('2026-12-22'),
+) {
+  const montage = await preparerMontage(options);
+  await preparer?.(montage);
+  await bouclePrete(montage);
+  const service = creerService(montage, montage.modeVps(options.garde), horloge);
+  await service.tic();
+  return { montage, service, conditions: conditions(montage) };
+}
+
+describe.skipIf(!sshKeygenDisponible)(
+  'conditions en mode vps, garde ruleset (D77.6-n, D77.6-o)',
+  () => {
+    test('aucune lecture des sources ; sources marquée vps ; protection vraie ; ci vraie', async () => {
+      const { montage, conditions: parNom } = await unTic({}, (montage) => {
+        montage.publier('success');
+      });
+
+      expect(Object.keys(parNom)).toEqual(NOMS_CONDITIONS);
+      expect(parNom.sources).toEqual({ nom: 'sources', vraie: true, valeur: { source: 'vps' } });
+      expect(parNom.protection).toMatchObject({
+        vraie: true,
+        valeur: { garde: 'ruleset', required_approving_review_count: 0 },
+      });
+      const { regles } = parNom.protection!.valeur as { regles: string[] };
+      expect([...new Set(regles)].sort()).toEqual(['deletion', 'non_fast_forward', 'pull_request']);
+      expect(parNom.protection!.raison).toBeUndefined();
+      expect(parNom.ci).toMatchObject({ vraie: true, valeur: { source: 'vps', lecture: 'lu' } });
+
+      const appels = montage.appels();
+      expect(appelsApi(appels, '/rules/branches/main').length).toBeGreaterThan(0);
+      expect(appelsApi(appels, '/protection')).toEqual([]);
+      expect(appelsApi(appels, '/check-runs')).toEqual([]);
+      expect(appelsApi(appels, '/statuses')).toEqual([]);
+    }, 30_000);
+
+    test('checksAttendus sans effet : des checks requis absents de GitHub ne bloquent rien', async () => {
+      const { conditions: parNom } = await unTic(
+        { checksAttendus: ['gate-24', 'check-absent-de-github'] },
+        (montage) => {
+          montage.publier('success');
+        },
+      );
+      expect(parNom.sources).toEqual({ nom: 'sources', vraie: true, valeur: { source: 'vps' } });
+    }, 30_000);
+
+    test('required_approving_review_count est persisté, sans être exigé', async () => {
+      const { conditions: parNom } = await unTic({ regles: reglesTransition(1) }, (montage) => {
+        montage.publier('success');
+      });
+      expect(parNom.protection).toMatchObject({
+        vraie: true,
+        valeur: { garde: 'ruleset', required_approving_review_count: 1 },
+      });
+    }, 30_000);
+
+    test.each(['deletion', 'non_fast_forward', 'pull_request'])(
+      'sans la règle %s : protection fausse, merge refusé',
+      async (manquante) => {
+        const {
+          montage,
+          service,
+          conditions: parNom,
+        } = await unTic({ regles: reglesTransition(0, manquante) }, (montage) => {
+          montage.publier('success');
+        });
+        expect(parNom.protection).toMatchObject({ vraie: false, valeur: { garde: 'ruleset' } });
+        expect(parNom.protection!.raison).toBeUndefined();
+        expect((parNom.protection!.valeur as { regles: string[] }).regles).not.toContain(manquante);
+        expect(service.lire(montage.premier.id)).toMatchObject({
+          phase: 'escalade',
+          escalade: {
+            raison: 'merge_refuse',
+            conditions: expect.arrayContaining([
+              expect.objectContaining({ nom: 'protection', vraie: false }),
+            ]),
+          },
+        });
+      },
+      30_000,
+    );
+
+    test('règles illisibles : protection illisible, merge refusé', async () => {
+      const {
+        montage,
+        service,
+        conditions: parNom,
+      } = await unTic({ regles: 'erreur' }, (montage) => {
+        montage.publier('success');
+      });
+      expect(parNom.protection).toMatchObject({ vraie: false, raison: 'illisible' });
+      expect(service.lire(montage.premier.id)).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'merge_refuse' },
+      });
+    }, 30_000);
+
+    test('un verdict non signé : ci illisible avec la raison fixe, jamais absent', async () => {
+      const {
+        montage,
+        service,
+        conditions: parNom,
+      } = await unTic({}, (montage) => {
+        const vert = verdictValide({
+          depot: ID,
+          tete: montage.premier.tete,
+          main: montage.base,
+          empreinte: montage.empreinte,
+        });
+        publierVerdict(montage.origin, montage.premier.tete, JSON.stringify(vert));
+      });
+      expect(parNom.ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { source: 'vps', lecture: 'illisible', verdict: null, raison: RAISON_SIGNATURE },
+      });
+      expect(service.lire(montage.premier.id)).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'merge_refuse' },
+      });
+    }, 30_000);
+
+    test('un verdict signé par une autre clé : ci illisible avec la raison fixe', async () => {
+      const { conditions: parNom } = await unTic({}, (montage) => {
+        montage.publier('success', undefined, { cle: montage.autre });
+      });
+      expect(parNom.ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { lecture: 'illisible', raison: RAISON_SIGNATURE },
+      });
+    }, 30_000);
+  },
+);
+
+describe.skipIf(!sshKeygenDisponible)('garde aid (D77.6-p, D77.6-u)', () => {
+  const garde = { type: 'aid' as const, jusqu_au: '2027-01-08' };
+
+  test.each([
+    ['avant la date', '2027-01-05T12:00:00.000Z'],
+    ['le dernier jour, à 23:59:59 UTC', '2027-01-08T23:59:59.000Z'],
+  ])(
+    '%s : protection vraie, sans aucune lecture des règles',
+    async (_cas, instant) => {
+      const { montage, conditions: parNom } = await unTic(
+        { garde, regles: 'erreur' },
+        (montage) => {
+          montage.publier('success');
+        },
+        { heure: Date.parse(instant) },
+      );
+      expect(parNom.protection).toMatchObject({
+        vraie: true,
+        valeur: { garde: 'aid', jusqu_au: '2027-01-08', horsAid: [] },
+      });
+      expect(parNom.protection!.valeur).not.toHaveProperty('alerte', expect.anything());
+      expect(appelsApi(montage.appels(), '/rules/')).toEqual([]);
+      expect(appelsApi(montage.appels(), '/protection')).toEqual([]);
+    },
+    30_000,
+  );
+
+  test('après la date : protection fausse, sans raison, merge refusé', async () => {
+    const {
+      montage,
+      service,
+      conditions: parNom,
+    } = await unTic(
+      { garde, regles: 'erreur' },
+      (montage) => {
+        montage.publier('success');
+      },
+      { heure: Date.parse('2027-01-09T00:00:00.000Z') },
+    );
+    expect(parNom.protection).toMatchObject({
+      vraie: false,
+      valeur: { garde: 'aid', jusqu_au: '2027-01-08' },
+    });
+    expect(parNom.protection!.raison).toBeUndefined();
+    expect(appelsApi(montage.appels(), '/rules/')).toEqual([]);
+    expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'escalade' });
+  }, 30_000);
+
+  test('un commit de main qu’AID n’a pas mergé : alerte persistée et journalisée, non bloquante', async () => {
+    tenirHorsPerimetre();
+    const journal = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const {
+      montage,
+      service,
+      conditions: parNom,
+    } = await unTic(
+      { garde, regles: 'erreur', commitHorsAid: true },
+      (montage) => {
+        montage.publier('success');
+      },
+      midi('2027-01-05'),
+    );
+    expect(montage.base).not.toBe(montage.go);
+    expect(parNom.protection).toMatchObject({
+      vraie: true,
+      valeur: { garde: 'aid', horsAid: [montage.base], alerte: ALERTE_HORS_AID },
+    });
+    expect(journal.mock.calls.flat().join('\n')).toContain(ALERTE_HORS_AID);
+    // Non bloquant : aucune escalade, la tentative continue vers le merge.
+    const lu = service.lire(montage.premier.id) as { phase: string; escalade: unknown };
+    expect(lu.phase).toBe('merge_en_cours');
+    expect(lu.escalade).toBeNull();
+  }, 30_000);
+
+  test('le même commit, mergé par une autre boucle d’AID : aucune alerte', async () => {
+    tenirHorsPerimetre();
+    const journal = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { conditions: parNom } = await unTic(
+      { garde, regles: 'erreur', commitHorsAid: true },
+      (montage) => {
+        montage.publier('success');
+        // Une boucle mergée d'un autre sujet : son shaMerge est ce commit de main.
+        montage.db
+          .prepare(
+            "INSERT INTO topics VALUES ('tp_merge','ws_1','m','T','feat','feat/m','main','/definitely/missing','merged',NULL,'disabled','t0','t0',NULL,NULL,NULL)",
+          )
+          .run();
+        creer(montage.db, {
+          id: 'boucle-mergee',
+          sujetId: 'tp_merge',
+          etat: {
+            phase: 'mergee',
+            tete: montage.base,
+            livraison: 'preuves',
+            etapes: [],
+            shaMerge: montage.base,
+          } as unknown as EtatBoucle,
+        });
+      },
+      midi('2027-01-05'),
+    );
+    expect(parNom.protection).toMatchObject({
+      vraie: true,
+      valeur: { garde: 'aid', horsAid: [] },
+    });
+    expect(parNom.protection!.valeur).not.toHaveProperty('alerte', expect.anything());
+    expect(journal.mock.calls.flat().join('\n')).not.toContain(ALERTE_HORS_AID);
+  }, 30_000);
+});
+
+/** Remet la boucle refusée en `livraison_prete`, comme les tests de reprise du 77.6.1. */
+function remettreEnLivraison(montage: Montage) {
+  const boucle = lireDerniere(montage.db, montage.premier.id)!;
+  boucle.etat.phase = 'livraison_prete';
+  delete boucle.etat.escalade;
+  delete boucle.etat.constats;
+  enregistrer(montage.db, boucle);
+}
+
+describe.skipIf(!sshKeygenDisponible)('rejeu d’un ancien verdict signé (D77.6-v)', () => {
+  test('un vert plus ancien après un rouge plus récent est illisible, même après un redémarrage', async () => {
+    const horloge = midi('2026-12-22');
+    const montage = await preparerMontage();
+    const cle = `${ID}/${montage.premier.tete}`;
+    const vertAncien = montage.publier('success', '2026-12-18T10:05:00.000Z').commit;
+    montage.publier('failure', '2026-12-18T10:10:00.000Z');
+    await bouclePrete(montage);
+
+    const premier = creerService(montage, montage.modeVps(), horloge);
+    await premier.tic();
+    expect(conditions(montage).ci).toMatchObject({
+      vraie: false,
+      valeur: { lecture: 'lu', verdict: { conclusion: 'failure' } },
+    });
+    // La mémoire est persistée avec l'état de la boucle.
+    expect(lireDerniere(montage.db, montage.premier.id)!.etat).toMatchObject({
+      verdictsLus: { [cle]: '2026-12-18T10:10:00.000Z' },
+    });
+    await premier.fermer();
+
+    // Quelqu'un qui peut écrire refs/aid-ci/* remet le vieux vert, toujours bien signé.
+    sh(montage.origin, 'update-ref', `refs/aid-ci/${montage.premier.tete}`, vertAncien);
+    remettreEnLivraison(montage);
+    horloge.heure += 5 * 60_000;
+    const second = creerService(montage, montage.modeVps(), horloge);
+    await second.tic();
+
+    expect(conditions(montage).ci).toMatchObject({
+      vraie: false,
+      raison: 'illisible',
+      valeur: { source: 'vps', lecture: 'illisible', verdict: null, raison: RAISON_REJEU },
+    });
+    expect(lireDerniere(montage.db, montage.premier.id)!.etat).toMatchObject({
+      verdictsLus: { [cle]: '2026-12-18T10:10:00.000Z' },
+    });
+
+    // Un vert plus récent que le rouge est lu, et devient la mémoire.
+    montage.publier('success', '2026-12-18T10:20:00.000Z');
+    remettreEnLivraison(montage);
+    horloge.heure += 5 * 60_000;
+    await second.tic();
+    expect(conditions(montage).ci).toMatchObject({ vraie: true, valeur: { lecture: 'lu' } });
+    expect(lireDerniere(montage.db, montage.premier.id)!.etat).toMatchObject({
+      verdictsLus: { [cle]: '2026-12-18T10:20:00.000Z' },
+    });
+  }, 60_000);
+
+  test('le même verdict relu (juge_le égal) reste lu', async () => {
+    const horloge = midi('2026-12-22');
+    const montage = await preparerMontage();
+    montage.publier('failure', '2026-12-18T10:10:00.000Z');
+    await bouclePrete(montage);
+    const service = creerService(montage, montage.modeVps(), horloge);
+    await service.tic();
+    remettreEnLivraison(montage);
+    horloge.heure += 5 * 60_000;
+    await service.tic();
+    expect(conditions(montage).ci).toMatchObject({
+      vraie: false,
+      valeur: { lecture: 'lu', verdict: { conclusion: 'failure' } },
+    });
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('après le merge : le commit rendu (D77.6-t b)', () => {
+  /** Deux tics : la relecture passe en attente, puis la suivante merge. */
+  async function merger(
+    strategie: 'squash' | 'merge',
+    parents?: (montage: Montage, concurrent: string) => string[],
+  ) {
+    tenirHorsPerimetre();
+    const horloge = midi('2026-12-22');
+    const montage = await preparerMontage({ strategie });
+    montage.publier('success');
+    const concurrent = sh(
+      montage.origin,
+      'commit-tree',
+      `${montage.base}^{tree}`,
+      '-p',
+      montage.base,
+      '-m',
+      'Merge concurrent',
+    );
+    if (parents) montage.configurer({ parents: parents(montage, concurrent) });
+    await bouclePrete(montage);
+    const service = creerService(montage, montage.modeVps(), horloge);
+    await service.tic();
+    expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'merge_en_cours' });
+    horloge.heure += 2 * 60_000;
+    await service.tic();
+    expect(appelsMerge(montage.appels())).toHaveLength(1);
+    const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+    return { montage, service, fusion };
+  }
+
+  test.each(['squash', 'merge'] as const)(
+    '%s sur le main relu : mergée, sans alerte',
+    async (strategie) => {
+      const { montage, service, fusion } = await merger(strategie);
+      expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'mergee', shaMerge: fusion });
+      expect(JSON.stringify(service.lire(montage.premier.id))).not.toContain('merge-hors-base');
+    },
+    60_000,
+  );
+
+  test.each([
+    ['squash dont le parent n’est pas le main relu', 'squash', (_m: Montage, c: string) => [c]],
+    ['squash à deux parents', 'squash', () => ['main', 'tete']],
+    [
+      'merge dont le premier parent n’est pas le main relu',
+      'merge',
+      (_m: Montage, c: string) => [c, 'tete'],
+    ],
+    [
+      'merge dont le second parent n’est pas la tête',
+      'merge',
+      (_m: Montage, c: string) => ['main', c],
+    ],
+    ['merge à un seul parent', 'merge', () => ['main']],
+  ] as const)(
+    '%s : alerte merge-hors-base et escalade',
+    async (_cas, strategie, parents) => {
+      const { montage, service, fusion } = await merger(strategie, parents);
+      expect(service.lire(montage.premier.id)).toMatchObject({
+        phase: 'escalade',
+        shaMerge: fusion,
+        escalade: {
+          raison: 'merge_hors_base',
+          constats: expect.arrayContaining([MERGE_HORS_BASE]),
+        },
+      });
+    },
+    60_000,
+  );
+});
+
+describe.skipIf(!sshKeygenDisponible)('mode gh : gh.jsonl identique à aujourd’hui', () => {
+  // Relevé sur main 7f0fd5bb avec ce même montage : les lectures gh d'une relecture de merge.
+  const ATTENDU = [
+    '["api","repos/exemple/depot/branches/main/protection"]',
+    '["api","repos/exemple/depot/commits/<tete>/check-runs?filter=latest","--paginate","--slurp"]',
+    '["api","repos/exemple/depot/commits/<tete>/statuses","--paginate","--slurp"]',
+    '["api","repos/exemple/depot/rules/branches/main","--paginate","--slurp"]',
+    '["pr","view","7","--json","number,headRefOid,baseRefName,headRefName,headRepositoryOwner,isDraft,isCrossRepository,headRepository,mergeable,statusCheckRollup,state,mergeCommit"]',
+  ];
+
+  test('une relecture en mode gh fait exactement les mêmes appels gh', async () => {
+    const montage = await preparerMontage();
+    montage.publier('success');
+    await bouclePrete(montage);
+    const service = creerService(montage, { ci: 'gh' }, midi('2026-12-22'));
+    await service.tic();
+    const appels = montage
+      .appels()
+      .map((args) => JSON.stringify(args).replaceAll(montage.premier.tete, '<tete>'))
+      .sort();
+    expect(appels).toEqual(ATTENDU);
+    expect(conditions(montage).protection).toMatchObject({ valeur: { strict: true } });
+    expect(conditions(montage).ci!.valeur).not.toHaveProperty('source');
+  }, 30_000);
+});
+
+describe('main.ts : modeCi porte l’id, les signataires et la garde du dépôt', () => {
+  test('vps avec et sans garde ; gh ailleurs', async () => {
+    const montage = await preparerMontage();
+    const avant = depsConstruites.length;
+    const { d } = await startTestDaemon(undefined, {
+      config: {
+        github: {
+          bin: '',
+          signataires: montage.signataires,
+          depots: {
+            [REPO]: { ci: 'vps', id: ID, garde: { type: 'aid', jusqu_au: '2027-01-08' } },
+            'exemple/autre': { ci: 'vps', id: 'autre' },
+            'exemple/gh': { ci: 'gh' },
+          },
+        },
+      } as never,
+    });
+    await d.stop();
+    const deps = depsConstruites.slice(avant);
+    expect(deps).toHaveLength(1);
+    const modeCi = deps[0]!.modeCi as (depot: string | null) => unknown;
+    expect(modeCi(REPO)).toEqual({
+      ci: 'vps',
+      id: ID,
+      signataires: montage.signataires,
+      garde: { type: 'aid', jusqu_au: '2027-01-08' },
+    });
+    expect(modeCi('Exemple/Autre')).toEqual({
+      ci: 'vps',
+      id: 'autre',
+      signataires: montage.signataires,
+    });
+    expect(modeCi('exemple/gh')).toEqual({ ci: 'gh' });
+    expect(modeCi(null)).toEqual({ ci: 'gh' });
+  }, 30_000);
+});
