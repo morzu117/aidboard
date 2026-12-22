@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { chmodSync, readFileSync } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -1484,4 +1484,401 @@ describe('plage de dates du commit signé (D77.5-ap)', { timeout: delaiTest }, (
     expect(iso(etendue)).toBe('+010000-01-01T00:00:00.000Z');
     await passageDate(haute, etendue);
   });
+});
+
+/*
+ * Retours de Codex, passe 2 (tri D77.5-aq à as, §16 du brief 77.5). Choix du testeur :
+ * - aq : les armures fautives sont fabriquées à partir de la sortie du vrai `ssh-keygen -Y sign`,
+ *   par l'enveloppeur `ssh-keygen` du PATH de test. Il signe avec le vrai ssh-keygen, puis passe
+ *   l'armure à un petit script Node (`alterer.cjs`, lancé par `process.execPath`) qui la décode,
+ *   altère un champ du blob SSHSIG ou son base64, puis la réencode en lignes de 70 caractères,
+ *   comme ssh-keygen. Le script garde l'armure d'origine et l'armure altérée dans deux fichiers,
+ *   ce qui prouve que l'altération a eu lieu. Le mode `identique` réencode sans rien changer : il
+ *   rend l'armure de ssh-keygen octet pour octet, et elle reste publiée ;
+ * - aq : un rejet a le texte fixe de l'échec de signature. Il n'émet aucune requête sous
+ *   `/repos/<dépôt>/git/` et n'écrit aucune ref. La trace ne passe jamais à `publie: true`, et
+ *   `publierDepots` se résout, sans exception ;
+ * - aq : `sha256` est un algorithme accepté, obtenu par `ssh-keygen -Y sign -O hashalg=sha256`.
+ *   `sha1` est l'algorithme inconnu, et `file` le namespace autre que `git` ;
+ * - aq : le caractère hors alphabet est un caractère base64url (`-` ou `_`) mis à la place de
+ *   `+` ou `/`, que `Buffer.from(…, 'base64')` décode comme l'original ;
+ * - aq : la « longueur impossible » est celle du champ hash_algorithm, portée à 0xffffffff ;
+ * - ar : la racine « résolue » est le chemin réel. Un lien symbolique vers la même racine
+ *   désigne donc la même mémoire. Un autre objet de configuration du même processus n'est plus un
+ *   redémarrage : seul un nouveau processus part d'une mémoire vide ;
+ * - as : le contrôle de plage précède l'intention. Une date hors plage ne laisse AUCUN fichier
+ *   `.verdict-publie`. Les bornes sont celles d'ap.
+ */
+
+/** Décode une armure SSH, altère son blob SSHSIG ou son base64 selon le mode, puis la réencode. */
+const ALTERER = String.raw`'use strict';
+const fs = require('node:fs');
+const [mode, original, alteree] = process.argv.slice(2);
+const texte = fs.readFileSync(0, 'utf8');
+fs.writeFileSync(original, texte);
+const lignes = texte.split('\n');
+if (
+  lignes[0] !== '-----BEGIN SSH SIGNATURE-----' ||
+  lignes.at(-2) !== '-----END SSH SIGNATURE-----' ||
+  lignes.at(-1) !== ''
+) {
+  process.exit(90);
+}
+function lecteur(b) {
+  let o = 0;
+  const octets = (n) => {
+    if (o + n > b.length) process.exit(91);
+    const v = b.subarray(o, o + n);
+    o += n;
+    return v;
+  };
+  return { octets, chaine: () => octets(octets(4).readUInt32BE(0)), fin: () => o === b.length };
+}
+const lu = lecteur(Buffer.from(lignes.slice(1, -2).join(''), 'base64'));
+const magie = lu.octets(6);
+const version = lu.octets(4).readUInt32BE(0);
+const publickey = lu.chaine();
+const namespace = lu.chaine();
+const reserved = lu.chaine();
+const hachage = lu.chaine();
+const signature = lu.chaine();
+if (!lu.fin() || magie.toString() !== 'SSHSIG' || version !== 1) process.exit(92);
+const luSig = lecteur(signature);
+const typeSig = luSig.chaine();
+const octetsSig = luSig.chaine();
+if (!luSig.fin()) process.exit(93);
+
+const u32 = (n) => {
+  const b = Buffer.alloc(4);
+  b.writeUInt32BE(n >>> 0);
+  return b;
+};
+const str = (v) => Buffer.concat([u32(Buffer.from(v).length), Buffer.from(v)]);
+const signatureDe = (type, sig) => str(Buffer.concat([str(type), str(sig)]));
+const champs = {
+  magie,
+  version: u32(version),
+  publickey: str(publickey),
+  namespace: str(namespace),
+  reserved: str(reserved),
+  hachage: str(hachage),
+  signature: signatureDe(typeSig, octetsSig),
+};
+const ordre = ['magie', 'version', 'publickey', 'namespace', 'reserved', 'hachage', 'signature'];
+const assembler = (jusque = 'signature') =>
+  Buffer.concat(ordre.slice(0, ordre.indexOf(jusque) + 1).map((c) => champs[c]));
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+let b64 = null;
+let nouveau = null;
+if (mode === 'identique') nouveau = assembler();
+else if (mode === 'magie') champs.magie = Buffer.from('SSHSIH');
+else if (mode === 'version-2') champs.version = u32(2);
+else if (mode === 'namespace') champs.namespace = str('file');
+else if (mode === 'reserved') champs.reserved = str('x');
+else if (mode === 'hachage') champs.hachage = str('sha1');
+else if (mode === 'longueur-impossible') champs.hachage = Buffer.concat([u32(0xffffffff), hachage]);
+else if (mode === 'type-signature') champs.signature = signatureDe('ssh-rsa', octetsSig);
+else if (mode === 'signature-63') champs.signature = signatureDe(typeSig, octetsSig.subarray(0, 63));
+else if (mode === 'signature-65') {
+  champs.signature = signatureDe(typeSig, Buffer.concat([octetsSig, Buffer.from([0])]));
+} else if (mode === 'signature-fausse') {
+  const fausse = Buffer.from(octetsSig);
+  fausse[0] ^= 1;
+  champs.signature = signatureDe(typeSig, fausse);
+} else if (mode === 'octets-en-trop') nouveau = Buffer.concat([assembler(), Buffer.from([0])]);
+else if (mode === 'tronque-dans-signature') nouveau = assembler().subarray(0, -1);
+else if (mode.startsWith('tronque-apres-')) {
+  const champ = mode.slice('tronque-apres-'.length);
+  if (!ordre.includes(champ)) process.exit(94);
+  nouveau = assembler(champ);
+} else if (mode.startsWith('b64-')) {
+  const c = assembler().toString('base64');
+  if (!c.endsWith('=')) process.exit(95);
+  if (mode === 'b64-apres-remplissage') b64 = c + 'AAAA';
+  else if (mode === 'b64-remplissage-puis-donnees') b64 = c + '=AAAA';
+  else if (mode === 'b64-sans-remplissage') b64 = c.replace(/=+$/, '');
+  else if (mode === 'b64-bits-de-remplissage') {
+    const i = c.search(/=+$/) - 1;
+    b64 = c.slice(0, i) + ALPHABET[ALPHABET.indexOf(c[i]) + 1] + c.slice(i + 1);
+  } else if (mode === 'b64-hors-alphabet') {
+    const i = c.search(/[+/]/);
+    b64 = i < 0 ? c.slice(0, 20) + '*' + c.slice(21) : c.slice(0, i) + (c[i] === '+' ? '-' : '_') + c.slice(i + 1);
+  } else process.exit(96);
+} else process.exit(97);
+if (b64 === null) b64 = (nouveau ?? assembler()).toString('base64');
+const armure =
+  '-----BEGIN SSH SIGNATURE-----\n' + b64.match(/.{1,70}/g).join('\n') + '\n-----END SSH SIGNATURE-----\n';
+fs.writeFileSync(alteree, armure);
+process.stdout.write(armure);
+`;
+
+const armureOriginale = () => join(racine, 'armure.originale');
+const armureAlteree = () => join(racine, 'armure.alteree');
+
+/**
+ * L'enveloppeur `ssh-keygen` signe avec le vrai ssh-keygen (`avant` : options ajoutées ;
+ * `entree` : texte signé à la place de l'entrée standard), puis altère l'armure selon `mode`.
+ */
+async function signerPuisAlterer(
+  mode: string,
+  options: { avant?: string; entree?: string } = {},
+): Promise<void> {
+  const script = join(racine, 'alterer.cjs');
+  await writeFile(script, ALTERER);
+  const entree = options.entree ? `printf '%s' '${options.entree}' | ` : '';
+  await enveloppeur(`if [[ " $* " == *' -Y '* ]]; then
+    set -o pipefail
+    ${entree}'${sshKeygenReel}' ${options.avant ?? ''} "$@" |
+        '${process.execPath}' '${script}' '${mode}' '${armureOriginale()}' '${armureAlteree()}'
+    exit $?
+fi
+exec '${sshKeygenReel}' "$@"`);
+}
+
+/** Le blob SSHSIG d'une armure. */
+const blobDe = (armure: string) => Buffer.from(armure.split('\n').slice(1, -2).join(''), 'base64');
+
+describe(
+  'décodage SSHSIG complet et vérification ed25519 locale (D77.5-aq)',
+  { timeout: delaiTest },
+  () => {
+    it.each([
+      ['réencodée à l’identique', {}, 'sha512'],
+      ['hachée en sha256', { avant: '-O hashalg=sha256' }, 'sha256'],
+    ] as const)(
+      'une vraie signature %s est publiée, et git la vérifie',
+      async (_cas, options, hachage) => {
+        await signerPuisAlterer('identique', options);
+        await publierTeteValide();
+
+        expect(await api.publierDepots(config)).toBe(1);
+
+        const originale = readFileSync(armureOriginale(), 'utf8');
+        expect(readFileSync(armureAlteree(), 'utf8')).toBe(originale);
+        expect(blobDe(originale).includes(Buffer.from(`\0\0\0\x06${hachage}`))).toBe(true);
+        expect(commits()[0]!.corps.signature).toBe(originale);
+        const commit = refPubliee(nomDepotA, teteA);
+        assert(commit, 'ref absente');
+        expect((await prouverParGit(commit, cleSignature)).code).toBe(0);
+        expect(await lireTrace(idA, teteA)).toMatchObject({
+          publie: true,
+          cle_signature: empreinteCle(cleSignature),
+        });
+      },
+    );
+
+    const refus: [string, string, boolean][] = [
+      ['une magie incorrecte', 'magie', true],
+      ['une version 2', 'version-2', true],
+      ['un namespace autre que git', 'namespace', true],
+      ['un champ reserved non vide', 'reserved', true],
+      ['un algorithme de hachage inconnu', 'hachage', true],
+      ['tronquée après la magie', 'tronque-apres-magie', true],
+      ['tronquée après la version', 'tronque-apres-version', true],
+      ['tronquée après publickey', 'tronque-apres-publickey', true],
+      ['tronquée après namespace', 'tronque-apres-namespace', true],
+      ['tronquée après reserved', 'tronque-apres-reserved', true],
+      ['tronquée après hash_algorithm', 'tronque-apres-hachage', true],
+      ['tronquée dans le champ signature', 'tronque-dans-signature', true],
+      ['avec une longueur impossible', 'longueur-impossible', true],
+      ['avec des octets en trop', 'octets-en-trop', true],
+      ['dont la signature n’est pas de type ssh-ed25519', 'type-signature', true],
+      ['dont la signature a 63 octets', 'signature-63', true],
+      ['dont la signature a 65 octets', 'signature-65', true],
+      ['dont la signature de 64 octets est fausse', 'signature-fausse', true],
+      ['avec AAAA après le remplissage base64', 'b64-apres-remplissage', true],
+      ['avec =AAAA après le remplissage base64', 'b64-remplissage-puis-donnees', true],
+      ['sans le remplissage base64', 'b64-sans-remplissage', true],
+      ['dont les bits de remplissage base64 ne sont pas nuls', 'b64-bits-de-remplissage', true],
+      ['avec un caractère hors de l’alphabet base64', 'b64-hors-alphabet', false],
+    ];
+
+    it.each(refus)(
+      'refuse une armure %s : texte fixe, rien n’est publié',
+      async (_cas, mode, enveloppeValide) => {
+        await signerPuisAlterer(mode);
+        await publierTeteValide();
+
+        const publies = await api.publierDepots(config);
+
+        // l'altération a bien eu lieu, sur une vraie signature de ssh-keygen
+        const originale = readFileSync(armureOriginale(), 'utf8');
+        const alteree = readFileSync(armureAlteree(), 'utf8');
+        expect(originale).toMatch(ARMURE_RE);
+        expect(alteree).not.toBe(originale);
+        if (enveloppeValide) expect(alteree).toMatch(ARMURE_RE);
+
+        expect(publies).toBe(0);
+        expect(requetesDepot(nomDepotA)).toEqual([]);
+        expect(refs.size).toBe(0);
+        expect(await tracePubliee(idA, teteA)).toBe(false);
+        expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+      },
+    );
+
+    it('refuse une signature valide de la clé validée, mais faite sur un autre texte', async () => {
+      await signerPuisAlterer('identique', { entree: 'un autre texte' });
+      await publierTeteValide();
+
+      const publies = await api.publierDepots(config);
+
+      // une vraie signature SSHSIG de la clé validée, intacte, mais d'un autre texte
+      const armure = readFileSync(armureOriginale(), 'utf8');
+      expect(armure).toMatch(ARMURE_RE);
+      expect(readFileSync(armureAlteree(), 'utf8')).toBe(armure);
+      const signataires = join(racine, 'signataires-autre-texte');
+      await writeFile(signataires, `${EMAIL_AUTEUR} ${clePublique(cleSignature)}\n`);
+      await writeFile(join(racine, 'armure.sig'), armure);
+      const verifie = (texte: string) =>
+        spawnSync(
+          sshKeygenReel,
+          [
+            '-Y',
+            'verify',
+            '-f',
+            signataires,
+            '-I',
+            EMAIL_AUTEUR,
+            '-n',
+            'git',
+            '-s',
+            join(racine, 'armure.sig'),
+          ],
+          { input: texte, stdio: ['pipe', 'ignore', 'ignore'] },
+        ).status;
+      expect(verifie('un autre texte')).toBe(0);
+      expect(verifie('un texte de commit')).not.toBe(0);
+
+      expect(publies).toBe(0);
+      expect(requetesDepot(nomDepotA)).toEqual([]);
+      expect(refs.size).toBe(0);
+      expect(await tracePubliee(idA, teteA)).toBe(false);
+      expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+    });
+  },
+);
+
+describe(
+  'mémoire indexée par la racine des résultats, le dépôt et la tête (D77.5-ar)',
+  { timeout: delaiTest },
+  () => {
+    it.each([
+      ['par la même chaîne', false],
+      ['par un lien symbolique vers la même racine', true],
+    ] as const)(
+      'objet A avec la clé A, objet B (racine désignée %s) avec la clé B et la réponse perdue, puis objet A : republié signé par A',
+      async (_cas, parLien) => {
+        const cleA = cleSignature;
+        const cleB = join(racine, 'cle_b_ed25519');
+        genererCle(cleB);
+        let resultatsB = config.resultats;
+        if (parLien) {
+          resultatsB = join(racine, 'lien-resultats');
+          await symlink(config.resultats, resultatsB);
+        }
+        const objetA: Config = { ...config, signature: cleA };
+        const objetB: Config = { ...config, resultats: resultatsB, signature: cleB };
+        await publierTeteValide();
+
+        // passage 1 : objet A, clé A
+        expect(await api.publierDepots(objetA)).toBe(1);
+        const commitA = refPubliee(nomDepotA, teteA);
+        assert(commitA, 'ref absente');
+        expect(await lireTrace(idA, teteA)).toMatchObject({
+          publie: true,
+          cle_signature: empreinteCle(cleA),
+        });
+
+        // passage 2 : objet B, clé B ; le PATCH est appliqué par GitHub, sa réponse est perdue
+        envelopperFetch((methode) => (methode === 'PATCH' ? 'perdre' : undefined));
+        expect(await api.publierDepots(objetB)).toBe(0);
+        const commitB = refPubliee(nomDepotA, teteA);
+        assert(commitB, 'ref absente');
+        expect(commitB).not.toBe(commitA);
+        expect((await prouverParGit(commitB, cleB)).code).toBe(0);
+        expect(await lireTrace(idA, teteA)).toMatchObject({
+          publie: false,
+          cle_signature: empreinteCle(cleB),
+        });
+        vi.mocked(globalThis.fetch).mockRestore();
+
+        // passage 3 : de nouveau l'objet A, clé A : la tête est republiée, signée par A
+        requetes.length = 0;
+        expect(await api.publierDepots(objetA)).toBe(1);
+        const repare = refPubliee(nomDepotA, teteA);
+        assert(repare, 'ref absente');
+        expect(repare).toBe(commitA);
+        expect((await prouverParGit(repare, cleA)).code).toBe(0);
+        expect(await lireTrace(idA, teteA)).toMatchObject({
+          publie: true,
+          cle_signature: empreinteCle(cleA),
+        });
+      },
+    );
+
+    it('trace finale en échec avec un objet, puis un autre objet de même racine : aucune republication', async () => {
+      await publierTeteValide();
+      const dossier = dossierTete(idA, teteA);
+      // la ref est créée, puis le dossier de la tête devient inécrivable : la trace finale échoue
+      envelopperFetch((methode, chemin, statut) => {
+        if (methode === 'POST' && chemin === `/repos/${nomDepotA}/git/refs` && statut === 201) {
+          chmodSync(dossier, 0o500);
+        }
+      });
+      try {
+        expect(await api.publierDepots(config)).toBe(1);
+      } finally {
+        chmodSync(dossier, 0o700);
+      }
+      vi.mocked(globalThis.fetch).mockRestore();
+      expect(refPubliee(nomDepotA, teteA)).toBe(commits()[0]!.reponse.sha);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: false,
+        cle_signature: empreinteCle(cleSignature),
+      });
+      expect(avertissements.join('\n')).toContain(idA);
+
+      // un autre objet de configuration, même racine, même clé : la mémoire est partagée
+      requetes.length = 0;
+      expect(await api.publierDepots({ ...config })).toBe(0);
+      expect(requetesDepot(nomDepotA)).toEqual([]);
+      expect(await api.publierDepots(config)).toBe(0);
+      expect(requetesDepot(nomDepotA)).toEqual([]);
+    });
+  },
+);
+
+describe('plage de dates contrôlée avant l’intention (D77.5-as)', { timeout: delaiTest }, () => {
+  it.each([
+    ['+010000-01-01T00:00:00.000Z', Date.UTC(10000, 0, 1)],
+    ['1969-12-31T23:59:59.999Z', -1],
+  ])(
+    'une date hors plage (%s) ne laisse aucune trace, et le bilan corrigé, daté de 2026, est publié au passage suivant',
+    async (date, horsPlage) => {
+      expect(iso(horsPlage)).toBe(date);
+      await publierTeteDatee({ id: idA, tete: teteA, fin: horsPlage });
+
+      expect(await api.publierDepots(config)).toBe(0);
+      expect(requetesDepot(nomDepotA)).toEqual([]);
+      expect(refs.size).toBe(0);
+      expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+      expect(await existe(cheminTrace(idA, teteA))).toBe(false);
+
+      // le bilan est corrigé : le même job, daté de 2026
+      const corrigee = debut + 1_000;
+      await publierTeteDatee({ id: idA, tete: teteA, fin: corrigee });
+      requetes.length = 0;
+      expect(await api.publierDepots(config)).toBe(1);
+      const commit = refPubliee(nomDepotA, teteA);
+      assert(commit, 'ref absente');
+      expect((commits()[0]!.corps.author as Identite).date).toBe(isoSeconde(corrigee));
+      expect((await prouverParGit(commit, cleSignature)).code).toBe(0);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        juge_le: iso(corrigee),
+        cle_signature: empreinteCle(cleSignature),
+      });
+    },
+  );
 });
