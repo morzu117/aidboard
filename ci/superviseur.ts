@@ -520,9 +520,9 @@ async function revueParDefaut(
  * même identité et lisible y est déjà. Un calcul qui échoue ou rend une revue invalide s'écrit
  * comme une revue illisible : jamais d'absence silencieuse, jamais de levée. Rend `false` si
  * l'écriture échoue (D77.5-u) : le jugement suivant retente. Limite (D77.5-ab) : si c'est la
- * suppression de l'ancienne revue qui échoue (intervention root seulement : attribut immuable,
- * montage en lecture seule), cette ancienne revue, de même identité, reste publiable pendant le
- * report.
+ * suppression de l'ancienne revue qui échoue (par exemple attribut immuable, montage en lecture
+ * seule ou erreur d'entrée-sortie), cette ancienne revue, de même identité, reste publiable
+ * pendant le report.
  */
 async function assurerRevue(
   config: ConfigSuperviseur,
@@ -564,7 +564,8 @@ async function assurerRevue(
   try {
     // D77.5-y : l'ancienne revue disparaît d'abord ; si l'écriture échoue après la suppression,
     // aucune revue de cette identité ne reste publiable. Si la suppression elle-même échoue
-    // (intervention root), l'ancienne revue reste publiable pendant le report (D77.5-ab).
+    // (attribut immuable, lecture seule, erreur d'E/S), l'ancienne revue reste publiable
+    // pendant le report (D77.5-ab).
     await rm(join(dossier, '_revue.json'), { force: true });
     await ecrireAtomique(dossier, '_revue.json', {
       schema: SCHEMA_REVUE_DEPOT,
