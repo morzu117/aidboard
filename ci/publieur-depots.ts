@@ -72,6 +72,13 @@ interface Publication {
   cle_signature: string | null;
 }
 
+/**
+ * Le mode de publication d'un passage, capturé une seule fois au début (D77.5-an) : la clé qui
+ * signe et l'empreinte validée de sa clé publique, ou `null` sans signature. La préparation du
+ * commit, la signature, la trace et la mémoire n'utilisent que lui, jamais `config.signature`.
+ */
+type ContexteSignature = Readonly<{ chemin: string; empreinte: string }> | null;
+
 /** Ce qu'un passage prépare pour une tête, verrou tenu, avant de parler au réseau. */
 interface Prepare {
   verdict: VerdictDepot;
@@ -105,6 +112,8 @@ const ARMURE_RE =
   /^-----BEGIN SSH SIGNATURE-----\n[A-Za-z0-9+/=\n]+\n-----END SSH SIGNATURE-----\n$/;
 const CLE_PUBLIQUE_RE = /^ssh-ed25519 ([A-Za-z0-9+/]+={0,2})(?: [^\n]*)?\n?$/;
 const EMPREINTE_CLE_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
+/** D77.5-ap : la dernière seconde représentable sur quatre chiffres, 9999-12-31T23:59:59Z. */
+const DERNIERE_SECONDE = 253_402_300_799;
 /** Le passage en cours du publieur des dépôts : les passages se suivent, un seul à la fois (M3). */
 let passagesDepots: Promise<number> = Promise.resolve(0);
 
@@ -188,8 +197,27 @@ async function empreinteCleSignature(
   const { code, sortie } = await lancerSshKeygen(config, ['-y', '-P', '', '-f', chemin]);
   const lue = code === 0 ? CLE_PUBLIQUE_RE.exec(sortie) : null;
   if (!lue) return null;
-  const condensat = createHash('sha256').update(Buffer.from(lue[1]!, 'base64')).digest('base64');
+  return empreinteOpenSsh(Buffer.from(lue[1]!, 'base64'));
+}
+
+/** L'empreinte OpenSSH d'une clé publique au format de transport : `SHA256:<base64 sans =>`. */
+function empreinteOpenSsh(clePublique: Buffer): string {
+  const condensat = createHash('sha256').update(clePublique).digest('base64');
   return `SHA256:${condensat.replace(/=+$/, '')}`;
+}
+
+/**
+ * D77.5-al : l'empreinte de la clé publique qui a produit une signature SSH, calculée sur son
+ * armure seule, sans fichier ni processus : base64, puis le blob SSHSIG (`SSHSIG`, version sur
+ * 4 octets, puis le champ publickey précédé de sa longueur), puis l'empreinte de ce champ.
+ * `null` si le blob est mal formé.
+ */
+function empreinteDeLaSignature(armure: string): string | null {
+  const blob = Buffer.from(armure.split('\n').slice(1, -2).join(''), 'base64');
+  if (blob.length < 14 || !blob.subarray(0, 6).equals(Buffer.from('SSHSIG'))) return null;
+  const longueur = blob.readUInt32BE(10);
+  if (longueur === 0 || 14 + longueur > blob.length) return null;
+  return empreinteOpenSsh(blob.subarray(14, 14 + longueur));
 }
 
 function sha1Objet(type: string, octets: Buffer): string {
@@ -208,12 +236,13 @@ function sha1Objet(type: string, octets: Buffer): string {
  */
 async function preparerCommitVerdict(
   config: ConfigPublieurDepots,
+  contexte: ContexteSignature,
   depot: DepotPublie,
   verdict: VerdictDepot,
   contenu: string,
 ) {
   const message = `aid-ci ${verdict.conclusion} ${verdict.tete}`;
-  if (config.signature === undefined) return { message, signe: null };
+  if (contexte === null) return { message, signe: null };
 
   const echec = new Error(`${ECHEC_SIGNATURE} ${depot.id}`);
   const blob = sha1Objet('blob', Buffer.from(contenu, 'utf8'));
@@ -222,15 +251,18 @@ async function preparerCommitVerdict(
     Buffer.concat([Buffer.from('100644 verdict.json\0'), Buffer.from(blob, 'hex')]),
   );
   const secondes = Math.floor(Date.parse(verdict.juge_le) / 1000);
-  if (!Number.isSafeInteger(secondes)) throw echec;
+  // D77.5-ap : de 1970-01-01T00:00:00Z à 9999-12-31T23:59:59Z, sinon rien n'est signé.
+  if (!(secondes >= 0 && secondes <= DERNIERE_SECONDE)) throw echec;
   const ligne = `${NOM_AUTEUR} <${EMAIL_AUTEUR}> ${secondes} +0000`;
   const enTete = `tree ${arbre}\nauthor ${ligne}\ncommitter ${ligne}\n`;
   const { code, sortie: signature } = await lancerSshKeygen(
     config,
-    ['-Y', 'sign', '-n', 'git', '-f', config.signature],
+    ['-Y', 'sign', '-n', 'git', '-f', contexte.chemin],
     `${enTete}\n${message}`,
   );
   if (code !== 0 || !ARMURE_RE.test(signature)) throw echec;
+  // D77.5-al : la clé a pu changer depuis sa validation ; seule la clé validée peut signer.
+  if (empreinteDeLaSignature(signature) !== contexte.empreinte) throw echec;
   // Mesure 2 du §6 : GitHub garde la signature avec son saut de ligne final, et stocke le
   // message tel quel. L'en-tête `gpgsig` finit donc par une ligne de continuation réduite à une
   // espace, puis viennent la ligne vide et le message.
@@ -377,13 +409,14 @@ async function creerObjet(
 async function ecrireRefVerdict(
   config: ConfigPublieurDepots,
   depot: DepotPublie,
+  contexte: ContexteSignature,
   verdict: VerdictDepot,
   contenu: string,
   signal?: AbortSignal,
 ): Promise<void> {
   const api = adresseApi(config.api);
   const base = `repos/${depot.nomDepot}/git`;
-  const { message, signe } = await preparerCommitVerdict(config, depot, verdict, contenu);
+  const { message, signe } = await preparerCommitVerdict(config, contexte, depot, verdict, contenu);
   const divergence = () => new Error(`${DIVERGENCE} ${depot.id}`);
 
   for (let essai = 0; essai < 2; essai++) {
@@ -668,9 +701,10 @@ async function preparerTete(
 async function publierDepot(
   config: ConfigPublieurDepots,
   depot: DepotPublie,
-  cleSignature: string | null,
+  contexte: ContexteSignature,
   signal?: AbortSignal,
 ): Promise<number> {
+  const cleSignature = contexte?.empreinte ?? null;
   const tetes = await avecResultats(config.resultats, async (racine) => {
     try {
       const entrees = await readdir(join(racine, 'depots', depot.id), { withFileTypes: true });
@@ -719,9 +753,12 @@ async function publierDepot(
       console.warn(`${AVERTISSEMENT_TRACE} ${depot.id}`);
       continue;
     }
+    // D77.5-am : l'intention persistée l'emporte désormais ; une publication plus ancienne
+    // gardée en mémoire ne doit plus la masquer, même si la réponse réseau est perdue.
+    connues.delete(cle);
 
     try {
-      await ecrireRefVerdict(config, depot, prepare.verdict, prepare.contenu, signal);
+      await ecrireRefVerdict(config, depot, contexte, prepare.verdict, prepare.contenu, signal);
     } catch (erreur) {
       if (signal?.aborted) return publies;
       if (depot.prive) {
@@ -758,18 +795,21 @@ async function publierDepot(
 async function passerDepots(config: ConfigPublieurDepots, signal?: AbortSignal): Promise<number> {
   // La clé est vérifiée une fois par passage, avant toute intention et toute requête : refusée,
   // rien ne bouge, et aucun verdict n'est publié non signé (D77.5-ae, N2).
-  let cleSignature: string | null = null;
-  if (config.signature !== undefined) {
-    cleSignature = await empreinteCleSignature(config, config.signature);
-    if (!cleSignature) {
+  // Le mode de publication est capturé ici, une seule fois, dans un contexte immuable (D77.5-an).
+  const chemin = config.signature;
+  let contexte: ContexteSignature = null;
+  if (chemin !== undefined) {
+    const empreinte = await empreinteCleSignature(config, chemin);
+    if (!empreinte) {
       console.warn(REFUS_CLE);
       return 0;
     }
+    contexte = Object.freeze({ chemin, empreinte });
   }
   let publies = 0;
   for (const depot of config.depots) {
     if (signal?.aborted) break;
-    publies += await publierDepot(config, depot, cleSignature, signal);
+    publies += await publierDepot(config, depot, contexte, signal);
   }
   return publies;
 }

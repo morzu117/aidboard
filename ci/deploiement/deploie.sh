@@ -422,13 +422,15 @@ arguments=()
 for option in "${!proprietes[@]}"; do
     arguments+=(-p "$option=${proprietes[$option]}")
 done
+# 77.5.2 (D77.5-ak) : chaque refus de lisibilité est explicite. Sous `set -e`, une commande
+# précédée de `!` n'arrête jamais le script : seul le statut de la dernière compterait.
 systemd-run --quiet --wait --pipe --collect -p User=aid-ci "${arguments[@]}" \
     /bin/bash -euo pipefail -c '
         identite=$(unshare --user --map-auto --map-root-user id -u)
         [[ $identite == 0 ]]
         test -w "$1"
-        ! test -r "$2"
-        [[ -z ${3:-} ]] || ! test -r "$3"
+        if test -r "$2"; then exit 1; fi
+        if [[ -n ${3:-} ]] && test -r "$3"; then exit 1; fi
     ' sonde "$runtime" "$cle" ${signature:+"$signature"} </dev/null >/dev/null 2>&1
 
 # 77.4.5 (D77.4-ak) : le processus pause est celui que son unité a enregistré dans un fichier

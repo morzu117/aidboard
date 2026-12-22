@@ -388,7 +388,7 @@ Le validateur partagé (`ci/verdict-depot-schema.ts`) accepte la v1 et la v2, et
 
 ### Le champ `signature`
 
-`/etc/aid-ci/config.json` accepte un champ facultatif de premier niveau, `signature` : le chemin absolu d'une clé privée ed25519 d'OpenSSH, sans phrase de passe, distincte de la clé de l'App (le même chemin que `cle` arrête le service). Le déployeur n'accepte, pour ce chemin, que des lettres, des chiffres et `_`, `.`, `/`, `-`, sans `..`.
+`/etc/aid-ci/config.json` accepte un champ facultatif de premier niveau, `signature` : le chemin absolu d'une clé privée ed25519 d'OpenSSH, sans phrase de passe, distincte de la clé de l'App (le même chemin que `cle` arrête le service). Le service comme le déployeur n'acceptent, pour ce chemin, que des lettres et des chiffres ASCII et `_`, `.`, `/`, `-`, sans aucune occurrence de `..` : un chemin accepté au démarrage ne fait donc pas échouer le redéploiement.
 
 - **`signature` absent** : le publieur des dépôts inscrits publie comme avant, sans signer. Le 77.5.2 peut donc être déployé avant la création de la clé.
 - **`signature` présent** : tout verdict est signé. À chaque passage, avant toute requête, le publieur vérifie la clé : un fichier ordinaire et pas un lien symbolique, illisible par le groupe et les autres, et que `ssh-keygen -y -P '' -f <clé>` lit comme une clé `ssh-ed25519`. Une clé refusée laisse le message à texte fixe « Clé de signature des verdicts refusée : aucun verdict publié » dans le journal, et aucun verdict n'est publié pour aucun dépôt. Il n'y a jamais de repli non signé. Si la signature d'un verdict échoue, rien n'est publié pour ce dépôt à ce passage, et le passage suivant réessaie.
@@ -401,7 +401,7 @@ Avec `signature`, le publieur détermine entièrement le commit de `refs/aid-ci/
 
 - l'arbre ne contient que `100644 verdict.json` ;
 - le commit n'a aucun parent ;
-- l'auteur et le committer valent `aid-ci <aid-ci@aid-ci.invalid>`, datés de `juge_le` tronqué à la seconde, et non de l'instant de publication ;
+- l'auteur et le committer valent `aid-ci <aid-ci@aid-ci.invalid>`, datés de `juge_le` tronqué à la seconde, et non de l'instant de publication. Ce `juge_le` doit être compris entre 1970-01-01T00:00:00Z et 9999-12-31T23:59:59Z : hors de cette plage, la signature échoue pour ce dépôt, et rien n'est publié ;
 - le message vaut `aid-ci <conclusion> <tête>`, sans saut de ligne final.
 
 Le publieur signe ce commit par `ssh-keygen -Y sign -n git`, puis le crée par `POST /git/commits`, avec la signature et son saut de ligne final. ed25519 étant déterministe, une nouvelle tentative redonne le même commit. Il calcule lui-même les SHA du blob, de l'arbre et du commit signé, et les compare à ceux que rend GitHub. Au moindre écart, il s'arrête avant l'objet suivant : la ref n'est ni créée ni mise à jour, et le journal porte « Objet de verdict divergent pour le dépôt inscrit <id> », sans le SHA rendu.
