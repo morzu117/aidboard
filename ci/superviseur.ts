@@ -519,8 +519,10 @@ async function revueParDefaut(
  * Écrit `_revue.json` à côté de `bilan.json` (D77.5-n, D77.5-q), sauf si une revue valide, de
  * même identité et lisible y est déjà. Un calcul qui échoue ou rend une revue invalide s'écrit
  * comme une revue illisible : jamais d'absence silencieuse, jamais de levée. Rend `false` si
- * l'écriture échoue (D77.5-u) : le fichier manque, rien n'est publié, le jugement suivant
- * retente.
+ * l'écriture échoue (D77.5-u) : le jugement suivant retente. Limite (D77.5-ab) : si c'est la
+ * suppression de l'ancienne revue qui échoue (intervention root seulement : attribut immuable,
+ * montage en lecture seule), cette ancienne revue, de même identité, reste publiable pendant le
+ * report.
  */
 async function assurerRevue(
   config: ConfigSuperviseur,
@@ -560,8 +562,9 @@ async function assurerRevue(
     revue = REVUE_ILLISIBLE;
   }
   try {
-    // D77.5-y : l'ancienne revue disparaît d'abord ; si la suppression ou l'écriture échoue,
-    // aucune revue de cette identité ne reste publiable.
+    // D77.5-y : l'ancienne revue disparaît d'abord ; si l'écriture échoue après la suppression,
+    // aucune revue de cette identité ne reste publiable. Si la suppression elle-même échoue
+    // (intervention root), l'ancienne revue reste publiable pendant le report (D77.5-ab).
     await rm(join(dossier, '_revue.json'), { force: true });
     await ecrireAtomique(dossier, '_revue.json', {
       schema: SCHEMA_REVUE_DEPOT,
@@ -579,6 +582,42 @@ async function assurerRevue(
 }
 
 /**
+ * Le bilan complet de la tête (D77.5-aa), ou `null` : un bilan valide de même dépôt, tête et
+ * empreinte, dont les jobs sont exactement ceux de la déclaration, dont chaque résultat est
+ * définitif et porte le main DU BILAN, et dont la conclusion concorde avec ces résultats.
+ */
+async function lireBilanComplet(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+): Promise<{ main: string; resultats: ResultatDepot[] } | null> {
+  let bilan: BilanDepot | null;
+  try {
+    bilan = validerBilanDepot(
+      JSON.parse(await readFile(join(dossierEmpreinteDepot(config, tete), 'bilan.json'), 'utf8')),
+    );
+  } catch {
+    return null;
+  }
+  if (
+    bilan?.depot !== tete.depot ||
+    bilan.tete !== tete.tete ||
+    bilan.empreinte !== tete.empreinte ||
+    bilan.jobs.length !== tete.jobs.length ||
+    !bilan.jobs.every((job, i) => job === tete.jobs[i]!.nom)
+  ) {
+    return null;
+  }
+  const resultats: ResultatDepot[] = [];
+  for (const job of bilan.jobs) {
+    const stocke = await lireResultatDepotDefinitif(config, { ...tete, main: bilan.main }, job);
+    if (!stocke) return null;
+    resultats.push(stocke);
+  }
+  if (conclusionBilan(resultats) !== bilan.conclusion) return null;
+  return { main: bilan.main, resultats };
+}
+
+/**
  * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
  * puis le bilan de tête dès que tous les résultats sont définitifs.
  * `suivi.revueEcrite` passe à `false` si `_revue.json` n'a pas pu être écrit (D77.5-u).
@@ -589,6 +628,14 @@ export async function jugerTeteDepot(
   signal?: AbortSignal,
   suivi?: { revueEcrite: boolean },
 ): Promise<ResultatDepot[]> {
+  // D77.5-aa : un bilan complet est final, quel que soit le main courant. Aucun job n'est
+  // relancé, le bilan garde son main, et la revue manquante se calcule contre CE main.
+  const complet = await lireBilanComplet(config, tete);
+  if (complet) {
+    const ecrite = await assurerRevue(config, { ...tete, main: complet.main }, signal);
+    if (suivi) suivi.revueEcrite = ecrite;
+    return complet.resultats;
+  }
   const resultats: ResultatDepot[] = [];
   for (const job of tete.jobs) {
     const stocke = await lireResultatDepotDefinitif(config, tete, job.nom);
@@ -913,8 +960,10 @@ async function reprendre(config: ConfigSuperviseur): Promise<EtatCommun> {
     );
     if (complets.every(Boolean)) terminees.add(sha);
   }
-  // Aucune clé de dépôt n'est terminée d'office (D77.4-x) : chaque tête courante est jugée de
-  // nouveau, et `jugerTeteDepot` réutilise ses résultats définitifs sans relancer d'unité.
+  // Aucune clé de dépôt n'est terminée d'office : chaque tête courante est jugée de nouveau
+  // (D77.4-x, révisé par D77.5-w). Un bilan complet est final et ne relance aucune unité
+  // (D77.5-aa) ; sinon `jugerTeteDepot` ne réutilise que les résultats définitifs du même main
+  // (D77.5-w) et relance les autres.
   return { ...etatInitialCommun(), terminees };
 }
 
@@ -1039,8 +1088,9 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
               }
               if (!suivi.revueEcrite) {
                 // D77.5-u : la revue n'a pas pu être écrite, la tête n'est pas terminée. Elle est
-                // rejugée après le délai de réessai ; ses résultats définitifs sur disque ne
-                // relancent aucun job (D77.5-n), et le délai laisse passer les autres têtes si
+                // rejugée après le délai de réessai. Son bilan, complet, est final : aucun job
+                // relancé, même si main a avancé (D77.5-aa, D77.5-n) ; un bilan incomplet suit
+                // D77.5-w, qui a remplacé D77.4-x. Le délai laisse passer les autres têtes si
                 // l'écriture échoue encore.
                 // D77.5-x : elle repasse derrière les candidats déjà en attente, son ancienneté
                 // d'ordonnancement étant remise à l'instant du report.

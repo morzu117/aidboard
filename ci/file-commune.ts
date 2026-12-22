@@ -47,6 +47,9 @@ export function decider(
       const vuA = vus.get(a.fil)!.ordre ?? vus.get(a.fil)!.depuis;
       const vuB = vus.get(b.fil)!.ordre ?? vus.get(b.fil)!.depuis;
       if (vuA !== vuB) return vuA < vuB ? -1 : 1;
+      // D77.5-ac : à rang égal, une tête reportée (avec `ordre`) passe derrière une non reportée.
+      const reporteA = vus.get(a.fil)!.ordre !== undefined;
+      if (reporteA !== (vus.get(b.fil)!.ordre !== undefined)) return reporteA ? 1 : -1;
       return a.fil.localeCompare(b.fil, 'en', { numeric: true });
     })
     .find(
