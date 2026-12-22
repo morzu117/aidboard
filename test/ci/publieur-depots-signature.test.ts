@@ -943,7 +943,9 @@ describe('déterminisme (N1)', { timeout: delaiTest }, () => {
     await rm(cheminTrace(idA, teteA));
     maintenant = debut + 2 * heure;
     requetes.length = 0;
-    expect(await api.publierDepots({ ...config })).toBe(1);
+    vi.resetModules();
+    const neuf = (await import(publieurModule)) as PublieurDepots;
+    expect(await neuf.publierDepots(config)).toBe(1);
     const second = commits()[0];
     assert(second, 'second commit absent');
     expect(second.brut).toBe(premier.brut);

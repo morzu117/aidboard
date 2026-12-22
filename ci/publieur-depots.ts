@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir, stat } from 'node:fs/promises';
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { CHEMIN_OUTILS } from './configuration.js';
@@ -91,10 +91,12 @@ interface Prepare {
 /** Le jeton d'écriture de contenu, par dépôt inscrit, pour la durée de vie de la configuration. */
 const jetonsParDepot = new WeakMap<ConfigPublieurDepots, Map<string, Jeton>>();
 /**
- * Les verdicts déjà publiés par ce processus, par (dépôt, tête) : ils survivent à un échec
- * d'écriture de la trace, qui sinon ferait republier le même verdict au passage suivant (M1).
+ * Les verdicts déjà publiés par ce processus, par (racine des résultats en chemin réel, dépôt,
+ * tête) : ils survivent à un échec d'écriture de la trace, qui sinon ferait republier le même
+ * verdict au passage suivant (M1). Deux configurations de même racine partagent donc la même
+ * mémoire, comme elles partagent la même trace (D77.5-ar).
  */
-const publicationsParConfig = new WeakMap<ConfigPublieurDepots, Map<string, Publication>>();
+const publicationsConnues = new Map<string, Publication>();
 const NOM_TRACE = '.verdict-publie';
 const AVERTISSEMENT_TRACE = 'Trace de publication non écrite pour le dépôt inscrit';
 const AVERTISSEMENT_JETON = 'Jeton d’écriture indisponible pour le dépôt inscrit';
@@ -206,18 +208,85 @@ function empreinteOpenSsh(clePublique: Buffer): string {
   return `SHA256:${condensat.replace(/=+$/, '')}`;
 }
 
+/** Lit un tampon au format de transport SSH ; toute longueur impossible lève. */
+function lecteurSsh(tampon: Buffer) {
+  let position = 0;
+  const octets = (n: number) => {
+    if (n > tampon.length - position) throw new Error('longueur impossible');
+    const lus = tampon.subarray(position, position + n);
+    position += n;
+    return lus;
+  };
+  const chaine = () => octets(octets(4).readUInt32BE(0));
+  return { octets, chaine, fini: () => position === tampon.length };
+}
+
+/** `string` du format de transport SSH : la longueur sur 4 octets, puis les octets. */
+function chaineSsh(valeur: Buffer | string): Buffer {
+  const octets = Buffer.from(valeur);
+  const longueur = Buffer.alloc(4);
+  longueur.writeUInt32BE(octets.length);
+  return Buffer.concat([longueur, octets]);
+}
+
 /**
- * D77.5-al : l'empreinte de la clé publique qui a produit une signature SSH, calculée sur son
- * armure seule, sans fichier ni processus : base64, puis le blob SSHSIG (`SSHSIG`, version sur
- * 4 octets, puis le champ publickey précédé de sa longueur), puis l'empreinte de ce champ.
- * `null` si le blob est mal formé.
+ * D77.5-aq : décode entièrement l'armure d'une signature SSH et la vérifie, sans fichier ni
+ * processus. Le base64, après retrait des seuls sauts de ligne, est canonique et se réencode à
+ * l'identique. Le blob SSHSIG porte, dans l'ordre et sans aucun octet de reste : `SSHSIG`, la
+ * version 1, une clé `ssh-ed25519` de 32 octets, le namespace `git`, un champ reserved vide, le
+ * hachage `sha512` ou `sha256`, puis une signature `ssh-ed25519` de 64 octets. Cette signature
+ * est vérifiée par ed25519 sur le message signé SSHSIG du texte. Rend l'empreinte de la clé
+ * publique qui a signé (D77.5-al), `null` au moindre écart, sans jamais lever.
  */
-function empreinteDeLaSignature(armure: string): string | null {
-  const blob = Buffer.from(armure.split('\n').slice(1, -2).join(''), 'base64');
-  if (blob.length < 14 || !blob.subarray(0, 6).equals(Buffer.from('SSHSIG'))) return null;
-  const longueur = blob.readUInt32BE(10);
-  if (longueur === 0 || 14 + longueur > blob.length) return null;
-  return empreinteOpenSsh(blob.subarray(14, 14 + longueur));
+function empreinteDeLaSignature(armure: string, texte: string): string | null {
+  try {
+    const base64 = armure.split('\n').slice(1, -2).join('');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) return null;
+    const blob = Buffer.from(base64, 'base64');
+    if (blob.toString('base64') !== base64) return null;
+    const lu = lecteurSsh(blob);
+    if (!lu.octets(6).equals(Buffer.from('SSHSIG')) || lu.octets(4).readUInt32BE(0) !== 1) {
+      return null;
+    }
+    const clePublique = lu.chaine();
+    const namespace = lu.chaine().toString('latin1');
+    const reserve = lu.chaine();
+    const hachage = lu.chaine().toString('latin1');
+    const signature = lecteurSsh(lu.chaine());
+    if (!lu.fini() || namespace !== 'git' || reserve.length !== 0) return null;
+    if (hachage !== 'sha512' && hachage !== 'sha256') return null;
+    const cle = lecteurSsh(clePublique);
+    if (cle.chaine().toString('latin1') !== 'ssh-ed25519') return null;
+    const x = cle.chaine();
+    if (!cle.fini() || x.length !== 32) return null;
+    if (signature.chaine().toString('latin1') !== 'ssh-ed25519') return null;
+    const octetsSignature = signature.chaine();
+    if (!signature.fini() || octetsSignature.length !== 64) return null;
+    const signe = Buffer.concat([
+      Buffer.from('SSHSIG'),
+      chaineSsh('git'),
+      chaineSsh(''),
+      chaineSsh(hachage),
+      chaineSsh(createHash(hachage).update(texte, 'utf8').digest()),
+    ]);
+    const publique = createPublicKey({
+      key: { kty: 'OKP', crv: 'Ed25519', x: x.toString('base64url') },
+      format: 'jwk',
+    });
+    if (!verify(null, signe, publique, octetsSignature)) return null;
+    return empreinteOpenSsh(clePublique);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * D77.5-ap : `juge_le` tronqué à la seconde, s'il tient de 1970-01-01T00:00:00Z à
+ * 9999-12-31T23:59:59Z, `null` sinon.
+ */
+function secondesSignees(jugeLe: string): number | null {
+  const secondes = Math.floor(Date.parse(jugeLe) / 1000);
+  return secondes >= 0 && secondes <= DERNIERE_SECONDE ? secondes : null;
 }
 
 function sha1Objet(type: string, octets: Buffer): string {
@@ -250,19 +319,21 @@ async function preparerCommitVerdict(
     'tree',
     Buffer.concat([Buffer.from('100644 verdict.json\0'), Buffer.from(blob, 'hex')]),
   );
-  const secondes = Math.floor(Date.parse(verdict.juge_le) / 1000);
   // D77.5-ap : de 1970-01-01T00:00:00Z à 9999-12-31T23:59:59Z, sinon rien n'est signé.
-  if (!(secondes >= 0 && secondes <= DERNIERE_SECONDE)) throw echec;
+  const secondes = secondesSignees(verdict.juge_le);
+  if (secondes === null) throw echec;
   const ligne = `${NOM_AUTEUR} <${EMAIL_AUTEUR}> ${secondes} +0000`;
   const enTete = `tree ${arbre}\nauthor ${ligne}\ncommitter ${ligne}\n`;
+  const nonSigne = `${enTete}\n${message}`;
   const { code, sortie: signature } = await lancerSshKeygen(
     config,
     ['-Y', 'sign', '-n', 'git', '-f', contexte.chemin],
-    `${enTete}\n${message}`,
+    nonSigne,
   );
   if (code !== 0 || !ARMURE_RE.test(signature)) throw echec;
   // D77.5-al : la clé a pu changer depuis sa validation ; seule la clé validée peut signer.
-  if (empreinteDeLaSignature(signature) !== contexte.empreinte) throw echec;
+  // D77.5-aq : la signature est entière et vérifiée sur le texte du commit non signé.
+  if (empreinteDeLaSignature(signature, nonSigne) !== contexte.empreinte) throw echec;
   // Mesure 2 du §6 : GitHub garde la signature avec son saut de ligne final, et stocke le
   // message tel quel. L'en-tête `gpgsig` finit donc par une ligne de continuation réduite à une
   // espace, puis viennent la ligne vide et le message.
@@ -616,17 +687,8 @@ function empreinteVerdict(contenu: string): string {
   return createHash('sha256').update(contenu).digest('hex');
 }
 
-function memoirePublications(config: ConfigPublieurDepots): Map<string, Publication> {
-  let connues = publicationsParConfig.get(config);
-  if (!connues) {
-    connues = new Map();
-    publicationsParConfig.set(config, connues);
-  }
-  return connues;
-}
-
-function clePublication(depot: DepotPublie, tete: string): string {
-  return `${depot.id}\u0000${tete}`;
+function clePublication(racine: string, depot: DepotPublie, tete: string): string {
+  return `${racine}\u0000${depot.id}\u0000${tete}`;
 }
 
 /**
@@ -705,7 +767,10 @@ async function publierDepot(
   signal?: AbortSignal,
 ): Promise<number> {
   const cleSignature = contexte?.empreinte ?? null;
+  let racineReelle = '';
   const tetes = await avecResultats(config.resultats, async (racine) => {
+    // D77.5-ar : la mémoire est indexée par la racine en chemin réel, liens symboliques résolus.
+    racineReelle = await realpath(racine).catch(() => racine);
     try {
       const entrees = await readdir(join(racine, 'depots', depot.id), { withFileTypes: true });
       return entrees
@@ -716,7 +781,7 @@ async function publierDepot(
     }
   });
 
-  const connues = memoirePublications(config);
+  const connues = publicationsConnues;
   let publies = 0;
   for (const tete of tetes) {
     if (signal?.aborted) return publies;
@@ -724,7 +789,7 @@ async function publierDepot(
     const prepare = await preparerTete(config, depot, tete);
     if (!prepare) continue;
 
-    const cle = clePublication(depot, tete);
+    const cle = clePublication(racineReelle, depot, tete);
     const deja = [connues.get(cle), prepare.lue].filter((v): v is Publication => Boolean(v));
     // Une intention restée à `publie: false` pour la même empreinte est republiée : c'est la
     // réparation d'une publication interrompue (D77.4-ab). Avec `signature`, « déjà publié »
@@ -740,6 +805,12 @@ async function publierDepot(
     const publieLe = Math.max(...deja.map(({ juge_le }) => Date.parse(juge_le)), -Infinity);
     if (Number.isFinite(publieLe) && Date.parse(prepare.verdict.juge_le) < publieLe) continue;
 
+    // D77.5-as : la plage de dates d'une publication signée est contrôlée avant l'intention ;
+    // hors plage, rien n'est écrit, et un bilan corrigé reste publiable au passage suivant.
+    if (contexte !== null && secondesSignees(prepare.verdict.juge_le) === null) {
+      console.warn(`${ECHEC_SIGNATURE} ${depot.id}`);
+      return publies;
+    }
     const publication = {
       empreinte: prepare.empreinte,
       juge_le: prepare.verdict.juge_le,
