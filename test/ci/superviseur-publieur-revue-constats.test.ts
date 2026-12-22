@@ -20,12 +20,13 @@ import { validerVerdictDepot } from '../../ci/verdict-depot-schema.js';
  * l'état initial. Chaque appel est consigné dans `appels.log` : un job relancé s'y lit par
  * `start -- <unité>`, l'unité étant `nomUniteDepot(nomInstanceDepot({ depot, tete, main, job }))`.
  *
- * D77.5-w : un résultat individuel n'est réutilisé que s'il porte le même `main` que le jugement
- * en cours. Scénario : les jobs ont réussi sous main M1 (résultats déjà sur disque), l'écriture
- * de la revue échoue (répertoires `_revue.json` et `revue.json`, comme au D77.5-u), main avance
- * vers M2 sans changer `.aid/ci.json` (même empreinte, même dossier), puis la tête est rejugée
- * sous M2 après levée de la panne. Attendu : chaque job est relancé pour M2 ; le bilan, la revue
- * et chaque résultat portent M2 ; le publieur publie le verdict de M2.
+ * D77.5-w, RÉVISÉ par D77.5-aa (§12 du brief) : un bilan complet est final à tout nouveau
+ * jugement, report D77.5-u compris. Scénario : les jobs ont réussi sous main M1 (résultats déjà
+ * sur disque), le bilan s'écrit mais l'écriture de la revue échoue (répertoires `_revue.json` et
+ * `revue.json`, comme au D77.5-u), main avance vers M2 sans changer `.aid/ci.json` (même
+ * empreinte, même dossier), puis la tête est rejugée sous M2 après levée de la panne. Attendu :
+ * aucun job relancé ; le bilan, la revue (calculée pour M1) et chaque résultat portent M1 ; le
+ * publieur publie le verdict de M1.
  *
  * D77.5-y : après un échec d'écriture de `_revue.json`, aucune revue de cette identité n'est
  * publiable. Scénario : une `_revue.json` valide `illisible: true` de même identité est sur
@@ -383,7 +384,7 @@ function publie(): Record<string, unknown> {
 }
 
 describe('main avance pendant le report de la revue (D77.5-w)', { timeout: 20_000 }, () => {
-  it('les jobs sont relancés pour M2 ; bilan, revue et résultats portent M2 ; le verdict est publié', async () => {
+  it('bilan complet sous M1 : aucun job relancé ; bilan, revue et résultats portent M1 ; le verdict M1 est publié', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const sousM1 = teteDepot({ main: M1 });
     const sousM2 = teteDepot({ main: M2 });
@@ -406,25 +407,23 @@ describe('main avance pendant le report de la revue (D77.5-w)', { timeout: 20_00
     const demarrees = (await appelsSystemd()).filter((ligne) =>
       /^systemctl .*\bstart\b/.test(ligne),
     );
-    expect(demarrees).toEqual([
-      expect.stringContaining(`-- ${unite(sousM2, 'lint')}`),
-      expect.stringContaining(`-- ${unite(sousM2, 'test')}`),
-    ]);
-    for (const { nom } of JOBS) {
-      const resultat = validerResultatDepot(await lireJSON(join(dossier(sousM2), `${nom}.json`)));
+    expect(demarrees).toEqual([]);
+    for (const [i, { nom }] of JOBS.entries()) {
+      const resultat = validerResultatDepot(await lireJSON(join(dossier(sousM1), `${nom}.json`)));
       expect(resultat).toMatchObject({
         depot: ID,
         tete: TETE,
-        main: M2,
+        main: M1,
         empreinte: EMPREINTE,
         job: nom,
         conclusion: 'success',
-        invocation: INVOCATION_NEUVE,
+        invocation: String(i + 1).repeat(32),
       });
     }
-    expect(await lireJSON(join(dossier(sousM2), 'bilan.json'))).toEqual(bilanV1(sousM2));
-    expect(await lireJSON(join(dossier(sousM2), '_revue.json'))).toEqual(revueJson(sousM2, VIDE));
-    expect(appels.at(-1)).toMatchObject({ main: M2 });
+    expect(await lireJSON(join(dossier(sousM1), 'bilan.json'))).toEqual(bilanV1(sousM1));
+    expect(await lireJSON(join(dossier(sousM1), '_revue.json'))).toEqual(revueJson(sousM1, VIDE));
+    expect(appels.at(-1)).toMatchObject({ main: M1 });
+    expect(appels.every(({ main }) => main === M1)).toBe(true);
 
     expect(await publieur.publierDepots(configPublieur)).toBe(1);
     const verdict = publie();
@@ -432,14 +431,14 @@ describe('main avance pendant le report de la revue (D77.5-w)', { timeout: 20_00
       schema: 'aid-ci-verdict/2',
       depot: ID,
       tete: TETE,
-      main: M2,
+      main: M1,
       empreinte: EMPREINTE,
       conclusion: 'success',
       revue: VIDE,
     });
     expect(verdict.jobs).toEqual([
-      expect.objectContaining({ nom: 'lint', unite: unite(sousM2, 'lint') }),
-      expect.objectContaining({ nom: 'test', unite: unite(sousM2, 'test') }),
+      expect.objectContaining({ nom: 'lint', unite: unite(sousM1, 'lint') }),
+      expect.objectContaining({ nom: 'test', unite: unite(sousM1, 'test') }),
     ]);
     expect(validerVerdictDepot(verdict)).toEqual(verdict);
   });
