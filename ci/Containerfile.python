@@ -1,6 +1,9 @@
 ARG PYTHON_VERSION=3.12
 FROM docker.io/library/python:${PYTHON_VERSION}-bookworm
-RUN pip install --no-cache-dir "uv==0.12.19" \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-17-jre-headless \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir "uv==0.12.19" \
     && groupadd --gid 1000 node \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/node --shell /bin/bash node
 RUN mkdir -p /run/user/1000 \

@@ -34,7 +34,7 @@ Podman lance chaque conteneur de job avec `--init` pour que son PID 1 récolte l
 Dans `.aid/ci.json`, le champ `image` de chaque job accepte uniquement les valeurs suivantes.
 
 - `node20`, `node22` et `node24` pour les jobs Node.js.
-- `python3.10`, `python3.11`, `python3.12`, `python3.13` et `python3.14` pour les jobs Python avec uv.
+- `python3.10`, `python3.11`, `python3.12`, `python3.13` et `python3.14` pour les jobs Python avec uv. Ces images contiennent aussi un Java 17 sans interface (`openjdk-17-jre-headless`), pour les tests Spark.
 - `node22-uv-playwright` pour les tests e2e sous Node.js 22 qui utilisent Chromium et WebKit et lancent un serveur Python 3.12 avec uv.
 
 ## Installation
