@@ -220,3 +220,23 @@ it.each([true, false])('vérifie l’empreinte des traces d’essai (valide : %s
   )(resultats, new Set(), maintenant);
   expect(await readdir(resultats)).toEqual(valide ? [] : [sha]);
 });
+
+it('purge seulement les remises orphelines de plus de 24 h, même interrompues', async () => {
+  const { purgerBundles } = await import('../../ci/purge.js');
+  const instance = `exemple-${sha}-${sha}-job`;
+  const ancien = join(dossier, instance + '.bundle');
+  const preparation = join(dossier, '.' + instance + '.bundle-123abc');
+  const recent = join(dossier, instance + '2.bundle');
+  const autre = join(dossier, 'autre.bundle');
+  await mkdir(preparation);
+  await writeFile(ancien, '');
+  await writeFile(autre, '');
+  await writeFile(recent, '');
+  for (const nom of [ancien, preparation, autre]) await utimes(nom, 0, 0);
+  await purgerBundles(dossier, Date.now());
+  expect((await readdir(dossier)).sort()).toEqual([
+    'autre.bundle',
+    instance + '2.bundle',
+    'resultats',
+  ]);
+});

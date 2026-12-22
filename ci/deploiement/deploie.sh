@@ -231,6 +231,8 @@ if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]] &&
     grep -Fxq "Environment=AID_CI_CATATONIT=$catatonit" "$drop_ins_pause/60-hote.conf" &&
     cat -- "$systeme/$unite_pause" "$drop_ins_pause/60-hote.conf" |
     cmp -s -- - "$etat/unite-pause-appliquee" &&
+    grep -Fxq 'ReadOnlyPaths=-/var/lib/aid-ci-remise' "$drop_ins/60-hote.conf" &&
+    grep -Fxq 'ReadOnlyPaths=-/var/lib/aid-ci-remise' "$drop_ins_pause/60-hote.conf" &&
     grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf"; then
     resultat=installé
     sans_changement=1
@@ -292,6 +294,10 @@ hote=$nouveaux_drop_ins/60-hote.conf
     printf '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\nReadWritePaths=/var/lib/aid-ci\n'
     printf 'BindPaths=%s\nReadWritePaths=%s\nInaccessiblePaths=%s\n' \
         "$runtime" "$runtime" "$domicile"
+    if [[ $domicile != /var/lib/aid-ci-statut ]]; then
+        printf "InaccessiblePaths=/var/lib/aid-ci-statut\n"
+    fi
+    printf "ReadOnlyPaths=-/var/lib/aid-ci-remise\n"
     while IFS= read -r -d '' fichier; do
         fichier=${fichier#"$racine"}
         case "$fichier" in

@@ -20,6 +20,9 @@ PrivateTmp=yes
 StateDirectory=aid-ci-statut
 StateDirectoryMode=0700
 ReadWritePaths=/var/lib/aid-ci-statut
+ReadWritePaths=-/var/lib/aid-ci-remise
+# Autorise le changement de groupe des bundles remis en 0640.
+SupplementaryGroups=aid-ci
 
 [Install]
 WantedBy=multi-user.target

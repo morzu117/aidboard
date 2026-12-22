@@ -1,3 +1,4 @@
+import { envSshLecture } from './ssh-lecture.js';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -108,6 +109,7 @@ async function git(
   const { stdout } = await executer('git', args, {
     cwd: bare,
     env: {
+      ...envSshLecture(config.idPrive),
       PATH: config.chemin,
       LC_ALL: 'C',
       GIT_TERMINAL_PROMPT: '0',

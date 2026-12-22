@@ -22,6 +22,7 @@ import { construireVerdictDepot, type VerdictDepot } from './verdict-depot.js';
 export interface DepotPublie {
   readonly id: string;
   readonly nomDepot: string;
+  readonly prive?: boolean;
 }
 
 export interface ConfigPublieurDepots {
@@ -550,6 +551,10 @@ async function publierDepot(
       await ecrireRefVerdict(config, depot, prepare.verdict, prepare.contenu, signal);
     } catch (erreur) {
       if (signal?.aborted) return publies;
+      if (depot.prive) {
+        console.warn('Publication du verdict privé en échec');
+        return publies;
+      }
       const message = (erreur as Error).message;
       // Un dépôt absent de l'installation de l'App échoue ici : texte fixe, identifiant et code
       // HTTP, jamais le corps de la réponse, et les autres dépôts continuent.

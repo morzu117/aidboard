@@ -49,8 +49,8 @@ Chaque étape se fait depuis le compte d'administration (DM129), jamais depuis u
 3. **Node.** Installer Node 22 dans `/opt/aid-ci/node`, propriété de root.
 4. **Le paquet.** Depuis un clone propre de `main`, à la tête vérifiée : `npm ci`, puis `npm run build:ci`. Copier `dist-ci/` dans `/opt/aid-ci/dist-ci/`, propriété de root, en mode 755 pour les dossiers, 644 pour les fichiers, et 755 pour `docker-imbrique`, qui est copié exécutable dans l'image du labo.
 5. **Les images.** Seulement après l'étape 7, une fois l'unité pause démarrée et vérifiée : construire une première fois les images, sous `aid-ci`, depuis les `Containerfile` installés. Sans cela, la construction a lieu au premier job, et le délai de sécurité du superviseur doit la couvrir.
-6. **La configuration.** Écrire `/etc/aid-ci/config.json`, avec exactement sept champs : `depot` (l'URL HTTPS du dépôt, sans identifiants), `api` (l'URL HTTPS de l'API GitHub), `appId` et `installationId` (des nombres), puis les chemins absolus `cle`, `travail` et `resultats`. Un champ inconnu, absent ou mal formé arrête le service, avec un message qui ne cite aucune valeur.
-7. **Les unités.** Copier `ci/systemd/aid-ci-job@.service` et `ci/systemd/aid-ci-statut.service` dans `/etc/systemd/system/`, puis `systemctl daemon-reload`.
+6. **La configuration.** Écrire `/etc/aid-ci/config.json`, avec sept champs obligatoires et le tableau facultatif `depots` : `depot` (l'URL HTTPS du dépôt, sans identifiants), `api` (l'URL HTTPS de l'API GitHub), `appId` et `installationId` (des nombres), puis les chemins absolus `cle`, `travail` et `resultats`. Un champ inconnu, absent ou mal formé arrête le service, avec un message qui ne cite aucune valeur.
+7. **Les unités.** Créer d’abord la remise avec `install -d -o aid-ci-statut -g aid-ci -m 0750 /var/lib/aid-ci-remise`. Copier `ci/systemd/aid-ci-job@.service` et `ci/systemd/aid-ci-statut.service` dans `/etc/systemd/system/`, puis `systemctl daemon-reload`.
    - Copier aussi `ci/systemd/aid-ci-podman-pause.service` dans `/etc/systemd/system/` avec les deux autres, puis `systemctl enable --now aid-ci-podman-pause.service`. Cette unité crée au boot le processus pause de Podman, avant tout job (77.4.5). Elle tient son UID et son runtime du drop-in produit par le déployeur : sur un hôte neuf, elle échoue jusqu'au premier passage du déployeur, qui la démarre.
    - L'ordre est donc : l'unité pause et son drop-in (premier passage du déployeur), puis le démarrage et la vérification de la pause (section « Après un reboot »), et seulement ensuite la construction des images de l'étape 5. Tout `podman` lancé avant sous `aid-ci` crée un processus pause hors de l'unité : son `ExecStartPre` le tue au démarrage, avec tout autre processus `catatonit -P` d'`aid-ci`, enregistré ou non.
    - Le drop-in de la pause porte aussi `Wants=` et `After=user@<UID>.service` (D77.4-ao) : le gestionnaire utilisateur d'`aid-ci`, que le linger de l'étape 2 démarre au boot, crée le scope `podman-pause-*.scope` avant que l'unité pause démarre, de la même façon à chaque boot. `Wants=` et non `Requires=` : un arrêt du gestionnaire utilisateur n'arrête pas l'unité pause. Il porte enfin `AID_CI_GID`, le gid d'`aid-ci` résolu par `id -g aid-ci`, sous lequel l'unité lit `pause.pid` (D77.4-aq).
@@ -241,6 +241,68 @@ La réparation du 18 décembre a recréé le processus pause hors d'un job, par 
 - Le journal d'un job : `journalctl --namespace=aid-ci _SYSTEMD_INVOCATION_ID=<invocation>`, où l'invocation est celle du résultat.
 - Le résultat : `/var/lib/aid-ci-statut/resultats/<SHA>/<job>.json`, au schéma `aid-ci-resultat/1`.
 - Le check run : sur la tête de la PR, publié par l'App, avec le même nom que le job.
+
+## Inscrire un dépôt privé
+
+Seul `aid-ci-statut` possède une clé de déploiement par dépôt privé, distincte
+de la clé de l’App. Pour chaque job, il vérifie l’appartenance du SHA de la
+déclaration à `main` et remet au lanceur un bundle contenant la tête et ce SHA
+avec leur historique. Le fichier `/var/lib/aid-ci-remise/<instance>.bundle`
+appartient à `aid-ci-statut:aid-ci` en mode 0640. Statut le retire en fin de job
+et purge chaque jour les orphelins de plus de 24 h. Les sorties des étapes
+privées ne sont pas envoyées au journal partagé.
+
+### Mise à jour de l’hôte en root
+
+Le dossier de remise est nécessaire dès l’installation des unités, même sans
+dépôt privé. Sur un hôte existant, arrêter le timer avec
+`systemctl stop aid-ci-deploie.timer`, attendre la fin du déploiement en cours,
+puis arrêter `aid-ci-statut.service` et attendre la fin des jobs. Depuis un
+clone vérifié de main, exécuter en root les commandes suivantes.
+
+```sh
+install -d -o aid-ci-statut -g aid-ci -m 0750 /var/lib/aid-ci-remise
+install -o root -g root -m 0644 ci/systemd/aid-ci-statut.service /etc/systemd/system/
+systemctl daemon-reload
+bash ci/deploiement/installer.sh "$PWD"
+```
+
+Seule l’unité de base du statut change. Elle donne au service l’écriture dans
+la remise et le groupe supplémentaire `aid-ci` pour attribuer les fichiers à
+ce groupe. L’installateur met à jour le déployeur et régénère les drop-ins du
+job et de la pause. Vérifier le résultat `installé`, la remise en lecture seule
+et le masquage de `/var/lib/aid-ci-statut` dans les deux `60-hote.conf`.
+La règle polkit reste inchangée.
+
+### Inscription de chaque dépôt
+
+1. En root, remplacer `exemple` par l’identifiant inscrit et générer la clé
+   sous le compte du statut. Ne pas écraser une clé existante.
+
+   ```sh
+   id=exemple
+   dossier=/var/lib/aid-ci-statut/lecture
+   install -d -m 0700 -o aid-ci-statut -g aid-ci-statut "$dossier"
+   runuser -u aid-ci-statut -- ssh-keygen -t ed25519 -N '' -f "$dossier/$id"
+   chmod 0400 "$dossier/$id"
+   ```
+
+2. Sur GitHub, enregistrer `$dossier/$id.pub` sur ce seul dépôt comme clé de
+   déploiement **en lecture seule** et installer l’App pour les verdicts.
+   Noter la date de pose et planifier le remplacement, car la clé n’expire
+   pas. À la rotation, vérifier la nouvelle clé puis révoquer l’ancienne.
+3. Vérifier les clés d’hôte de `github.com` avec `ssh-keygen -lf <fichier>`
+   et les empreintes publiées dans la documentation officielle de GitHub
+   (rubrique « Empreintes de clés SSH »). Installer le fichier vérifié en root
+   avec `install -o root -g root -m 0644 <fichier> /etc/aid-ci/known_hosts`.
+4. En root, ajouter l’entrée au tableau `depots` de `/etc/aid-ci/config.json`,
+   puis exécuter `systemctl restart aid-ci-statut.service` et vérifier son état.
+
+   ```json
+   { "id": "exemple", "url": "ssh://git@github.com/exemple/prive.git", "prive": true }
+   ```
+
+   Sans `prive`, ou avec `false`, seule une URL HTTPS sans identifiants est admise.
 
 ## Dépôts inscrits : mode de merge, revue et verdict v2 (77.5.1)
 

@@ -53,6 +53,7 @@ describe('mode de merge par dépôt inscrit (D77.5-a)', () => {
       {
         id: 'exemple',
         url: 'https://example.com/autre/depot',
+        prive: false,
         nomDepot: 'autre/depot',
         prefixe: 'aid/',
         merge: 'blanc',
@@ -71,6 +72,7 @@ describe('mode de merge par dépôt inscrit (D77.5-a)', () => {
           url: 'https://example.com/autre/depot',
           nomDepot: 'autre/depot',
           prefixe: 'aid/',
+          prive: false,
           merge,
         },
       ]);

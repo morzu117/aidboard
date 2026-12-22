@@ -1,3 +1,4 @@
+import { envGitPrive, REMISE } from './ssh-lecture.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
@@ -10,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { placeSuffisante } from './disque.js';
 import { IMAGES } from './images.js';
-import { lireInstance, lireInstanceDepot } from './instance.js';
+import { lireInstance, lireInstanceDepot, nomInstanceDepot } from './instance.js';
 import { CODE_PANNE_HOTE, JOBS } from './jobs.js';
 import { lireDeclarationAuCommit } from './lecture-declaration.js';
 
@@ -24,7 +25,8 @@ interface ConfigLanceur {
   seuilDisque?: number;
   placeLibre?: (dossier: string) => number | Promise<number>;
   delaiMinutes?: number;
-  depots?: readonly { id: string; url: string }[];
+  remise?: string;
+  depots?: readonly { id: string; url: string; prive?: boolean }[];
   // 77.4.5 (D77.4-ag, ak) : injections de la garde du processus pause, pour les tests.
   proc?: string;
   lireFichier?: (chemin: string) => Promise<string>;
@@ -183,11 +185,12 @@ async function executerConteneur(
   installation: string,
   delaiMs: number,
   arreter: Podman,
+  prive = false,
 ): Promise<number> {
   const enfant = spawn('podman', args, {
     cwd: installation,
     env,
-    stdio: ['ignore', 'inherit', 'inherit'],
+    stdio: prive ? 'ignore' : ['ignore', 'inherit', 'inherit'],
   });
   let expiration: Promise<unknown> | undefined;
   const minuteur = setTimeout(() => {
@@ -237,6 +240,7 @@ async function lancerDepot(
   if (config.domicile !== undefined) env.HOME = config.domicile;
   if (config.repertoireExecution !== undefined) env.XDG_RUNTIME_DIR = config.repertoireExecution;
   const envGit = {
+    ...(inscrit.prive ? envGitPrive('file') : {}),
     PATH: config.chemin,
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
@@ -260,7 +264,15 @@ async function lancerDepot(
     copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
     const dossier = copie;
     phase = 'clone';
-    await git(['clone', '--no-checkout', '--', inscrit.url, dossier]);
+    if (inscrit.prive) {
+      const bundle = join(config.remise ?? REMISE, `${nomInstanceDepot(identite)}.bundle`);
+      if (!(await lstat(bundle)).isFile()) throw new Error();
+      await git(['clone', '--no-checkout', '--no-tags', '--branch', 'tete', '--', bundle, dossier]);
+      const ref = await git(['-C', dossier, 'rev-parse', 'refs/remotes/origin/tete']);
+      if (ref.stdout.trim() !== identite.tete) throw new Error();
+    } else {
+      await git(['clone', '--no-checkout', '--', inscrit.url, dossier]);
+    }
     phase = 'checkout';
     await git(['-C', dossier, 'checkout', '--detach', identite.tete]);
     phase = 'vérification de HEAD';
@@ -310,6 +322,7 @@ async function lancerDepot(
     const options = [
       // Le PID 1 récolte les orphelins, ce qui permet au job de tourner hors PID 1 comme dans Actions.
       '--init',
+      ...(inscrit.prive ? ['--log-driver=none'] : []),
       '--pull=never',
       `--memory=${PLAFOND_MEMOIRE_CONTENEUR}`,
       `--memory-swap=${PLAFOND_MEMOIRE_ET_SWAP_CONTENEUR}`,
@@ -336,11 +349,12 @@ async function lancerDepot(
     ];
 
     const etapes = job.etapes.map((etape) => `+ ${etape}`).join('\n');
-    console.log(
-      `CI dépôt ${identite.depot} tête ${identite.tete} main ${lecture.main} job ${job.nom}` +
-        ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
-        `\nétapes, chacune dans son propre bash -euo pipefail -c\n${etapes}`,
-    );
+    if (!inscrit.prive)
+      console.log(
+        `CI dépôt ${identite.depot} tête ${identite.tete} main ${lecture.main} job ${job.nom}` +
+          ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
+          `\nétapes, chacune dans son propre bash -euo pipefail -c\n${etapes}`,
+      );
     await exigerPause(config);
     const debut = Date.now();
     nom = `aid-ci-${identite.tete}-${job.nom}-${createHash('sha256').update(dossier).digest('hex').slice(0, 16)}`;
@@ -351,6 +365,7 @@ async function lancerDepot(
       installation,
       delaiMs,
       entretien,
+      inscrit.prive,
     );
     console.log(`Sortie du job ${code}, durée ${Date.now() - debut} ms`);
     return code;

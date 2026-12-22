@@ -60,6 +60,7 @@ describe('inscription des dépôts dans la configuration (DM157, D77.4-b)', () =
       {
         id: 'exemple',
         url: 'https://example.com/autre/depot',
+        prive: false,
         nomDepot: 'autre/depot',
         prefixe: '',
         merge: 'blanc',
@@ -82,6 +83,7 @@ describe('inscription des dépôts dans la configuration (DM157, D77.4-b)', () =
       {
         id: 'exemple',
         url: 'https://example.com/autre/depot.git',
+        prive: false,
         nomDepot: 'autre/depot',
         prefixe: 'equipe.x-1/',
         merge: 'blanc',
@@ -218,4 +220,49 @@ describe('inscription des dépôts dans la configuration (DM157, D77.4-b)', () =
     },
     1000,
   );
+});
+
+describe('transport des dépôts inscrits', () => {
+  const url = 'ssh://git@github.com/exemple/prive.git';
+  const https = 'https://github.com/exemple/prive.git';
+  const prive = { id: 'prive', url, prive: true };
+  const publicWeb = { id: 'public', url: https, prive: false };
+
+  it('conserve le même nom et refuse un doublon entre les deux transports', async () => {
+    await ecrire(base([publicWeb]));
+    const publicLu = (await lireConfiguration()).depots[0];
+    expect(publicLu).toMatchObject({ prive: false, nomDepot: 'exemple/prive' });
+    await ecrire(base([prive]));
+    expect((await lireConfiguration()).depots[0]).toEqual({
+      ...publicLu,
+      ...prive,
+    });
+    await ecrire(base([publicWeb, prive]));
+    await expect(lireConfiguration()).rejects.toThrow();
+  });
+
+  it.each([
+    { url },
+    { url, prive: false },
+    { url: https, prive: true },
+    { url: https, prive: null },
+    { url: https, prive: 0 },
+    { url, prive: 'true' },
+    ...[
+      'ssh://git@github.com:22/exemple/prive.git',
+      'ssh://autre@github.com/exemple/prive.git',
+      'ssh://git@example.com/exemple/prive.git',
+      'ssh://git@github.com/ex_emple/prive.git',
+      'ssh://git@github.com/exemple/../exemple/prive.git',
+      'ssh://git@github.com/exemple/pr%69ve.git',
+      'ssh://git@github.com/exemple/prive',
+      'ssh://git@github.com/exemple/...git',
+      url + '?x',
+      url + '#x',
+      url + '/',
+    ].map((adresse) => ({ url: adresse, prive: true })),
+  ])('refuse %j', async (entree) => {
+    await ecrire(base([{ id: 'exemple', ...entree }]));
+    await expect(lireConfiguration()).rejects.toThrow();
+  });
 });

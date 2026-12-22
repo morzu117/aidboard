@@ -41,7 +41,9 @@ function verifierNeutralite(texte: string) {
   expect(texte).not.toMatch(/\b(?:[a-f0-9]{1,4}:){2,}[a-f0-9:]+\b|(?<![\w:])::1\b/i);
   expect(texte).not.toMatch(/\b(?:app[_ -]?id|installation[_ -]?id)\b["'`]?\s*[:=]\s*["'`]?\d+/i);
   expect(texte).not.toMatch(/\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|internal|lan)\b/i);
-  const hotes = texte.matchAll(/(?:\b[a-z][a-z+.-]*:\/\/|\bssh\s+(?:[\w-]+@)?)([\w.-]+)/gi);
+  const hotes = texte.matchAll(
+    /(?:\bssh:\/\/git@|\b[a-z][a-z+.-]*:\/\/|\bssh\s+(?:[\w-]+@)?)([\w.-]+)/gi,
+  );
   for (const [, hote] of hotes) {
     expect(hote).toMatch(
       /^(?:[\w-]+\.)*example\.(?:com|org|net)$|^github\.com$|^api\.github\.com$/i,
@@ -93,8 +95,9 @@ it('confine le service de statut à son état et documente la lecture du journal
   expect(valeurs('ProtectSystem')).toEqual(['strict']);
   expect(valeurs('ProtectHome')).toEqual(['yes']);
   expect(valeurs('PrivateTmp')).toEqual(['yes']);
-  expect(valeurs('SupplementaryGroups')).toEqual([]);
-  expect(valeurs('ReadWritePaths')).toHaveLength(1);
+  expect(valeurs('SupplementaryGroups')).toEqual(['aid-ci']);
+  expect(valeurs('ReadWritePaths')).toHaveLength(2);
+  expect(valeurs('ReadWritePaths')[1]).toBe('-/var/lib/aid-ci-remise');
   const ecriture = valeurs('ReadWritePaths')[0]!;
   const etat = valeurs('StateDirectory');
   if (etat.length) {

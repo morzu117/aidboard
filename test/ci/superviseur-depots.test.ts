@@ -1,3 +1,4 @@
+import { observerGit } from './transport-git.js';
 import { execFileSync } from 'node:child_process';
 import {
   mkdir,
@@ -14,7 +15,7 @@ import { utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as attendre } from 'node:timers/promises';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JOBS } from '../../ci/jobs.js';
 import { nomInstanceDepot, nomUniteDepot, UNITE_DEPOT_RE, UNITE_RE } from '../../ci/instance.js';
 import { RAISON_PLACE_DISQUE } from '../../ci/superviseur.js';
@@ -54,6 +55,7 @@ interface Config {
   resultats: string;
   travail: string;
   travailDeclarations?: string;
+  remise?: string;
   depots?: DepotEntree[];
   maxBranchesParDepot?: number;
   seuilDisque: number;
@@ -446,6 +448,128 @@ describe('superviseur multi-dépôts (77.4.3b)', () => {
   afterEach(async () => {
     if (racine) await rm(racine, { recursive: true, force: true });
   }, 20_000);
+
+  it.each([true, false])(
+    'limite la clé du statut à la voie concernée (prive=%s)',
+    async (prive) => {
+      const id = 'exemple';
+      const depot = await creerDepot(racine, id, {
+        schema: 'aid-ci-declaration/1',
+        jobs: [{ nom: 'essai', image: 'node22', etapes: ['echo ok'], delaiMinutes: 1 }],
+      });
+      const sha = await creerBranche(depot, 'aid/w');
+      const dossier = dossierEmpreinte(config, id, sha, await empreinteDeclaration(depot));
+      const verifier = await observerGit(outils, depot.chemin);
+      const url = prive ? 'ssh://git@github.com/exemple/confidentiel.git' : depot.chemin;
+      const controleur = new AbortController();
+      const depots = [{ id, url, prive, prefixe: 'aid/' }];
+      const remise = join(racine, 'remise');
+      await mkdir(remise);
+      const boucle = api.superviser({ ...config, depots, remise }, controleur.signal);
+      try {
+        await attendreCondition(
+          async () => expect(await existe(join(dossier, '_revue.json'))).toBe(true),
+          10000,
+        );
+      } finally {
+        controleur.abort();
+        await boucle;
+      }
+      expect(await readdir(remise)).toEqual([]);
+      const cle = '/var/lib/aid-ci-statut/lecture/exemple';
+      if (prive) {
+        await verifier(cle, true, ['bundle']);
+        expect(await lireJSON(join(dossier, 'essai.json'))).toMatchObject({
+          conclusion: 'success',
+          journal: '',
+        });
+      }
+      await verifier(cle, prive, ['ls-remote', '--depth=1', '--filter=blob:none']);
+      for (const fichier of ['essai.json', 'bilan.json', '_revue.json']) {
+        const contenu = await readFile(join(dossier, fichier), 'utf8');
+        expect(contenu).not.toContain(cle);
+        expect(contenu).not.toContain('exemple/confidentiel');
+      }
+    },
+    15000,
+  );
+
+  it.each([
+    'Identity file not accessible',
+    'Permission denied (publickey)',
+    'Host key verification failed',
+  ])(
+    'ferme chaque accès privé sans publier le diagnostic Git (%s)',
+    async (cause) => {
+      const id = 'exemple';
+      const nom = 'exemple/confidentiel';
+      const depot = await creerDepot(racine, id, {
+        schema: 'aid-ci-declaration/1',
+        jobs: [{ nom: 'essai', image: 'node22', etapes: ['echo ok'], delaiMinutes: 1 }],
+      });
+      const tete = await creerBranche(depot, 'aid/' + nom);
+      const empreinte = await empreinteDeclaration(depot);
+      const remise = join(racine, 'remise');
+      await mkdir(remise);
+      await observerGit(outils, depot.chemin);
+      await writeFile(join(outils, 'refus'), cause + '\n');
+      const depots = [
+        { id, url: 'ssh://git@github.com/' + nom + '.git', prive: true, prefixe: 'aid/' },
+      ];
+      const contexte = { ...config, depots, remise };
+      const journal = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const controleur = new AbortController();
+      const boucle = api.superviser(contexte, controleur.signal);
+      try {
+        await attendreCondition(
+          async () => expect(journal).toHaveBeenCalledWith('Découverte du dépôt privé en échec'),
+          5000,
+        );
+        await writeFile(join(outils, 'decouverte-ok'), '');
+        await attendreCondition(
+          async () =>
+            expect(journal).toHaveBeenCalledWith('Lecture de la déclaration privée en échec'),
+          5000,
+        );
+        controleur.abort();
+        await boucle;
+        const resultats = await api.jugerTeteDepot(
+          {
+            depot: id,
+            tete,
+            main: depot.shaMain,
+            empreinte,
+            jobs: [{ nom: 'essai', delaiMinutes: 1 }],
+          },
+          contexte,
+        );
+        expect(resultats[0]).toMatchObject({
+          conclusion: 'action_required',
+          raison: 'Échec pendant préparation du bundle privé',
+          invocation: null,
+          journal: '',
+        });
+        expect((await appels(outils)).some(({ verbe }) => verbe === 'start')).toBe(false);
+        expect(await readdir(remise)).toEqual([]);
+        const dossier = dossierEmpreinte(config, id, tete, empreinte);
+        const revue = await lireJSON(join(dossier, '_revue.json'));
+        expect(revue).toMatchObject({ illisible: true });
+        const sorties = JSON.stringify([
+          resultats,
+          revue,
+          journal.mock.calls,
+          await lireJSON(join(dossier, 'bilan.json')),
+        ]);
+        expect(sorties).not.toContain(nom);
+        expect(sorties).not.toContain(cause);
+      } finally {
+        controleur.abort();
+        await boucle;
+        journal.mockRestore();
+      }
+    },
+    20000,
+  );
 
   // Cas 1 : une branche d’un dépôt inscrit est jugée, un job déclaré à la fois, dans l’ordre.
   it('juge une branche d’un dépôt inscrit, un job par job déclaré, dans l’ordre, au bon chemin et mode', async () => {

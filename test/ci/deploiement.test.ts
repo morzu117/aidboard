@@ -304,14 +304,14 @@ exec "$@"`,
   it('court-circuite une tête déjà installée', () => {
     ecrire(
       `${dropIns}/60-hote.conf`,
-      '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\nReadWritePaths=/var/lib/aid-ci\n',
+      '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\nReadWritePaths=/var/lib/aid-ci\nReadOnlyPaths=-/var/lib/aid-ci-remise\n',
     );
     // Review Codex, constat 4 : le chemin rapide exige l'unité pause et son drop-in tels que le
     // marqueur les a appliqués, et le catatonit résolu dans ce drop-in.
     unlinkSync(chemin(`${dropInsPause}/40-banc.conf`));
     ecrire(
       `${dropInsPause}/60-hote.conf`,
-      '[Service]\nEnvironment=AID_CI_CATATONIT=/usr/bin/catatonit\n',
+      '[Service]\nReadOnlyPaths=-/var/lib/aid-ci-remise\nEnvironment=AID_CI_CATATONIT=/usr/bin/catatonit\n',
     );
     ecrire(
       `${etat}/unite-pause-appliquee`,
@@ -474,7 +474,7 @@ exec "$@"`,
     expect(lire(`${dropIns}/60-hote.conf`)).toBe(
       '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\n' +
         'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
-        'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n',
+        'InaccessiblePaths=/var/lib/aid-ci-statut\nReadOnlyPaths=-/var/lib/aid-ci-remise\nInaccessiblePaths=-/usr/bin/su\n',
     );
     const trace = lire('trace');
     expect(trace).toContain('User=aid-ci-deploie');
@@ -583,7 +583,7 @@ exec "$@"`,
   const hoteJob =
     '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\nPrivateTmp=yes\n' +
     'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
-    'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n';
+    'InaccessiblePaths=/var/lib/aid-ci-statut\nReadOnlyPaths=-/var/lib/aid-ci-remise\nInaccessiblePaths=-/usr/bin/su\n';
   // D77.4-ao (re-dev 4) : Wants= et After=user@<uid>.service à la suite des lignes [Unit]
   // existantes. D77.4-aq : Environment=AID_CI_GID=<gid> après AID_CI_UID (choix du testeur).
   const hotePause =
@@ -591,7 +591,7 @@ exec "$@"`,
     'Wants=user@1234.service\nAfter=user@1234.service\n' +
     '[Service]\nProtectSystem=strict\nProtectHome=tmpfs\n' +
     'ReadWritePaths=/var/lib/aid-ci\nBindPaths=/run/user/1234\nReadWritePaths=/run/user/1234\n' +
-    'InaccessiblePaths=/var/lib/aid-ci-statut\nInaccessiblePaths=-/usr/bin/su\n' +
+    'InaccessiblePaths=/var/lib/aid-ci-statut\nReadOnlyPaths=-/var/lib/aid-ci-remise\nInaccessiblePaths=-/usr/bin/su\n' +
     'Environment=XDG_RUNTIME_DIR=/run/user/1234\nEnvironment=AID_CI_UID=1234\n' +
     'Environment=AID_CI_GID=2345\n' +
     // Review Codex (D77.4-am) : le catatonit résolu au déploiement.
@@ -934,6 +934,16 @@ exec "$@"`,
   });
 
   it.each([
+    [
+      'les anciens drop-ins sans remise',
+      () => {
+        for (const dossier of [dropIns, dropInsPause]) {
+          const fichier = `${dossier}/60-hote.conf`;
+          ecrire(fichier, lire(fichier).replace('ReadOnlyPaths=-/var/lib/aid-ci-remise\n', ''));
+        }
+        ecrire(marqueurPause, appliquee());
+      },
+    ],
     [
       'l’unité pause modifiée',
       () =>
