@@ -1,7 +1,9 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { lstat, readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as attendre } from 'node:timers/promises';
+import { CHEMIN_OUTILS } from './configuration.js';
 import { SHA_RE } from './instance.js';
 import {
   adresseApi,
@@ -34,6 +36,12 @@ export interface ConfigPublieurDepots {
   depots: readonly DepotPublie[];
   intervalleMs?: number;
   maintenant?: () => number;
+  /** D77.5-ae : la clé privée ed25519 qui signe les verdicts ; absente, rien n'est signé. */
+  signature?: string;
+  /** Le PATH exact donné à `ssh-keygen`, `CHEMIN_OUTILS` par défaut. */
+  chemin?: string;
+  /** Le délai borné de chaque appel à `ssh-keygen`. */
+  delaiSignatureMs?: number;
 }
 
 interface Jeton {
@@ -54,12 +62,14 @@ interface Candidat {
  * Ce qui a déjà été publié pour une tête : l'empreinte du verdict, sa date de jugement et l'état
  * de la publication. `publie: false` est une intention persistée avant toute écriture réseau
  * (D77.4-ab) : elle interdit la régression même après un arrêt brutal, et se republie au passage
- * suivant, ce qui répare une publication interrompue.
+ * suivant, ce qui répare une publication interrompue. `cle_signature` est l'empreinte de la clé
+ * publique qui a signé, `null` si le verdict n'est pas signé (B1 du 77.5.2).
  */
 interface Publication {
   empreinte: string;
   juge_le: string;
   publie: boolean;
+  cle_signature: string | null;
 }
 
 /** Ce qu'un passage prépare pour une tête, verrou tenu, avant de parler au réseau. */
@@ -82,6 +92,19 @@ const NOM_TRACE = '.verdict-publie';
 const AVERTISSEMENT_TRACE = 'Trace de publication non écrite pour le dépôt inscrit';
 const AVERTISSEMENT_JETON = 'Jeton d’écriture indisponible pour le dépôt inscrit';
 const AVERTISSEMENT_PUBLICATION = 'Publication du verdict impossible pour le dépôt inscrit';
+const REFUS_CLE = 'Clé de signature des verdicts refusée : aucun verdict publié';
+const ECHEC_SIGNATURE = 'Signature du verdict impossible pour le dépôt inscrit';
+const DIVERGENCE = 'Objet de verdict divergent pour le dépôt inscrit';
+/** D77.5-ag : auteur et committer constants, sans donnée personnelle ni nom de machine. */
+const NOM_AUTEUR = 'aid-ci';
+const EMAIL_AUTEUR = 'aid-ci@aid-ci.invalid';
+const DELAI_SIGNATURE_MS = 10_000;
+/** Une clé publique ou une signature tient en quelques centaines d'octets. */
+const SORTIE_MAX_SSH_KEYGEN = 64 * 1024;
+const ARMURE_RE =
+  /^-----BEGIN SSH SIGNATURE-----\n[A-Za-z0-9+/=\n]+\n-----END SSH SIGNATURE-----\n$/;
+const CLE_PUBLIQUE_RE = /^ssh-ed25519 ([A-Za-z0-9+/]+={0,2})(?: [^\n]*)?\n?$/;
+const EMPREINTE_CLE_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
 /** Le passage en cours du publieur des dépôts : les passages se suivent, un seul à la fois (M3). */
 let passagesDepots: Promise<number> = Promise.resolve(0);
 
@@ -97,6 +120,127 @@ class ErreurApi extends Error {
 
 function maintenant(config: ConfigPublieurDepots): number {
   return (config.maintenant ?? Date.now)();
+}
+
+/**
+ * Lance `ssh-keygen` (N3) : cherché dans le PATH maîtrisé, avec ce seul PATH pour environnement
+ * (ni `SSH_AUTH_SOCK` ni `SSH_ASKPASS`), l'entrée et la sortie standard pour seuls canaux, arrêté
+ * au délai borné. stderr est ignoré : seuls le code de sortie et la sortie sont jugés.
+ */
+function lancerSshKeygen(
+  config: ConfigPublieurDepots,
+  args: string[],
+  entree = '',
+): Promise<{ code: number | null; sortie: string }> {
+  return new Promise((resoudre) => {
+    let enfant;
+    try {
+      enfant = spawn('ssh-keygen', args, {
+        env: { PATH: config.chemin ?? CHEMIN_OUTILS },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch {
+      resoudre({ code: null, sortie: '' });
+      return;
+    }
+    let fini = false;
+    const finir = (code: number | null, sortie = '') => {
+      if (fini) return;
+      fini = true;
+      clearTimeout(minuterie);
+      resoudre({ code, sortie });
+    };
+    const arreter = () => {
+      enfant.kill('SIGKILL');
+      finir(null);
+    };
+    const minuterie = setTimeout(arreter, config.delaiSignatureMs ?? DELAI_SIGNATURE_MS);
+    const morceaux: Buffer[] = [];
+    let taille = 0;
+    enfant.stdout.on('data', (morceau: Buffer) => {
+      taille += morceau.length;
+      if (taille > SORTIE_MAX_SSH_KEYGEN) arreter();
+      else morceaux.push(morceau);
+    });
+    enfant.on('error', () => finir(null));
+    enfant.on('close', (code) => finir(code, Buffer.concat(morceaux).toString('utf8')));
+    enfant.stdin.on('error', () => {});
+    enfant.stdin.end(entree);
+  });
+}
+
+/**
+ * Valide la clé de signature, une fois par passage (D77.5-ae, N2, N4), et rend l'empreinte OpenSSH
+ * de sa clé publique (`SHA256:<base64 sans remplissage>`, B1). `null` si elle est refusée : lien
+ * symbolique ou autre chose qu'un fichier, lisible par le groupe ou les autres, ou clé que
+ * `ssh-keygen -y -P ''` ne lit pas comme une clé ed25519 sans phrase de passe.
+ */
+async function empreinteCleSignature(
+  config: ConfigPublieurDepots,
+  chemin: string,
+): Promise<string | null> {
+  try {
+    const infos = await lstat(chemin);
+    if (!infos.isFile() || (infos.mode & 0o077) !== 0) return null;
+  } catch {
+    return null;
+  }
+  const { code, sortie } = await lancerSshKeygen(config, ['-y', '-P', '', '-f', chemin]);
+  const lue = code === 0 ? CLE_PUBLIQUE_RE.exec(sortie) : null;
+  if (!lue) return null;
+  const condensat = createHash('sha256').update(Buffer.from(lue[1]!, 'base64')).digest('base64');
+  return `SHA256:${condensat.replace(/=+$/, '')}`;
+}
+
+function sha1Objet(type: string, octets: Buffer): string {
+  return createHash('sha1')
+    .update(Buffer.concat([Buffer.from(`${type} ${octets.length}\0`), octets]))
+    .digest('hex');
+}
+
+/**
+ * Le commit de verdict, préparé une seule fois avant la boucle de reprise (N1). Sans `signature`,
+ * c'est le commit d'aujourd'hui : message, arbre, aucun parent (D77.5-af). Avec `signature`, il
+ * est entièrement déterminé par le VPS (D77.5-ag, D77.5-ah) : blob, arbre et commit sont calculés
+ * localement, auteur et committer constants sont datés de `juge_le` tronqué à la seconde, et
+ * l'objet est signé par `ssh-keygen -Y sign -n git`. ed25519 étant déterministe, une nouvelle
+ * tentative redonne exactement le même commit.
+ */
+async function preparerCommitVerdict(
+  config: ConfigPublieurDepots,
+  depot: DepotPublie,
+  verdict: VerdictDepot,
+  contenu: string,
+) {
+  const message = `aid-ci ${verdict.conclusion} ${verdict.tete}`;
+  if (config.signature === undefined) return { message, signe: null };
+
+  const echec = new Error(`${ECHEC_SIGNATURE} ${depot.id}`);
+  const blob = sha1Objet('blob', Buffer.from(contenu, 'utf8'));
+  const arbre = sha1Objet(
+    'tree',
+    Buffer.concat([Buffer.from('100644 verdict.json\0'), Buffer.from(blob, 'hex')]),
+  );
+  const secondes = Math.floor(Date.parse(verdict.juge_le) / 1000);
+  if (!Number.isSafeInteger(secondes)) throw echec;
+  const ligne = `${NOM_AUTEUR} <${EMAIL_AUTEUR}> ${secondes} +0000`;
+  const enTete = `tree ${arbre}\nauthor ${ligne}\ncommitter ${ligne}\n`;
+  const { code, sortie: signature } = await lancerSshKeygen(
+    config,
+    ['-Y', 'sign', '-n', 'git', '-f', config.signature],
+    `${enTete}\n${message}`,
+  );
+  if (code !== 0 || !ARMURE_RE.test(signature)) throw echec;
+  // Mesure 2 du §6 : GitHub garde la signature avec son saut de ligne final, et stocke le
+  // message tel quel. L'en-tête `gpgsig` finit donc par une ligne de continuation réduite à une
+  // espace, puis viennent la ligne vide et le message.
+  const commit = sha1Objet(
+    'commit',
+    Buffer.from(`${enTete}gpgsig ${signature.replace(/\n/g, '\n ')}\n\n${message}`, 'utf8'),
+  );
+  const date = new Date(secondes * 1000).toISOString().replace('.000Z', 'Z');
+  const identite = { name: NOM_AUTEUR, email: EMAIL_AUTEUR, date };
+  return { message, signe: { identite, signature, blob, arbre, commit } };
 }
 
 function configJwt(config: ConfigPublieurDepots, depot: DepotPublie): ConfigPublieur {
@@ -227,6 +371,8 @@ async function creerObjet(
  * commit sans parent, puis création de la ref ; sur 422 (la ref existe), mise à jour forcée.
  * Hors de `refs/heads`, GitHub ne contrôle pas le fast-forward : `force` ne détecte rien, c'est
  * le publieur unique et le choix du bilan le plus récent qui garantissent l'ordre.
+ * Avec `signature`, chaque SHA rendu par GitHub est comparé au calcul local : un écart arrête la
+ * publication avant l'objet suivant, et le SHA rendu n'est jamais journalisé (D77.5-ag, ah).
  */
 async function ecrireRefVerdict(
   config: ConfigPublieurDepots,
@@ -237,6 +383,8 @@ async function ecrireRefVerdict(
 ): Promise<void> {
   const api = adresseApi(config.api);
   const base = `repos/${depot.nomDepot}/git`;
+  const { message, signe } = await preparerCommitVerdict(config, depot, verdict, contenu);
+  const divergence = () => new Error(`${DIVERGENCE} ${depot.id}`);
 
   for (let essai = 0; essai < 2; essai++) {
     const jeton = await jetonDepot(config, depot, signal);
@@ -248,6 +396,7 @@ async function ecrireRefVerdict(
         { content: contenu, encoding: 'utf-8' },
         signal,
       );
+      if (signe && blob !== signe.blob) throw divergence();
       const arbre = await creerObjet(
         api,
         `${base}/trees`,
@@ -255,17 +404,25 @@ async function ecrireRefVerdict(
         { tree: [{ path: 'verdict.json', mode: '100644', type: 'blob', sha: blob }] },
         signal,
       );
+      if (signe && arbre !== signe.arbre) throw divergence();
       const commit = await creerObjet(
         api,
         `${base}/commits`,
         jeton,
         {
-          message: `aid-ci ${verdict.conclusion} ${verdict.tete}`,
+          message,
           tree: arbre,
           parents: [],
+          ...(signe && {
+            author: signe.identite,
+            committer: signe.identite,
+            signature: signe.signature,
+          }),
         },
         signal,
       );
+      // Un SHA différent : la ref n'est ni créée ni mise à jour.
+      if (signe && commit !== signe.commit) throw divergence();
 
       const ref = `refs/aid-ci/${verdict.tete}`;
       const creation = await poster(api, `${base}/refs`, jeton, { ref, sha: commit }, signal);
@@ -442,8 +599,9 @@ function clePublication(depot: DepotPublie, tete: string): string {
 /**
  * La trace est un JSON strict : empreinte du verdict, sa date de jugement et l'état de la
  * publication (B1, D77.4-ab). Une trace sans `publie` est du format précédent, qui ne s'écrivait
- * qu'après une publication réussie : elle se lit comme publiée. Tout autre contenu — fichier
- * tronqué ou illisible — vaut « rien publié de connu ».
+ * qu'après une publication réussie : elle se lit comme publiée. Une trace sans `cle_signature`
+ * valide vaut non signée (B1 du 77.5.2). Tout autre contenu — fichier tronqué ou illisible — vaut
+ * « rien publié de connu ».
  */
 function lireTracePubliee(texte: string | null): Publication | null {
   if (texte === null) return null;
@@ -452,6 +610,7 @@ function lireTracePubliee(texte: string | null): Publication | null {
       empreinte?: unknown;
       juge_le?: unknown;
       publie?: unknown;
+      cle_signature?: unknown;
     } | null;
     if (
       !lu ||
@@ -467,6 +626,10 @@ function lireTracePubliee(texte: string | null): Publication | null {
       empreinte: lu.empreinte,
       juge_le: lu.juge_le,
       publie: typeof lu.publie === 'boolean' ? lu.publie : true,
+      cle_signature:
+        typeof lu.cle_signature === 'string' && EMPREINTE_CLE_RE.test(lu.cle_signature)
+          ? lu.cle_signature
+          : null,
     };
   } catch {
     return null;
@@ -505,6 +668,7 @@ async function preparerTete(
 async function publierDepot(
   config: ConfigPublieurDepots,
   depot: DepotPublie,
+  cleSignature: string | null,
   signal?: AbortSignal,
 ): Promise<number> {
   const tetes = await avecResultats(config.resultats, async (racine) => {
@@ -529,15 +693,24 @@ async function publierDepot(
     const cle = clePublication(depot, tete);
     const deja = [connues.get(cle), prepare.lue].filter((v): v is Publication => Boolean(v));
     // Une intention restée à `publie: false` pour la même empreinte est republiée : c'est la
-    // réparation d'une publication interrompue (D77.4-ab).
-    if (deja.some(({ empreinte, publie }) => publie && empreinte === prepare.empreinte)) continue;
+    // réparation d'une publication interrompue (D77.4-ab). Avec `signature`, « déjà publié »
+    // exige aussi la même clé : son activation ou sa rotation republie une fois (B1 du 77.5.2).
+    const publiee = ({ empreinte, publie, cle_signature }: Publication) =>
+      publie &&
+      empreinte === prepare.empreinte &&
+      (cleSignature === null || cle_signature === cleSignature);
+    if (deja.some(publiee)) continue;
     // Un verdict antérieur au dernier publié ne reprend jamais la main, même après un
     // redémarrage : c'est la date gardée dans la trace qui le dit, publiée ou seulement
     // envisagée (B1, D77.4-ab).
     const publieLe = Math.max(...deja.map(({ juge_le }) => Date.parse(juge_le)), -Infinity);
     if (Number.isFinite(publieLe) && Date.parse(prepare.verdict.juge_le) < publieLe) continue;
 
-    const publication = { empreinte: prepare.empreinte, juge_le: prepare.verdict.juge_le };
+    const publication = {
+      empreinte: prepare.empreinte,
+      juge_le: prepare.verdict.juge_le,
+      cle_signature: cleSignature,
+    };
     // L'intention est persistée avant toute écriture réseau : sans elle, rien n'est publié pour
     // cette tête, qui attend le passage suivant (D77.4-ab). Les autres têtes continuent.
     try {
@@ -583,10 +756,20 @@ async function publierDepot(
 }
 
 async function passerDepots(config: ConfigPublieurDepots, signal?: AbortSignal): Promise<number> {
+  // La clé est vérifiée une fois par passage, avant toute intention et toute requête : refusée,
+  // rien ne bouge, et aucun verdict n'est publié non signé (D77.5-ae, N2).
+  let cleSignature: string | null = null;
+  if (config.signature !== undefined) {
+    cleSignature = await empreinteCleSignature(config, config.signature);
+    if (!cleSignature) {
+      console.warn(REFUS_CLE);
+      return 0;
+    }
+  }
   let publies = 0;
   for (const depot of config.depots) {
     if (signal?.aborted) break;
-    publies += await publierDepot(config, depot, signal);
+    publies += await publierDepot(config, depot, cleSignature, signal);
   }
   return publies;
 }
