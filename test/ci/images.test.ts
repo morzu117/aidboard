@@ -104,6 +104,12 @@ describe('ci/Containerfile.python', () => {
     const contenu = await readFile(cheminPython, 'utf8');
     expect(contenu).toMatch(/UV_PYTHON_DOWNLOADS=never/);
   }, 1000);
+
+  it('installe un Java 17 sans interface, pour les tests Spark', async () => {
+    const contenu = await readFile(cheminPython, 'utf8');
+    expect(contenu).toMatch(/--no-install-recommends[^\n]*\bopenjdk-17-jre-headless\b/);
+    expect(contenu).toMatch(/rm -rf \/var\/lib\/apt\/lists/);
+  }, 1000);
 });
 
 describe('ci/Containerfile.e2e', () => {
