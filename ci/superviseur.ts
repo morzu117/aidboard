@@ -902,7 +902,8 @@ async function tourCommun(
       // n'indexer la lecture que si les deux coïncident, sinon relire au tour suivant.
       if (resultat.main === mainVu) cache.set(depot.id, lecture);
       // Un seul avertissement par SHA de main, et jamais le contenu du fichier lu.
-      if (!lecture.jobs) console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.id}`);
+      if (!lecture.jobs)
+        console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.prive ? 'privé' : depot.id}`);
     }
     // La découverte de ce dépôt a abouti : sa purge peut avoir lieu, quoi qu'il arrive ailleurs.
     tetesParDepot.set(depot.id, new Set(branches.map(({ sha }) => sha)));
@@ -915,7 +916,7 @@ async function tourCommun(
     const ignorees = Math.max(0, branches.length - plafond);
     // Un seul avertissement par dépôt tant que le dépassement dure, et jamais un nom de branche.
     if (ignorees > 0 && !derniers.get(voie)?.tronquee)
-      console.warn(`${AVERTISSEMENT_PLAFOND} ${depot.id} : ${ignorees}`);
+      console.warn(`${AVERTISSEMENT_PLAFOND} ${depot.prive ? 'privé' : depot.id} : ${ignorees}`);
     const siens: Candidat[] = [];
     const siennes = new Map<string, TeteDepot>();
     for (const { branche, sha } of branches.slice(0, plafond)) {

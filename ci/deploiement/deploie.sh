@@ -295,7 +295,7 @@ hote=$nouveaux_drop_ins/60-hote.conf
     printf 'BindPaths=%s\nReadWritePaths=%s\nInaccessiblePaths=%s\n' \
         "$runtime" "$runtime" "$domicile"
     if [[ $domicile != /var/lib/aid-ci-statut ]]; then
-        printf "InaccessiblePaths=/var/lib/aid-ci-statut\n"
+        printf "InaccessiblePaths=-/var/lib/aid-ci-statut\n"
     fi
     printf "ReadOnlyPaths=-/var/lib/aid-ci-remise\n"
     while IFS= read -r -d '' fichier; do

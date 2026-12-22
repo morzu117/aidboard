@@ -185,12 +185,11 @@ async function executerConteneur(
   installation: string,
   delaiMs: number,
   arreter: Podman,
-  prive = false,
 ): Promise<number> {
   const enfant = spawn('podman', args, {
     cwd: installation,
     env,
-    stdio: prive ? 'ignore' : ['ignore', 'inherit', 'inherit'],
+    stdio: ['ignore', 'inherit', 'inherit'],
   });
   let expiration: Promise<unknown> | undefined;
   const minuteur = setTimeout(() => {
@@ -349,12 +348,11 @@ async function lancerDepot(
     ];
 
     const etapes = job.etapes.map((etape) => `+ ${etape}`).join('\n');
-    if (!inscrit.prive)
-      console.log(
-        `CI dépôt ${identite.depot} tête ${identite.tete} main ${lecture.main} job ${job.nom}` +
-          ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
-          `\nétapes, chacune dans son propre bash -euo pipefail -c\n${etapes}`,
-      );
+    console.log(
+      `CI dépôt ${identite.depot} tête ${identite.tete} main ${lecture.main} job ${job.nom}` +
+        ` image ${image} (${digest}) déclaration ${lecture.empreinte}` +
+        `\nétapes, chacune dans son propre bash -euo pipefail -c\n${etapes}`,
+    );
     await exigerPause(config);
     const debut = Date.now();
     nom = `aid-ci-${identite.tete}-${job.nom}-${createHash('sha256').update(dossier).digest('hex').slice(0, 16)}`;
@@ -365,7 +363,6 @@ async function lancerDepot(
       installation,
       delaiMs,
       entretien,
-      inscrit.prive,
     );
     console.log(`Sortie du job ${code}, durée ${Date.now() - debut} ms`);
     return code;

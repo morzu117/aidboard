@@ -249,8 +249,23 @@ de la clé de l’App. Pour chaque job, il vérifie l’appartenance du SHA de l
 déclaration à `main` et remet au lanceur un bundle contenant la tête et ce SHA
 avec leur historique. Le fichier `/var/lib/aid-ci-remise/<instance>.bundle`
 appartient à `aid-ci-statut:aid-ci` en mode 0640. Statut le retire en fin de job
-et purge chaque jour les orphelins de plus de 24 h. Les sorties des étapes
-privées ne sont pas envoyées au journal partagé.
+et purge chaque jour les orphelins de plus de 24 h.
+
+Le bundle contient tout l’historique de `main` et de la tête, et la copie du job
+aussi, comme dans Actions : le code d’une PR d’un dépôt privé peut lire tout ce
+dépôt.
+
+La sortie des étapes d’un job privé ne va que dans le journal de son unité
+`aid-ci-job@…` : `--log-driver=none` empêche une seconde copie dans le stockage
+de Podman. Le superviseur ne lit jamais ce journal pour un dépôt privé, et la
+sortie n’entre donc dans aucun résultat ni aucun verdict. Les avertissements du
+superviseur écrivent « privé » à la place de l’identifiant. Ce journal n’est
+lisible que par root et par les groupes `adm` et `systemd-journal`, qui
+n’avaient aucun membre au 22/12/2026. Il est persistant (`/var/log/journal`), et
+sa durée de conservation suit la limite de taille par défaut de journald, dont
+la configuration n’est pas modifiée. Aucun outil de l’hôte ne l’envoie ailleurs.
+Vérifié le 22/12/2026 : pas de rsyslog, ni de `systemd-journal-upload`, ni de
+`systemd-journal-remote`, et aucune sauvegarde du journal.
 
 ### Mise à jour de l’hôte en root
 
