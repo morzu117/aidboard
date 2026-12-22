@@ -76,6 +76,19 @@ export interface EtatGh {
   parents?: string[];
   /** Pause de `gh pr merge` avant d'écrire main, en millisecondes. */
   delaiMergeMs?: number;
+  /**
+   * 77.6.3a, passe 2 (retours de Codex) : `gh pr merge` sort en 1, 'avant' d'écrire main
+   * (refus, main intact), ou 'apres' l'avoir écrit (merge effectif, réponse perdue).
+   */
+  echecMerge?: 'avant' | 'apres';
+  /** Les règles que `gh pr merge` installe en entrant, avant sa pause (ruleset changé pendant). */
+  reglesPendantMerge?: Regle[] | 'erreur';
+  /** PR → branche de base rendue par `gh pr view` ('main' sinon) : une PR redirigée. */
+  bases?: Record<string, string>;
+  /** Refuse (sortie 1) toute requête dont un argument contient `statusCheckRollup`. */
+  refuserRollup?: boolean;
+  /** `gh pr view` sort en 1 pour une PR déjà mergée (relecture impossible après le merge). */
+  echecVueApresMerge?: boolean;
 }
 
 export type AppelGh = string[];
@@ -116,6 +129,8 @@ const json = (valeur) => console.log(JSON.stringify(valeur));
 const valeur = (option) => args[args.indexOf(option) + 1];
 function erreur(message) { process.stderr.write(message + '\\n'); process.exit(1); }
 const [commande, action] = args;
+if (etat.refuserRollup && args.some((arg) => arg.includes('statusCheckRollup')))
+  erreur('statusCheckRollup refusé');
 if (commande === 'api') {
   const route = args.find((arg) => arg.startsWith('repos/'))?.split('?')[0] ?? '';
   let reponse;
@@ -139,8 +154,9 @@ if (!branche) erreur('aucune PR');
 const tete = git('rev-parse', '--verify', 'refs/heads/' + branche);
 const fusion = etat.fusions[numero];
 if (action === 'view') {
+  if (fusion && etat.echecVueApresMerge) erreur('HTTP 502');
   json({
-    number: Number(numero), headRefOid: tete, baseRefName: 'main', headRefName: branche,
+    number: Number(numero), headRefOid: tete, baseRefName: (etat.bases && etat.bases[numero]) || 'main', headRefName: branche,
     isDraft: false, isCrossRepository: false, headRepository: { nameWithOwner: depot },
     headRepositoryOwner: { login: 'exemple' },
     mergeable: 'MERGEABLE', state: fusion ? 'MERGED' : 'OPEN',
@@ -152,7 +168,13 @@ if (action === 'view') {
 if (action !== 'merge') erreur('action PR inattendue');
 if (fusion) erreur('PR déjà mergée');
 if (valeur('--match-head-commit') !== tete) erreur('tête de PR modifiée');
+if (etat.reglesPendantMerge) {
+  const pendant = JSON.parse(readFileSync(fichier, 'utf8'));
+  pendant.regles = etat.reglesPendantMerge;
+  writeFileSync(fichier, JSON.stringify(pendant));
+}
 if (etat.delaiMergeMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, etat.delaiMergeMs);
+if (etat.echecMerge === 'avant') erreur('fusion refusée');
 const main = git('rev-parse', 'refs/heads/main');
 const jetons = etat.parents ?? (args.includes('--merge') ? ['main', 'tete'] : ['main']);
 const parents = jetons.flatMap((jeton) => ['-p', jeton === 'main' ? main : jeton === 'tete' ? tete : jeton]);
@@ -162,6 +184,7 @@ git('update-ref', 'refs/heads/main', commit);
 const apres = JSON.parse(readFileSync(fichier, 'utf8'));
 apres.fusions[numero] = commit;
 writeFileSync(fichier, JSON.stringify(apres));
+if (etat.echecMerge === 'apres') erreur('délai de réponse dépassé');
 `,
     { mode: 0o700 },
   );

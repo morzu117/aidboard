@@ -1,10 +1,23 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
-import { lireVerdictVps, type LectureVerdictVps } from '../../src/daemon/boucle/verdict-vps.js';
+import {
+  empreinteSignatureSsh,
+  lireVerdictVps,
+  type LectureVerdictVps,
+} from '../../src/daemon/boucle/verdict-vps.js';
 import { makeOriginAndClone, sh } from '../helpers/git.js';
 import { publierVerdict, resumeAttendu, verdictValide } from '../helpers/verdict-vps.js';
 import {
@@ -386,4 +399,123 @@ describe.skipIf(!sshKeygenDisponible || !GPG)('signature PGP avec un vrai gpg (�
 
     attendreIllisible(montage, await montage.lire());
   }, 60_000);
+});
+
+/*
+ * 77.6.3a, passe 2 : les retours de Codex sur 38bdd57f (tri-codex-7763a.md, D77.6-x, D77.6-af).
+ *
+ * Choix du testeur :
+ * - D77.6-x : le git du PATH du processus n'est jamais employé pour la vérification ni pour
+ *   les lectures d'objets du verdict ; un faux `git` en tête du PATH, qui délègue le reste au
+ *   vrai git, ne change rien au résultat ;
+ * - D77.6-af : l'analyse de la sortie de `verify-commit` est la fonction exportée
+ *   `empreinteSignatureSsh(stdout, stderr)` de verdict-vps.ts. Elle rend l'empreinte
+ *   `SHA256:…` de l'unique ligne `Good "git" signature for <principal> with ED25519 key
+ *   <empreinte>` des deux flux réunis, et `null` sinon (aucune, ou plus d'une ligne `Good`).
+ *   Le faux git ne peut plus servir à produire la sortie ambiguë une fois D77.6-x en place, et
+ *   ssh-keygen est fixé : la fonction d'analyse est donc testée seule.
+ */
+
+/** Le vrai git, résolu dans le PATH du test avant qu'il ne soit remplacé. */
+function vraiGit() {
+  for (const dossier of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dossier)) continue;
+    try {
+      accessSync(join(dossier, 'git'), constants.X_OK);
+      return join(dossier, 'git');
+    } catch {
+      // Dossier suivant.
+    }
+  }
+  throw new Error('git introuvable');
+}
+
+/**
+ * Un faux `git` en tête du PATH du compte : `verify-commit` annonce une bonne signature avec
+ * l'empreinte attendue, et tout le reste (sauf `remplacer`) est délégué au vrai git.
+ */
+function fauxGit(montage: Montage, remplacer: string[] = []) {
+  const bin = join(montage.dossier, 'bin-git');
+  mkdirSync(bin);
+  scriptFaux(
+    join(bin, 'git'),
+    [
+      'case " $* " in',
+      `  *" verify-commit "*) echo 'Good "git" signature for aid-ci with ED25519 key ${montage.vps.empreinte}' >&2; exit 0 ;;`,
+      ...remplacer,
+      'esac',
+      `exec ${vraiGit()} "$@"`,
+    ].join('\n'),
+  );
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+  return bin;
+}
+
+describe.skipIf(!sshKeygenDisponible)('git au chemin fixe, jamais celui du PATH (D77.6-x)', () => {
+  test('un faux git en tête du PATH qui annonce une bonne signature : un commit non signé reste illisible', async () => {
+    const montage = preparer();
+    const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
+    expect(verificationNaive(montage.origin, commit, montage.signataires)).not.toBe(0);
+    fauxGit(montage);
+    // Témoin : le faux git est bien celui du PATH, et il ment.
+    const temoin = spawnSync('git', ['verify-commit', commit], {
+      cwd: montage.origin,
+      encoding: 'utf8',
+    });
+    expect(temoin.status).toBe(0);
+    expect(temoin.stderr).toContain(montage.vps.empreinte);
+
+    attendreIllisible(montage, await montage.lire());
+  });
+
+  test('un faux git en tête du PATH qui remplace le contenu du verdict : le verdict signé est lu', async () => {
+    const montage = preparer();
+    const rouge = {
+      ...montage.verdict,
+      conclusion: 'failure' as const,
+      jobs: montage.verdict.jobs.map((job) => ({
+        ...job,
+        conclusion: 'failure' as const,
+        raison: 'sortie 1',
+      })),
+    };
+    expect(validerVerdictDepot(rouge)).toEqual(rouge);
+    const commit = publierVerdictSigne(montage.origin, rouge, montage.vps);
+    const faux = join(montage.dossier, 'verdict-vert.json');
+    writeFileSync(faux, JSON.stringify(montage.verdict));
+    fauxGit(montage, [`  *" cat-file blob "*) cat '${faux}'; exit 0 ;;`]);
+
+    await expect(montage.lire()).resolves.toEqual({
+      etat: 'lu',
+      commit,
+      verdict: resumeAttendu(rouge),
+    });
+  });
+});
+
+describe('analyse de la sortie de verify-commit (D77.6-af)', () => {
+  const attendue = `SHA256:${'A'.repeat(43)}`;
+  const autre = `SHA256:${'B'.repeat(43)}`;
+  const bonne = (empreinte: string) =>
+    `Good "git" signature for aid-ci with ED25519 key ${empreinte}`;
+
+  test.each([
+    ['sur stderr seul', '', `${bonne(attendue)}\n`],
+    ['sur stdout seul', `${bonne(attendue)}\n`, ''],
+    ['entourée d’autres lignes', 'gpg: rien\n', `avant\n${bonne(attendue)}\napres\n`],
+  ])('une seule ligne Good %s : son empreinte', (_cas, stdout, stderr) => {
+    expect(empreinteSignatureSsh(stdout, stderr)).toBe(attendue);
+  });
+
+  test.each([
+    ['deux lignes Good contradictoires sur stderr', '', `${bonne(attendue)}\n${bonne(autre)}\n`],
+    ['deux lignes Good contradictoires, une par flux', `${bonne(attendue)}\n`, `${bonne(autre)}\n`],
+    ['la contradictoire en premier', `${bonne(autre)}\n`, `${bonne(attendue)}\n`],
+    ['deux fois la même ligne Good', '', `${bonne(attendue)}\n${bonne(attendue)}\n`],
+    ['aucune ligne Good', '', 'Could not verify signature.\n'],
+    ['une empreinte mal formée', '', `${bonne('SHA256:court')}\n`],
+    ['une clé autre qu’ED25519', '', `Good "git" signature for aid-ci with RSA key ${attendue}\n`],
+  ])('%s : null', (_cas, stdout, stderr) => {
+    expect(empreinteSignatureSsh(stdout, stderr)).toBeNull();
+  });
 });

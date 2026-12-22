@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
@@ -15,10 +17,11 @@ import { MemoryStore } from '../../src/daemon/memory/store.js';
 import { resolvePaths } from '../../src/daemon/paths.js';
 import { StructuralService } from '../../src/daemon/structural/service.js';
 import { startTestDaemon } from '../helpers/daemon.js';
-import { sh } from '../helpers/git.js';
+import { commitFile, sh } from '../helpers/git.js';
 import {
   appelsApi,
   appelsMerge,
+  boucleAuMerge,
   bouclePrete,
   ID,
   nettoyerMontages,
@@ -28,6 +31,8 @@ import {
   type ModeCiGarde,
   type Montage,
   type OptionsMontage,
+  type Regle,
+  type Sujet,
 } from '../helpers/montage-garde-vps.js';
 import { sshKeygenDisponible } from '../helpers/verdict-signe.js';
 import { publierVerdict, verdictValide } from '../helpers/verdict-vps.js';
@@ -633,5 +638,242 @@ describe('main.ts : modeCi porte l’id, les signataires et la garde du dépôt'
     });
     expect(modeCi('exemple/gh')).toEqual({ ci: 'gh' });
     expect(modeCi(null)).toEqual({ ci: 'gh' });
+  }, 30_000);
+});
+
+/*
+ * 77.6.3a, passe 2 : les retours de Codex sur 38bdd57f (tri-codex-7763a.md, D77.6-ab à ag),
+ * au niveau du service.
+ *
+ * Choix du testeur :
+ * - réconciliation (D77.6-ab) : après un `gh pr merge` en erreur, la PR trouvée MERGED est
+ *   traitée comme un merge rendu (contrôle des parents, `shaMerge`) ; relecture impossible, la
+ *   boucle reste en `merge_en_cours`, sans escalade, et le passage suivant réconcilie ;
+ * - merge externe (D77.6-ad) : une PR trouvée mergée sans la marque d'AID est consignée dans
+ *   `etat.mergeExterne` (son SHA), jamais dans `shaMerge` ; `shaMerge` garde son sens (merge
+ *   d'AID), et seul lui exclut un commit de `horsAid` ;
+ * - commits distants (D77.6-ac) : un commit poussé depuis un autre clone est signalé comme
+ *   un commit du clone ;
+ * - approbations (D77.6-ag) : une valeur présente et invalide rend la protection `illisible`,
+ *   comme une réponse illisible.
+ */
+
+const garde2027 = { type: 'aid' as const, jusqu_au: '2027-01-08' };
+
+/** Deux tics jusqu'au merge (comme `merger` plus haut) ; `avant` règle le faux gh. */
+async function jusquAuMerge(
+  avant: (montage: Montage, concurrent: string) => void,
+  strategie: 'squash' | 'merge' = 'squash',
+) {
+  tenirHorsPerimetre();
+  const horloge = midi('2026-12-22');
+  const montage = await preparerMontage({ strategie });
+  montage.publier('success');
+  const concurrent = sh(
+    montage.origin,
+    'commit-tree',
+    `${montage.base}^{tree}`,
+    '-p',
+    montage.base,
+    '-m',
+    'Merge concurrent',
+  );
+  avant(montage, concurrent);
+  await bouclePrete(montage);
+  const service = creerService(montage, montage.modeVps(), horloge);
+  await service.tic();
+  expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'merge_en_cours' });
+  horloge.heure += 2 * 60_000;
+  await service.tic();
+  expect(appelsMerge(montage.appels())).toHaveLength(1);
+  return { montage, service, horloge };
+}
+
+describe.skipIf(!sshKeygenDisponible)('erreur après un merge effectif (D77.6-ab)', () => {
+  test('gh merge réellement puis sort en erreur, main avait avancé : merge_hors_base, shaMerge consigné', async () => {
+    const { montage, service } = await jusquAuMerge((montage, concurrent) => {
+      montage.configurer({ parents: [concurrent], echecMerge: 'apres' });
+    });
+    const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+    expect(fusion).not.toBe(montage.base);
+    expect(service.lire(montage.premier.id)).toMatchObject({
+      phase: 'escalade',
+      shaMerge: fusion,
+      escalade: {
+        raison: 'merge_hors_base',
+        constats: expect.arrayContaining([MERGE_HORS_BASE]),
+      },
+    });
+  }, 60_000);
+
+  test('gh merge puis sort en erreur, sur le main relu : mergée, sans refus', async () => {
+    const { montage, service } = await jusquAuMerge((montage) => {
+      montage.configurer({ echecMerge: 'apres' });
+    });
+    const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+    expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'mergee', shaMerge: fusion });
+  }, 60_000);
+
+  test('relecture de la PR impossible aussi : ni merge_refuse, et le passage suivant réconcilie', async () => {
+    const { montage, service, horloge } = await jusquAuMerge((montage) => {
+      montage.configurer({ echecMerge: 'apres', echecVueApresMerge: true });
+    });
+    const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+    const lu = service.lire(montage.premier.id) as { phase: string; escalade: unknown };
+    expect(lu.phase).toBe('merge_en_cours');
+    expect(lu.escalade).toBeNull();
+    // L'état de reprise est persisté : un autre service le reprend.
+    await service.fermer();
+
+    montage.configurer({ echecVueApresMerge: false });
+    horloge.heure += 2 * 60_000;
+    const repris = creerService(montage, montage.modeVps(), horloge);
+    await repris.tic();
+    expect(appelsMerge(montage.appels())).toHaveLength(1);
+    expect(repris.lire(montage.premier.id)).toMatchObject({ phase: 'mergee', shaMerge: fusion });
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('commit distant inconnu du clone (D77.6-ac)', () => {
+  test('un commit créé dans un autre clone puis poussé sur origin : alerte horsAid', async () => {
+    tenirHorsPerimetre();
+    const journal = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let pousse = '';
+    const { montage, conditions: parNom } = await unTic(
+      { garde: garde2027, regles: 'erreur' },
+      (montage) => {
+        montage.publier('success');
+        const ailleurs = mkdtempSync(join(tmpdir(), 'aid-autre-clone-'));
+        try {
+          const clone = join(ailleurs, 'clone');
+          sh(ailleurs, 'clone', '-q', montage.origin, clone);
+          commitFile(clone, 'ailleurs.md', 'Poussé d’ailleurs.\n', 'Correction poussée d’ailleurs');
+          pousse = sh(clone, 'rev-parse', 'HEAD');
+          sh(clone, 'push', '-q', 'origin', 'HEAD:main');
+        } finally {
+          rmSync(ailleurs, { recursive: true, force: true });
+        }
+      },
+      midi('2027-01-05'),
+    );
+    // Témoin : le commit est inconnu du clone du daemon.
+    expect(() => sh(montage.clone, 'cat-file', '-e', `${pousse}^{commit}`)).toThrow();
+    expect(parNom.protection).toMatchObject({
+      vraie: true,
+      valeur: { garde: 'aid', horsAid: [pousse], alerte: ALERTE_HORS_AID },
+    });
+    expect(journal.mock.calls.flat().join('\n')).toContain(ALERTE_HORS_AID);
+  }, 30_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('merge humain non attribué à AID (D77.6-ad)', () => {
+  test('la confirmation expire, un merge manuel a lieu : le commit est signalé par la boucle suivante', async () => {
+    tenirHorsPerimetre();
+    const journal = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const horloge = midi('2027-01-05');
+    const montage = await preparerMontage({ regles: 'erreur' });
+    const second: Sujet = montage.ajouterSujet();
+    const boucleId = boucleAuMerge(montage, montage.modeVps(garde2027));
+    // Une demande de confirmation PDA ouverte, expirée sans réponse : AID n'a rien lancé.
+    montage.db
+      .prepare(
+        `INSERT INTO pda_demandes (id, action, sujet, h_demande, numero, echeance, etat, cree_a, params)
+         VALUES ('dem-expiree', 'merge', 'merge', 'h', '1234', ?, 'ouverte', 'date', ?)`,
+      )
+      .run(horloge.heure - 60_000, JSON.stringify({ daemon: { boucleId } }));
+    // Un administrateur merge la PR à la main.
+    const manuel = sh(
+      montage.origin,
+      'commit-tree',
+      `${montage.premier.tete}^{tree}`,
+      '-p',
+      montage.base,
+      '-m',
+      'Merge manuel',
+    );
+    sh(montage.origin, 'update-ref', 'refs/heads/main', manuel);
+    montage.configurer({ fusions: { [montage.premier.numero]: manuel } });
+
+    const premier = creerService(montage, montage.modeVps(garde2027), horloge);
+    await premier.tic();
+    expect(appelsMerge(montage.appels())).toEqual([]);
+    const etat = lireDerniere(montage.db, montage.premier.id)!.etat as { shaMerge?: string };
+    expect(etat.shaMerge).toBeUndefined();
+    expect(etat).toMatchObject({ mergeExterne: manuel });
+    await premier.fermer();
+
+    // La boucle suivante, sur le même dépôt en garde aid.
+    await bouclePrete(montage, second, 'boucle-suivante');
+    horloge.heure += 60_000;
+    const suivant = creerService(montage, montage.modeVps(garde2027), horloge);
+    await suivant.tic();
+    const etape = lireDerniere(montage.db, second.id)!.etat.etapes.at(-1)!;
+    const protection = etape.conditionsMerge?.find(({ nom }) => nom === 'protection');
+    expect(protection).toMatchObject({
+      vraie: true,
+      valeur: { garde: 'aid', horsAid: [manuel], alerte: ALERTE_HORS_AID },
+    });
+    expect(journal.mock.calls.flat().join('\n')).toContain(ALERTE_HORS_AID);
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('statusCheckRollup non lu en mode vps (D77.6-ae)', () => {
+  test('le faux gh refuse toute requête qui contient statusCheckRollup : le merge vps passe', async () => {
+    const { montage, service } = await jusquAuMerge((montage) => {
+      montage.configurer({ refuserRollup: true });
+    });
+    const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+    expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'mergee', shaMerge: fusion });
+    expect(
+      montage.appels().filter((args) => args.some((arg) => arg.includes('statusCheckRollup'))),
+    ).toEqual([]);
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('required_approving_review_count validé (D77.6-ag)', () => {
+  const avecApprobations = (valeur: unknown): Regle[] =>
+    reglesTransition().map((regle) =>
+      regle.type === 'pull_request'
+        ? { ...regle, parameters: { ...regle.parameters, required_approving_review_count: valeur } }
+        : regle,
+    );
+
+  test.each([
+    ['une chaîne', '2'],
+    ['un négatif', -1],
+    ['un flottant', 1.5],
+  ])(
+    '%s (%j) : protection illisible, merge refusé',
+    async (_cas, valeur) => {
+      const {
+        montage,
+        service,
+        conditions: parNom,
+      } = await unTic({ regles: avecApprobations(valeur) }, (montage) => {
+        montage.publier('success');
+      });
+      expect(parNom.protection).toMatchObject({ vraie: false, raison: 'illisible' });
+      expect(service.lire(montage.premier.id)).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'merge_refuse' },
+      });
+    },
+    30_000,
+  );
+
+  test('absente : null, protection vraie', async () => {
+    const regles = reglesTransition().map((regle) => {
+      if (regle.type !== 'pull_request') return regle;
+      const parameters = { ...regle.parameters };
+      delete parameters.required_approving_review_count;
+      return { ...regle, parameters };
+    });
+    const { conditions: parNom } = await unTic({ regles }, (montage) => {
+      montage.publier('success');
+    });
+    expect(parNom.protection).toMatchObject({
+      vraie: true,
+      valeur: { garde: 'ruleset', required_approving_review_count: null },
+    });
   }, 30_000);
 });

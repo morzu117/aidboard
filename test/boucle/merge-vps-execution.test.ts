@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { enregistrer, lire } from '../../src/daemon/boucle/depot.js';
 import { executerMergeDaemon, preparerMergeDaemon } from '../../src/daemon/boucle/mergeur.js';
 import { sh } from '../helpers/git.js';
 import {
   appelsApi,
   appelsMerge,
   boucleAuMerge,
+  ID,
   nettoyerMontages,
   preparerMontage,
   reglesTransition,
@@ -256,5 +258,188 @@ describe.skipIf(!sshKeygenDisponible)('verrou de merge par dépôt et par base (
       status: 409,
       message: 'La base a changé',
     });
+  }, 60_000);
+});
+
+/*
+ * 77.6.3a, passe 2 : les retours de Codex sur 38bdd57f (tri-codex-7763a.md, D77.6-w à aa).
+ *
+ * Choix du testeur :
+ * - rejeu à l'exécution (D77.6-w) : le verdict refusé comme plus ancien que `etat.verdictsLus`
+ *   donne le texte VERDICT_ILLISIBLE, comme tout verdict illisible ; la mémoire est relue et
+ *   écrite dans l'état persisté de la boucle (`lire(db, boucleId).etat.verdictsLus`) ;
+ * - garde aid expirée (D77.6-y) : l'heure de l'exécution est celle du système (`Date.now()`),
+ *   `executerMergeDaemon` ne recevant pas d'horloge ; texte fixe GARDE_AID_EXPIREE ;
+ * - base de la PR relue (D77.6-z) : texte fixe BASE_PR_MODIFIEE ;
+ * - ruleset sous verrou (D77.6-aa) : observé par son effet, comme le verrou lui-même.
+ */
+
+const GARDE_AID_EXPIREE = 'Garde aid expirée';
+const BASE_PR_MODIFIEE = 'Base de la PR modifiée';
+
+/** Ce que les conditions ont retenu du dernier verdict vérifié de la tête (D77.6-v). */
+function memoriserVerdict(montage: Montage, juge_le: string, sujet: Sujet = montage.premier) {
+  const boucle = lire(montage.db, `boucle-${sujet.id}`)!;
+  boucle.etat.verdictsLus = { ...boucle.etat.verdictsLus, [`${ID}/${sujet.tete}`]: juge_le };
+  enregistrer(montage.db, boucle);
+}
+
+const verdictsLus = (montage: Montage, sujet: Sujet = montage.premier) =>
+  lire(montage.db, `boucle-${sujet.id}`)!.etat.verdictsLus?.[`${ID}/${sujet.tete}`];
+
+describe.skipIf(!sshKeygenDisponible)('rejeu contrôlé à l’exécution (D77.6-w)', () => {
+  test('un vert de 10:20 lu aux conditions, puis un vert signé de 10:10 republié : 409, aucun merge', async () => {
+    const montage = await preparerMontage();
+    montage.publier('success', '2026-12-18T10:20:00.000Z');
+    const params = await preparerMerge(montage, montage.modeVps());
+    memoriserVerdict(montage, '2026-12-18T10:20:00.000Z');
+    // Un vert plus ancien, toujours bien signé, remplace la ref avant l'exécution.
+    montage.publier('success', '2026-12-18T10:10:00.000Z');
+
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_ILLISIBLE,
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+    expect(verdictsLus(montage)).toBe('2026-12-18T10:20:00.000Z');
+  }, 30_000);
+
+  test('un rouge plus récent, vu seulement à l’exécution, est persisté : le vieux vert relu ensuite est refusé', async () => {
+    const montage = await preparerMontage();
+    const vert = montage.publier('success', '2026-12-18T10:05:00.000Z').commit;
+    const params = await preparerMerge(montage, montage.modeVps());
+    memoriserVerdict(montage, '2026-12-18T10:05:00.000Z');
+    montage.publier('failure', '2026-12-18T10:30:00.000Z');
+
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_NON_VERT,
+    });
+    // Le rouge vérifié est retenu avant la décision, et persisté.
+    expect(verdictsLus(montage)).toBe('2026-12-18T10:30:00.000Z');
+
+    // Le vieux vert, toujours bien signé, est remis à sa place.
+    sh(montage.origin, 'update-ref', `refs/aid-ci/${montage.premier.tete}`, vert);
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_ILLISIBLE,
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+    expect(verdictsLus(montage)).toBe('2026-12-18T10:30:00.000Z');
+  }, 30_000);
+
+  test('sans mémoire préalable, le verdict vérifié à l’exécution est retenu', async () => {
+    const montage = await preparerMontage();
+    montage.publier('failure', '2026-12-18T10:30:00.000Z');
+    const params = await preparerMerge(montage, montage.modeVps());
+
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_NON_VERT,
+    });
+    expect(verdictsLus(montage)).toBe('2026-12-18T10:30:00.000Z');
+  }, 30_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('garde aid revérifiée sous verrou (D77.6-y)', () => {
+  const garde = { type: 'aid' as const, jusqu_au: '2027-01-08' };
+
+  async function executerA(conditions: string, execution: string) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(conditions));
+      const montage = await preparerMontage({ regles: 'erreur' });
+      montage.publier('success');
+      const params = await preparerMerge(montage, montage.modeVps(garde));
+      vi.setSystemTime(new Date(execution));
+      const issue = await executerMergeDaemon(montage.db, params).then(
+        () => null,
+        (erreur: unknown) => erreur,
+      );
+      return { montage, issue };
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  test('conditions vertes le 8 janvier à 23:59:59 UTC, exécution le 9 à 00:00:01 : 409, aucun merge', async () => {
+    const { montage, issue } = await executerA(
+      '2027-01-08T23:59:59.000Z',
+      '2027-01-09T00:00:01.000Z',
+    );
+    expect(issue).toMatchObject({ status: 409, message: GARDE_AID_EXPIREE });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+    expect(appelsApi(montage.appels(), '/rules/')).toEqual([]);
+  }, 30_000);
+
+  test('témoin : exécution le 8 janvier à 23:59:59 UTC, jour compris : le merge part', async () => {
+    const { montage, issue } = await executerA(
+      '2027-01-08T23:59:58.000Z',
+      '2027-01-08T23:59:59.000Z',
+    );
+    expect(issue).toBeNull();
+    expect(appelsMerge(montage.appels())).toHaveLength(1);
+  }, 30_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('base de la PR relue sous verrou (D77.6-z)', () => {
+  test('la PR est redirigée vers une autre branche entre les conditions et l’exécution : 409, aucun merge', async () => {
+    const montage = await preparerMontage();
+    montage.publier('success');
+    const params = await preparerMerge(montage, montage.modeVps());
+    montage.configurer({ bases: { [montage.premier.numero]: 'autre-base' } });
+
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: BASE_PR_MODIFIEE,
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+  }, 30_000);
+
+  test('garde aid : la redirection est refusée de même', async () => {
+    const montage = await preparerMontage({ regles: 'erreur' });
+    montage.publier('success');
+    const params = await preparerMerge(
+      montage,
+      montage.modeVps({ type: 'aid', jusqu_au: '2027-01-08' }),
+    );
+    montage.configurer({ bases: { [montage.premier.numero]: 'autre-base' } });
+
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: BASE_PR_MODIFIEE,
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+  }, 30_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('ruleset relu sous le verrou (D77.6-aa)', () => {
+  test('pull_request retirée pendant qu’une première tentative tient le verrou : la seconde rend 409', async () => {
+    const montage = await preparerMontage();
+    const second = montage.ajouterSujet();
+    montage.publier('success', undefined, { sujet: montage.premier });
+    montage.publier('success', undefined, { sujet: second });
+    const params = [
+      await preparerMerge(montage, montage.modeVps(), montage.premier),
+      await preparerMerge(montage, montage.modeVps(), second),
+    ];
+    // La première tentative tient le verrou, la règle disparaît, puis elle échoue sans
+    // déplacer main.
+    montage.configurer({
+      delaiMergeMs: 1500,
+      echecMerge: 'avant',
+      reglesPendantMerge: reglesTransition(0, 'pull_request'),
+    });
+
+    const issues = await Promise.allSettled(
+      params.map((parametres) => executerMergeDaemon(montage.db, parametres)),
+    );
+
+    expect(sh(montage.origin, 'rev-parse', 'refs/heads/main')).toBe(montage.base);
+    expect(appelsMerge(montage.appels())).toHaveLength(1);
+    expect(issues.map(({ status }) => status)).toEqual(['rejected', 'rejected']);
+    expect(issues.map((issue) => (issue as PromiseRejectedResult).reason)).toContainEqual(
+      expect.objectContaining({ status: 409, message: RULESET_INCOMPLET }),
+    );
   }, 60_000);
 });
