@@ -1,3 +1,5 @@
+import { preparerBundle } from './remise.js';
+import { envSshLecture, REMISE } from './ssh-lecture.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, readdir, rename, rm, statfs } from 'node:fs/promises';
@@ -23,7 +25,7 @@ import { nomInstanceDepot, nomUniteDepot } from './instance.js';
 import { JOBS, type CleJob } from './jobs.js';
 import { finJournal } from './journal.js';
 import { lireDeclaration } from './lecture-declaration.js';
-import { JOUR_MS, purger } from './purge.js';
+import { JOUR_MS, purger, purgerBundles } from './purge.js';
 import { validerResultat, type Resultat } from './resultat.js';
 import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
 import {
@@ -40,6 +42,7 @@ import { INVOCATION_RE, verdictUnite } from './verdict.js';
 interface DepotInscrit {
   readonly id: string;
   readonly url: string;
+  readonly prive?: boolean;
   readonly prefixe?: string;
 }
 
@@ -87,6 +90,7 @@ interface ConfigSuperviseur {
   maintenant?: () => number;
   depots?: readonly DepotInscrit[];
   travailDeclarations?: string;
+  remise?: string;
   maxBranchesParDepot?: number;
   alarmeAttenteMs?: number;
   /** Le calcul de la revue d'une tête (77.5.1) ; `lireRevue` sur le dépôt inscrit par défaut. */
@@ -118,9 +122,11 @@ async function outil(
   nom: 'git' | 'systemctl' | 'journalctl',
   args: string[],
   signal?: AbortSignal,
+  idPrive?: string,
 ): Promise<string> {
   const env: NodeJS.ProcessEnv = { PATH: config.chemin, LC_ALL: 'C' };
   if (nom === 'git') {
+    Object.assign(env, envSshLecture(idPrive));
     env.GIT_TERMINAL_PROMPT = '0';
     env.GIT_CONFIG_NOSYSTEM = '1';
     env.GIT_CONFIG_GLOBAL = '/dev/null';
@@ -204,6 +210,7 @@ async function executerUnite(
   delaiMinutes: number,
   config: ConfigSuperviseur,
   signal?: AbortSignal,
+  remise?: { preparer: () => Promise<void>; fichier: string },
 ): Promise<ExecutionUnite> {
   const maintenant = config.maintenant ?? Date.now;
   const debut = maintenant();
@@ -241,6 +248,11 @@ async function executerUnite(
     phase = 'lecture de l’ancienne invocation';
     const avant = (await lire('InvocationID')).InvocationID;
     if (signal?.aborted) return { conclusion: 'cancelled', raison: 'Jugement annulé' };
+    if (remise) {
+      phase = 'préparation du bundle privé';
+      await remise.preparer();
+      if (signal?.aborted) return { conclusion: 'cancelled', raison: 'Jugement annulé' };
+    }
     phase = 'démarrage de l’unité';
     const limite = maintenant() + delaiMinutes * 60_000 + (config.margeDelaiMs ?? 30 * 60_000);
     demarrageDemande = true;
@@ -289,7 +301,12 @@ async function executerUnite(
       arretEnEchec = true;
     }
   }
-  if (invocation) {
+  if (remise) {
+    await rm(remise.fichier, { force: true }).catch(() =>
+      console.warn('Suppression du bundle privé en échec'),
+    );
+  }
+  if (invocation && !remise) {
     try {
       journal = await journalInvocation(config, invocation);
     } catch {
@@ -508,7 +525,12 @@ async function revueParDefaut(
   const depot = config.depots?.find(({ id }) => id === tete.depot);
   if (!depot) return REVUE_ILLISIBLE;
   return lireRevue(
-    { depot: depot.url, chemin: config.chemin, travail: config.travailDeclarations ?? tmpdir() },
+    {
+      depot: depot.url,
+      idPrive: depot.prive ? depot.id : undefined,
+      chemin: config.chemin,
+      travail: config.travailDeclarations ?? tmpdir(),
+    },
     tete.main,
     tete.tete,
     signal,
@@ -644,13 +666,31 @@ export async function jugerTeteDepot(
       resultats.push(stocke);
       continue;
     }
+    const instance = nomInstanceDepot({ ...tete, job: job.nom });
+    const depot = config.depots?.find(({ id }) => id === tete.depot);
+    const remise = config.remise ?? REMISE;
     const execution = await executerUnite(
-      nomUniteDepot(
-        nomInstanceDepot({ depot: tete.depot, tete: tete.tete, main: tete.main, job: job.nom }),
-      ),
+      nomUniteDepot(instance),
       job.delaiMinutes,
       config,
       signal,
+      depot?.prive
+        ? {
+            fichier: join(remise, `${instance}.bundle`),
+            preparer: () =>
+              preparerBundle(
+                {
+                  depot: depot.url,
+                  idPrive: depot.id,
+                  chemin: config.chemin,
+                  travail: config.travailDeclarations ?? tmpdir(),
+                },
+                remise,
+                instance,
+                signal,
+              ),
+          }
+        : undefined,
     );
     const { bilan, invocation, journal, arretEnEchec, debut, fin } = execution;
     const resultat = await ecrireResultatDepot(config, tete, {
@@ -808,9 +848,11 @@ async function tourCommun(
         'git',
         ['ls-remote', '--', depot.url, 'refs/heads/main', `refs/heads/${prefixe}*`],
         signal,
+        depot.prive ? depot.id : undefined,
       );
       decouverte = tetesDepot(sortie, prefixe);
     } catch {
+      if (depot.prive && !signal?.aborted) console.warn('Découverte du dépôt privé en échec');
       // Panne de découverte : la voie garde ses derniers candidats connus, et n'est pas purgée
       // ce tour-ci faute de connaître ses têtes courantes.
       reprendreVoie(derniers, voie, candidats, tetes);
@@ -830,12 +872,15 @@ async function tourCommun(
         resultat = await lireDeclaration(
           {
             depot: depot.url,
+            idPrive: depot.prive ? depot.id : undefined,
             chemin: config.chemin,
             travail: config.travailDeclarations ?? tmpdir(),
           },
           signal,
         );
       } catch {
+        if (depot.prive && !signal?.aborted)
+          console.warn('Lecture de la déclaration privée en échec');
         // Panne de lecture : la voie garde ses derniers candidats connus, sans rien retenir
         // en cache, et sans purge faute d'une vue sûre de ses têtes.
         reprendreVoie(derniers, voie, candidats, tetes);
@@ -857,7 +902,8 @@ async function tourCommun(
       // n'indexer la lecture que si les deux coïncident, sinon relire au tour suivant.
       if (resultat.main === mainVu) cache.set(depot.id, lecture);
       // Un seul avertissement par SHA de main, et jamais le contenu du fichier lu.
-      if (!lecture.jobs) console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.id}`);
+      if (!lecture.jobs)
+        console.warn(`${AVERTISSEMENT_DECLARATION} ${depot.prive ? 'privé' : depot.id}`);
     }
     // La découverte de ce dépôt a abouti : sa purge peut avoir lieu, quoi qu'il arrive ailleurs.
     tetesParDepot.set(depot.id, new Set(branches.map(({ sha }) => sha)));
@@ -870,7 +916,7 @@ async function tourCommun(
     const ignorees = Math.max(0, branches.length - plafond);
     // Un seul avertissement par dépôt tant que le dépassement dure, et jamais un nom de branche.
     if (ignorees > 0 && !derniers.get(voie)?.tronquee)
-      console.warn(`${AVERTISSEMENT_PLAFOND} ${depot.id} : ${ignorees}`);
+      console.warn(`${AVERTISSEMENT_PLAFOND} ${depot.prive ? 'privé' : depot.id} : ${ignorees}`);
     const siens: Candidat[] = [];
     const siennes = new Map<string, TeteDepot>();
     for (const { branche, sha } of branches.slice(0, plafond)) {
@@ -970,6 +1016,7 @@ async function reprendre(config: ConfigSuperviseur): Promise<EtatCommun> {
 
 export async function superviser(config: ConfigSuperviseur, signal: AbortSignal): Promise<void> {
   let etat = await reprendre(config);
+  let prochainePurgeBundles = -Infinity;
   let prochainePurge = -Infinity;
   const maintenant = config.maintenant ?? Date.now;
   let jugement: { controleur: AbortController; fin: Promise<void> } | undefined;
@@ -1002,6 +1049,12 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
       );
       // Chaque voie purge à son propre rythme, selon la seule réussite de SA découverte.
       const date = maintenant();
+      if (date >= prochainePurgeBundles && config.remise) {
+        prochainePurgeBundles = date + JOUR_MS;
+        await purgerBundles(config.remise, date).catch(() =>
+          console.warn('Purge des bundles en échec'),
+        );
+      }
       if (decision.tetesAidboard && date >= prochainePurge) {
         prochainePurge = date + JOUR_MS;
         const aConserver = new Set(decision.tetesAidboard);
@@ -1039,8 +1092,13 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
       if (plusAncienne && !alarmees.has(plusAncienne.cle)) {
         alarmees.add(plusAncienne.cle);
         // Texte fixe : la voie et l'attente, jamais un contenu venu du dépôt.
+        const voie = config.depots?.some(
+          ({ id, prive }) => prive && plusAncienne.fil.startsWith(`${id}:`),
+        )
+          ? 'privée'
+          : plusAncienne.fil;
         console.warn(
-          `${AVERTISSEMENT_ATTENTE} ${plusAncienne.fil} : ` +
+          `${AVERTISSEMENT_ATTENTE} ${voie} : ` +
             `${Math.floor((date - plusAncienne.depuis) / 60_000)} min`,
         );
       }

@@ -8,6 +8,7 @@ import {
   TAILLE_MAX_DECLARATION,
   type Declaration,
 } from './declaration.js';
+import { envSshLecture } from './ssh-lecture.js';
 import { SHA_RE } from './instance.js';
 
 const executer = promisify(execFile);
@@ -16,6 +17,7 @@ const REF_MAIN = 'refs/aid-ci/main';
 
 export interface ConfigLectureDeclaration {
   readonly depot: string;
+  readonly idPrive?: string;
   readonly chemin: string;
   readonly travail: string;
 }
@@ -30,7 +32,7 @@ export type ResultatLecture =
   | { readonly etat: 'absente'; readonly main: string }
   | { readonly etat: 'invalide'; readonly main: string; readonly raison: string };
 
-async function git(
+export async function git(
   bare: string,
   config: ConfigLectureDeclaration,
   args: string[],
@@ -39,6 +41,7 @@ async function git(
   const { stdout } = await executer('git', args, {
     cwd: bare,
     env: {
+      ...envSshLecture(config.idPrive),
       PATH: config.chemin,
       LC_ALL: 'C',
       GIT_TERMINAL_PROMPT: '0',
@@ -47,6 +50,9 @@ async function git(
     },
     signal,
     timeout: 30_000,
+  }).catch((erreur: unknown) => {
+    if (config.idPrive) throw new Error('Lecture Git privée en échec');
+    throw erreur;
   });
   return stdout;
 }

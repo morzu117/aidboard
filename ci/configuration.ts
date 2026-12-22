@@ -12,6 +12,17 @@ function adresse(valeur: unknown): URL {
   return url;
 }
 
+function adressePrivee(valeur: unknown): URL {
+  // Valider la chaîne brute avant toute normalisation de chemin par URL.
+  if (
+    typeof valeur !== 'string' ||
+    !/^ssh:\/\/git@github\.com\/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9_.-]+\.git$/.test(valeur)
+  ) {
+    throw new Error();
+  }
+  return new URL(valeur);
+}
+
 function identifiant(valeur: unknown): number {
   if (typeof valeur !== 'number' || !Number.isSafeInteger(valeur) || valeur <= 0) throw new Error();
   return valeur;
@@ -38,7 +49,7 @@ const ID_DEPOT_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const PREFIXE_DEPOT_RE = /^[a-z0-9]+([._-][a-z0-9]+)*\/$/;
 const LONGUEUR_MAX_ID_DEPOT = 32;
 const MAX_DEPOTS = 20;
-const CHAMPS_DEPOT = ['id', 'url', 'prefixe', 'merge'];
+const CHAMPS_DEPOT = ['id', 'url', 'prefixe', 'merge', 'prive'];
 /** D77.5-a : `blanc` par défaut, le VPS juge et publie sans geste de l'App ; `actif` sinon. */
 const MODES_MERGE = ['blanc', 'actif'] as const;
 
@@ -56,7 +67,9 @@ function depots(valeur: unknown, nomDepotPrincipal: string) {
     }
     if (ids.has(id)) throw new Error();
     ids.add(id);
-    const urlDepot = adresse(url);
+    const { prive = false } = entree as Record<string, unknown>;
+    if (typeof prive !== 'boolean') throw new Error();
+    const urlDepot = prive ? adressePrivee(url) : adresse(url);
     const nomDepot = nomDepotDe(urlDepot);
     if (noms.has(nomDepot)) throw new Error();
     noms.add(nomDepot);
@@ -70,7 +83,7 @@ function depots(valeur: unknown, nomDepotPrincipal: string) {
     const { merge } = entree as Record<string, unknown>;
     const modeMerge = merge === undefined ? 'blanc' : MODES_MERGE.find((mode) => mode === merge);
     if (!modeMerge) throw new Error();
-    return { id, url: urlDepot.href, nomDepot, prefixe: prefixeDepot, merge: modeMerge };
+    return { id, url: urlDepot.href, nomDepot, prefixe: prefixeDepot, merge: modeMerge, prive };
   });
 }
 

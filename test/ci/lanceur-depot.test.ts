@@ -1,3 +1,6 @@
+import { preparerBundle } from '../../ci/remise.js';
+import { stat } from 'node:fs/promises';
+import { observerGit } from './transport-git.js';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -57,6 +60,7 @@ interface ConfigDepot {
   chemin: string;
   seuilDisque: number;
   placeLibre: (dossier: string) => number;
+  remise?: string;
   depots: readonly { id: string; url: string }[];
   // 77.4.5 (D77.4-ag) : injections de la garde du processus pause.
   repertoireExecution?: string;
@@ -181,6 +185,16 @@ const { join } = require('node:path');
 const { racine } = ${parametres};
 const argv = process.argv.slice(2);
 const dossier = process.cwd();
+if (argv[0] === 'run' && fs.existsSync(join(racine, 'inspection'))) {
+  const travail = join(racine, 'travail');
+  const cle = fs.readFileSync(join(racine, 'inspection'), 'utf8');
+  const fichiers = fs.readdirSync(travail, { recursive: true })
+    .map(nom => join(travail, nom)).filter(nom => fs.statSync(nom).isFile());
+  const fuite = fichiers.some(nom => fs.readFileSync(nom).includes(cle));
+  fs.writeFileSync(join(racine, 'inspection.json'), JSON.stringify({
+    fuite, copie: fichiers.some(nom => nom.endsWith('/.git/config')), ssh: process.env.GIT_SSH_COMMAND
+  }));
+}
 fs.appendFileSync(join(racine, 'appels.jsonl'), JSON.stringify({ argv, dossier }) + '\\n');
 const scenario = JSON.parse(fs.readFileSync(join(racine, 'scenario.json'), 'utf8') || '{}');
 
@@ -343,6 +357,76 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
       job: jobNom,
     });
   }
+
+  it.each([true, false])(
+    'isole le transport du clone de la copie et de Podman (prive=%s)',
+    async (prive) => {
+      const cle = `/var/lib/aid-ci-statut/lecture/${depotId}`;
+      const verifier = await observerGit(join(racine, 'outils'), depotSource.chemin);
+      await writeFile(join(racine, 'inspection'), cle);
+      const url = prive ? 'ssh://git@github.com/exemple/confidentiel.git' : depotSource.chemin;
+      const depots = [{ id: depotId, url, prive }];
+      const remise = join(racine, 'remise');
+      const bundle = join(remise, instanceHeureuse() + '.bundle');
+      if (prive) {
+        const statut = join(racine, 'statut');
+        await mkdir(statut);
+        await mkdir(remise);
+        await observerGit(statut, depotSource.chemin);
+        const lecture = { chemin: statut, travail: statut, depot: url, idPrive: depotId };
+        const horsMain = instanceHeureuse().replace(
+          depotSource.shaMainInitial,
+          depotSource.shaTete,
+        );
+        await expect(preparerBundle(lecture, remise, horsMain)).rejects.toThrow(
+          'Lecture Git privée en échec',
+        );
+        expect(await readdir(remise)).toEqual([]);
+        await preparerBundle(lecture, remise, instanceHeureuse());
+        expect((await stat(bundle)).mode & 0o777).toBe(0o640);
+        const refs = execFileSync('git', ['bundle', 'list-heads', bundle], { encoding: 'utf8' });
+        expect(refs.trim().split('\n').sort()).toEqual(
+          [
+            depotSource.shaMainInitial + ' refs/heads/main',
+            depotSource.shaTete + ' refs/heads/tete',
+          ].sort(),
+        );
+      }
+      const journal = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        expect(await lancer(instanceHeureuse(), { ...config, depots, remise })).toBe(0);
+        await verifier(cle, false, ['clone']);
+        const lancement = (await historique()).find(({ argv }) => argv[0] === 'run');
+        expect(lancement?.argv.includes('--log-driver=none')).toBe(prive);
+        expect(JSON.parse(await readFile(join(racine, 'inspection.json'), 'utf8'))).toEqual({
+          fuite: false,
+          copie: true,
+        });
+        expect(JSON.stringify(await historique())).not.toContain(cle);
+        if (prive) {
+          const autre = instanceHeureuse().replace(depotSource.shaTete, depotSource.shaMainInitial);
+          await writeFile(join(remise, autre + '.bundle'), await readFile(bundle));
+          expect(await lancer(autre, { ...config, depots, remise })).toBe(CODE_PANNE_HOTE);
+          await writeFile(bundle, 'exemple/confidentiel');
+          expect(await lancer(instanceHeureuse(), { ...config, depots, remise })).toBe(
+            CODE_PANNE_HOTE,
+          );
+          await rm(bundle);
+          expect(await lancer(instanceHeureuse(), { ...config, depots, remise })).toBe(
+            CODE_PANNE_HOTE,
+          );
+          expect(
+            journal.mock.calls.filter(([texte]) => texte === 'Panne de l’hôte pendant clone'),
+          ).toHaveLength(3);
+          expect(JSON.stringify(journal.mock.calls)).not.toContain('exemple/confidentiel');
+        }
+        expect(JSON.stringify(journal.mock.calls)).not.toContain(cle);
+      } finally {
+        journal.mockRestore();
+      }
+    },
+    delaiTest,
+  );
 
   it(
     'refuse une instance dont l’id de dépôt n’est pas inscrit dans config.depots, sans clone ni podman, et réussit pour un id inscrit',

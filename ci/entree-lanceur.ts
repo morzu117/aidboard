@@ -32,7 +32,7 @@ async function principal(): Promise<number> {
       chemin: CHEMIN_OUTILS,
       domicile: userInfo().homedir,
       repertoireExecution: `/run/user/${uid}`,
-      depots: config.depots.map(({ id, url }) => ({ id, url })),
+      depots: config.depots.map(({ id, url, prive }) => ({ id, url, prive })),
     });
   } catch {
     console.error('Échec du lanceur de CI');

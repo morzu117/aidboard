@@ -1,6 +1,7 @@
 import { CHEMIN_OUTILS, lireConfiguration } from './configuration.js';
 import { publieur } from './publieur.js';
 import { publieurDepots } from './publieur-depots.js';
+import { REMISE } from './ssh-lecture.js';
 import { superviser } from './superviseur.js';
 
 async function principal(): Promise<void> {
@@ -23,9 +24,10 @@ async function principal(): Promise<void> {
         {
           depot,
           travail,
+          remise: REMISE,
           resultats,
           chemin: CHEMIN_OUTILS,
-          depots: config.depots.map(({ id, url, prefixe }) => ({ id, url, prefixe })),
+          depots: config.depots.map(({ id, url, prefixe, prive }) => ({ id, url, prefixe, prive })),
         },
         controleur.signal,
       ),
@@ -42,7 +44,7 @@ async function principal(): Promise<void> {
                 cle,
                 installationId,
                 resultats,
-                depots: config.depots.map(({ id, nomDepot: nom }) => ({ id, nomDepot: nom })),
+                depots: config.depots.map(({ id, nomDepot, prive }) => ({ id, nomDepot, prive })),
               },
               controleur.signal,
             ),

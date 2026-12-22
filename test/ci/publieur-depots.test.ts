@@ -14,6 +14,7 @@ import { MASK } from '../../src/daemon/secrets.js';
 interface DepotInscrit {
   id: string;
   nomDepot: string;
+  prive?: boolean;
 }
 
 interface Config {
@@ -369,6 +370,26 @@ afterEach(async () => {
 }, delaiTest);
 
 describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, () => {
+  it.each([true, false])(
+    'isole le verdict privé et les erreurs de route (panne=%s)',
+    async (panne) => {
+      const nom = 'exemple/confidentiel';
+      config.depots[0] = { id: idA, nomDepot: nom, prive: true };
+      const journal = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await publierTeteValide({ journal: nom });
+      await publierTeteValide({ id: idB });
+      if (panne) pannesBlob.set(nom, { delai: 0, statut: 500 });
+      expect(await api.publierDepots(config)).toBe(panne ? 1 : 2);
+      const publicB = requetes.filter(({ chemin }) =>
+        chemin?.startsWith('/repos/' + nomDepotB + '/'),
+      );
+      expect(publicB).toHaveLength(4);
+      expect(JSON.stringify(publicB)).not.toContain(nom);
+      expect(JSON.stringify(journal.mock.calls)).not.toContain(nom);
+      if (panne) expect(journal).toHaveBeenCalled();
+    },
+  );
+
   it('crée la ref par blob, tree, commit sans parent, puis POST /git/refs', async () => {
     await publierTeteValide();
 
