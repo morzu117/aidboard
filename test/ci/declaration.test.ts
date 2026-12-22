@@ -71,6 +71,7 @@ describe('exports', () => {
       'node20',
       'node22',
       'node24',
+      'node22-uv-playwright',
       'python3.10',
       'python3.11',
       'python3.12',

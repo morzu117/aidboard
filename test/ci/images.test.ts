@@ -24,6 +24,7 @@ describe('IMAGES', () => {
     ['node20', 'Containerfile.node', 'NODE_VERSION=20'],
     ['node22', 'Containerfile.node', 'NODE_VERSION=22'],
     ['node24', 'Containerfile.node', 'NODE_VERSION=24'],
+    ['node22-uv-playwright', 'Containerfile.e2e', 'NODE_VERSION=22'],
     ['python3.10', 'Containerfile.python', 'PYTHON_VERSION=3.10'],
     ['python3.11', 'Containerfile.python', 'PYTHON_VERSION=3.11'],
     ['python3.12', 'Containerfile.python', 'PYTHON_VERSION=3.12'],
@@ -102,5 +103,32 @@ describe('ci/Containerfile.python', () => {
   it('fixe UV_PYTHON_DOWNLOADS=never', async () => {
     const contenu = await readFile(cheminPython, 'utf8');
     expect(contenu).toMatch(/UV_PYTHON_DOWNLOADS=never/);
+  }, 1000);
+});
+
+describe('ci/Containerfile.e2e', () => {
+  it('aligne uv et Playwright sur les recettes Python et aidboard', async () => {
+    const contenu = await readFile(new URL('../../ci/Containerfile.e2e', import.meta.url), 'utf8');
+    const python = await readFile(cheminPython, 'utf8');
+    const aidboard = await readFile(new URL('../../ci/Containerfile', import.meta.url), 'utf8');
+    const uv = /\buv==[0-9.]+\b/;
+    const playwright = /^ARG PLAYWRIGHT_VERSION=[0-9.]+$/m;
+    expect(python).toMatch(uv);
+    expect(aidboard).toMatch(playwright);
+    expect(contenu.match(uv)?.[0]).toBe(python.match(uv)?.[0]);
+    expect(contenu.match(playwright)?.[0]).toBe(aidboard.match(playwright)?.[0]);
+  }, 1000);
+
+  it('préinstalle Python 3.12, Chromium et WebKit pour les jobs sans root', async () => {
+    const contenu = await readFile(new URL('../../ci/Containerfile.e2e', import.meta.url), 'utf8');
+    expect(contenu).toContain('ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python');
+    expect(contenu).toContain('uv python install 3.12');
+    expect(contenu).toContain('ENV UV_PYTHON_DOWNLOADS=never');
+    expect(contenu).toContain('ENV UV_PYTHON=3.12');
+    expect(contenu).toContain('ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright');
+    expect(contenu).toContain(
+      'playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium webkit',
+    );
+    expect(contenu).toContain('chown -R 1000:1000 /ms-playwright');
   }, 1000);
 });

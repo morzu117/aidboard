@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 
 const racine = resolve(import.meta.dirname, '../..');
+const recettes = ['Containerfile.node', 'Containerfile.python', 'Containerfile.e2e'];
 const ressources = ['seccomp.json', 'Containerfile', 'Containerfile.labo', 'docker-imbrique'];
 const sorties = ['lanceur.mjs', 'statut.mjs'];
 let chantier: string;
@@ -64,7 +65,7 @@ it('ignore dist-ci même si un fichier y est déjà suivi', () => {
 
 it('exclut une vraie entrée dist-ci de npm pack --dry-run', async () => {
   await mkdir(join(chantier, 'dist-ci'), { recursive: true });
-  for (const fichier of [...sorties, ...ressources]) {
+  for (const fichier of [...sorties, ...ressources, ...recettes]) {
     await writeFile(join(chantier, 'dist-ci', fichier), '');
   }
   try {
@@ -77,14 +78,12 @@ it('exclut une vraie entrée dist-ci de npm pack --dry-run', async () => {
   }
 });
 
-it('intègre Containerfile.node et Containerfile.python au paquet construit (D77.4-i)', async () => {
+it('intègre les recettes des images déclarables au paquet construit (D77.4-i)', async () => {
   const build = npm(['run', 'build:ci'], chantier);
   expect(build.status, build.stderr || 'npm run build:ci doit produire le paquet').toBe(0);
   const dist = join(chantier, 'dist-ci');
-  expect(await readdir(dist)).toEqual(
-    expect.arrayContaining(['Containerfile.node', 'Containerfile.python']),
-  );
-  for (const ressource of ['Containerfile.node', 'Containerfile.python']) {
+  expect(await readdir(dist)).toEqual(expect.arrayContaining(recettes));
+  for (const ressource of recettes) {
     expect(await readFile(join(dist, ressource))).toEqual(
       await readFile(join(racine, 'ci', ressource)),
     );
