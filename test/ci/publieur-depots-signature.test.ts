@@ -1,0 +1,1175 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { inspect } from 'node:util';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/*
+ * Acceptation du 77.5.2 : signature SSH du commit de verdict par une clé du VPS (D77.5-d,
+ * D77.5-ae à ai, mesure 2 du §6, B1 et N1 à N5 du §14 du brief 77.5).
+ *
+ * Faux serveur GitHub : il calcule les vrais SHA git des objets qu'il reçoit. Le commit est
+ * reconstruit à partir du JSON reçu, COMME GitHub selon la mesure 2 : en-tête
+ * `"gpgsig " + signature.replace(/\n/g, "\n ")`, sans retrait final, puis la ligne vide et le
+ * message stocké tel quel. Le SHA rendu est celui de cet objet.
+ *
+ * Choix du testeur, fixés ici :
+ * - Auteur et committer constants : `aid-ci <aid-ci@aid-ci.invalid>`, datés de `juge_le` tronqué
+ *   à la seconde (ISO 8601 `Z` sans fraction dans l'API, `<epoch> +0000` dans l'objet).
+ * - Message fixe : `aid-ci <conclusion> <tête>`, sans saut de ligne final (le même texte
+ *   qu'aujourd'hui), stocké tel quel.
+ * - Trace `.verdict-publie` : `{ empreinte, juge_le, publie, cle_signature }`, où
+ *   `cle_signature` vaut `"SHA256:<base64 sans remplissage>"` (l'empreinte OpenSSH de la clé
+ *   publique rendue par `ssh-keygen -y`) ou `null` si le verdict n'est pas signé. La mémoire
+ *   du processus garde le même champ.
+ * - Injections de `ConfigPublieurDepots` : `signature?: string` (chemin de la clé, absent = non
+ *   signé), `chemin?: string` (le PATH exact donné à `ssh-keygen`, `CHEMIN_OUTILS` par défaut)
+ *   et `delaiSignatureMs?: number` (délai borné de chaque appel à `ssh-keygen`). L'exécutable
+ *   est cherché par son nom, `ssh-keygen`, dans ce PATH : les tests y posent un enveloppeur qui
+ *   journalise ses arguments et son environnement, puis délègue au vrai `ssh-keygen`.
+ * - Textes fixes, écrits par `console.warn` ou `console.error`, chacun contenu dans une ligne du
+ *   journal (un préfixe est admis), jamais avec un SHA ni un texte rendus par GitHub :
+ *   - clé refusée (une fois par passage, rien n'est publié pour aucun dépôt) :
+ *     `Clé de signature des verdicts refusée : aucun verdict publié` ;
+ *   - échec de `ssh-keygen -Y sign` : `Signature du verdict impossible pour le dépôt inscrit
+ *     <id>` ;
+ *   - SHA rendu différent du SHA local (blob, arbre ou commit) : `Objet de verdict divergent
+ *     pour le dépôt inscrit <id>`.
+ * - La clé est refusée si elle est lisible par le groupe ou les autres, si c'est un lien
+ *   symbolique, si `ssh-keygen -y -P '' -f <clé>` échoue ou ne rend pas une ligne
+ *   `ssh-ed25519 …`. Refusée, elle n'entraîne AUCUNE requête vers GitHub (pas même le jeton)
+ *   ni aucune trace.
+ * - Un blob ou un arbre divergent arrête la publication avant l'objet suivant.
+ * - Le délai de `ssh-keygen` vaut pour la validation comme pour la signature ; les tests le
+ *   fixent à 5 s (1,5 s dans le cas du `ssh-keygen` qui ne rend pas la main).
+ * - Le propriétaire de la clé (`aid-ci-statut`) n'est pas testé : un test non root ne peut pas
+ *   créer un fichier d'un autre propriétaire. Le mode 0400 de production est accepté.
+ */
+
+interface DepotInscrit {
+  id: string;
+  nomDepot: string;
+}
+
+interface Config {
+  api: string;
+  appId: number;
+  installationId: number;
+  cle: string;
+  resultats: string;
+  depots: DepotInscrit[];
+  maintenant?: () => number;
+  signature?: string;
+  chemin?: string;
+  delaiSignatureMs?: number;
+}
+
+interface PublieurDepots {
+  publierDepots(config: Config, signal?: AbortSignal): Promise<number>;
+}
+
+interface Requete {
+  methode: string;
+  chemin: string;
+  brut: string;
+  corps: Record<string, unknown>;
+  statut: number;
+  reponse: Record<string, unknown>;
+}
+
+interface Identite {
+  name?: unknown;
+  email?: unknown;
+  date?: unknown;
+}
+
+const idA = 'depot-a';
+const idB = 'depot-b';
+const nomDepotA = 'exemple/depot-a';
+const nomDepotB = 'exemple/depot-b';
+const teteA = 'a'.repeat(40);
+const teteB = '9'.repeat(40);
+const mainA = 'b'.repeat(40);
+const empreinteA = 'c'.repeat(40);
+const jobNom = 'gate-24';
+const debut = Date.UTC(2026, 11, 7, 12);
+const heure = 3_600_000;
+const delaiTest = 30_000;
+const routeJeton = '/app/installations/23/access_tokens';
+const publieurModule = '../../ci/publieur-depots.js';
+
+const NOM_AUTEUR = 'aid-ci';
+const EMAIL_AUTEUR = 'aid-ci@aid-ci.invalid';
+const REFUS_CLE = 'Clé de signature des verdicts refusée : aucun verdict publié';
+const ECHEC_SIGNATURE = 'Signature du verdict impossible pour le dépôt inscrit';
+const DIVERGENCE = 'Objet de verdict divergent pour le dépôt inscrit';
+const ARMURE_RE =
+  /^-----BEGIN SSH SIGNATURE-----\n[A-Za-z0-9+/=\n]+\n-----END SSH SIGNATURE-----\n$/;
+
+const iso = (ms: number) => new Date(ms).toISOString();
+/** `juge_le` tronqué à la seconde, au format de l'API (N1). */
+const isoSeconde = (ms: number) =>
+  new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z');
+
+let api: PublieurDepots;
+let sshKeygenReel: string;
+let pem: string;
+let racine: string;
+let serveur: Server | undefined;
+let config: Config;
+let maintenant: number;
+let requetes: Requete[];
+let objets: Map<string, { type: string; octets: Buffer }>;
+let refs: Map<string, string>;
+let divergence: null | 'blob' | 'arbre' | 'commit';
+let refus401Commits: number;
+let avertissements: string[];
+let outils: string;
+let journalArguments: string;
+let journalEnvironnement: string;
+let fichierMode: string;
+let cleSignature: string;
+
+function sha1Objet(type: string, octets: Buffer): string {
+  return createHash('sha1')
+    .update(Buffer.concat([Buffer.from(`${type} ${octets.length}\0`), octets]))
+    .digest('hex');
+}
+
+function shaBlob(contenu: string): string {
+  return sha1Objet('blob', Buffer.from(contenu, 'utf8'));
+}
+
+function octetsArbre(mode: string, nom: string, sha: string): Buffer {
+  return Buffer.concat([Buffer.from(`${mode} ${nom}\0`), Buffer.from(sha, 'hex')]);
+}
+
+function shaArbre(blob: string): string {
+  return sha1Objet('tree', octetsArbre('100644', 'verdict.json', blob));
+}
+
+function ligneIdentite(identite: Identite): string {
+  const secondes = Date.parse(String(identite.date)) / 1000;
+  if (!Number.isSafeInteger(secondes)) throw new Error('date invalide');
+  return `${String(identite.name)} <${String(identite.email)}> ${secondes} +0000`;
+}
+
+/** Reconstruit l'objet commit comme GitHub (mesure 2 du §6). */
+function reconstruireCommit(corps: Record<string, unknown>, diverger: boolean): Buffer {
+  const parents = Array.isArray(corps.parents) ? (corps.parents as string[]) : [];
+  const auteur = (corps.author ?? {
+    name: 'aid-ci-app[bot]',
+    email: 'app@example.invalid',
+    date: isoSeconde(Date.now()),
+  }) as Identite;
+  const committer = (corps.committer ?? auteur) as Identite;
+  let texte = `tree ${String(corps.tree)}\n`;
+  for (const parent of parents) texte += `parent ${parent}\n`;
+  texte += `author ${ligneIdentite(auteur)}\ncommitter ${ligneIdentite(committer)}\n`;
+  if (typeof corps.signature === 'string') {
+    const signature = diverger ? corps.signature.replace(/\n$/, '') : corps.signature;
+    texte += `gpgsig ${signature.replace(/\n/g, '\n ')}\n`;
+  }
+  texte += `\n${String(corps.message)}`;
+  return Buffer.from(texte, 'utf8');
+}
+
+function enregistrer(type: string, octets: Buffer): string {
+  const sha = sha1Objet(type, octets);
+  objets.set(sha, { type, octets });
+  return sha;
+}
+
+async function ouvrirServeur(): Promise<string> {
+  const instance = createServer((req, res) => {
+    const traiter = async () => {
+      let brut = '';
+      for await (const morceau of req) brut += String(morceau);
+      const corps = (brut ? JSON.parse(brut) : {}) as Record<string, unknown>;
+      const url = req.url ?? '';
+      let statut = 404;
+      let reponse: Record<string, unknown> = {};
+      let correspondance: RegExpMatchArray | null;
+
+      if (req.method === 'POST' && url === routeJeton) {
+        statut = 201;
+        reponse = {
+          token: `ghs_${randomBytes(20).toString('hex')}`,
+          expires_at: iso(maintenant + heure),
+        };
+      } else if (req.method === 'POST' && /^\/repos\/[^/]+\/[^/]+\/git\/blobs$/.test(url)) {
+        if (typeof corps.content !== 'string' || corps.encoding !== 'utf-8') {
+          statut = 422;
+        } else {
+          const octets = Buffer.from(corps.content, 'utf8');
+          statut = 201;
+          reponse = {
+            sha: enregistrer(
+              'blob',
+              divergence === 'blob' ? Buffer.concat([octets, Buffer.from('\n')]) : octets,
+            ),
+          };
+        }
+      } else if (req.method === 'POST' && /^\/repos\/[^/]+\/[^/]+\/git\/trees$/.test(url)) {
+        const entrees = corps.tree as { path?: unknown; mode?: unknown; sha?: unknown }[];
+        const entree = Array.isArray(entrees) && entrees.length === 1 ? entrees[0] : undefined;
+        if (
+          !entree ||
+          typeof entree.sha !== 'string' ||
+          !objets.has(entree.sha) ||
+          typeof entree.path !== 'string' ||
+          typeof entree.mode !== 'string'
+        ) {
+          statut = 422;
+        } else {
+          statut = 201;
+          const mode = divergence === 'arbre' ? '100755' : entree.mode;
+          reponse = { sha: enregistrer('tree', octetsArbre(mode, entree.path, entree.sha)) };
+        }
+      } else if (req.method === 'POST' && /^\/repos\/[^/]+\/[^/]+\/git\/commits$/.test(url)) {
+        if (refus401Commits > 0) {
+          refus401Commits--;
+          statut = 401;
+          reponse = { message: 'Bad credentials' };
+        } else if (typeof corps.tree !== 'string' || !objets.has(corps.tree)) {
+          statut = 422;
+        } else {
+          try {
+            statut = 201;
+            reponse = {
+              sha: enregistrer('commit', reconstruireCommit(corps, divergence === 'commit')),
+            };
+          } catch {
+            statut = 422;
+            reponse = {};
+          }
+        }
+      } else if (
+        req.method === 'POST' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs$/))
+      ) {
+        const cle = `${correspondance[1]!}#${String(corps.ref)}`;
+        const sha = String(corps.sha);
+        if (objets.get(sha)?.type !== 'commit') {
+          statut = 422;
+          reponse = { message: 'Object does not exist' };
+        } else if (refs.has(cle)) {
+          statut = 422;
+          reponse = { message: 'Reference already exists' };
+        } else {
+          refs.set(cle, sha);
+          statut = 201;
+          reponse = { ref: corps.ref, object: { sha } };
+        }
+      } else if (
+        req.method === 'PATCH' &&
+        (correspondance = url.match(/^\/repos\/([^/]+\/[^/]+)\/git\/refs\/(aid-ci\/[0-9a-f]{40})$/))
+      ) {
+        const sha = String(corps.sha);
+        if (objets.get(sha)?.type !== 'commit') {
+          statut = 422;
+        } else {
+          refs.set(`${correspondance[1]!}#refs/${correspondance[2]!}`, sha);
+          statut = 200;
+          reponse = { ref: `refs/${correspondance[2]!}`, object: { sha } };
+        }
+      }
+
+      requetes.push({ methode: req.method ?? '', chemin: url, brut, corps, statut, reponse });
+      res.statusCode = statut;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(reponse));
+    };
+    void traiter().catch(() => {
+      res.statusCode = 400;
+      res.end('{}');
+    });
+  });
+  serveur = instance;
+  await new Promise<void>((resolve, reject) => {
+    instance.once('error', reject);
+    instance.listen(0, '127.0.0.1', resolve);
+  });
+  const adresse = instance.address();
+  if (!adresse || typeof adresse === 'string') throw new Error('Adresse de test absente');
+  return `http://127.0.0.1:${adresse.port}`;
+}
+
+async function fermerServeur() {
+  const instance = serveur;
+  serveur = undefined;
+  if (!instance?.listening) return;
+  await new Promise<void>((resolve, reject) => {
+    instance.close((erreur) => (erreur ? reject(erreur) : resolve()));
+    instance.closeAllConnections();
+  });
+}
+
+function dossierTete(id: string, tete: string): string {
+  return join(config.resultats, 'depots', id, tete);
+}
+
+function cheminTrace(id: string, tete: string): string {
+  return join(dossierTete(id, tete), '.verdict-publie');
+}
+
+/** Un bilan vert, son résultat de job et sa revue vide (77.5.1), sans quoi rien ne se publie. */
+async function publierTeteValide(
+  options: { id?: string; tete?: string; empreinte?: string; finJob?: number } = {},
+) {
+  const { id = idA, tete = teteA, empreinte = empreinteA, finJob = debut + 1_000 } = options;
+  const dossier = join(dossierTete(id, tete), empreinte);
+  await mkdir(dossier, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(dossier, 'bilan.json'),
+    JSON.stringify({
+      schema: 'aid-ci-bilan-depot/1',
+      depot: id,
+      tete,
+      main: mainA,
+      empreinte,
+      jobs: [jobNom],
+      conclusion: 'success',
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(
+    join(dossier, '_revue.json'),
+    JSON.stringify({
+      schema: 'aid-ci-revue-depot/1',
+      depot: id,
+      tete,
+      main: mainA,
+      empreinte,
+      chemins: [],
+      trop_large: false,
+      illisible: false,
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(
+    join(dossier, `${jobNom}.json`),
+    JSON.stringify({
+      schema: 'aid-ci-resultat-depot/1',
+      depot: id,
+      tete,
+      main: mainA,
+      empreinte,
+      job: jobNom,
+      conclusion: 'success',
+      raison: 'Sortie 0',
+      debut: iso(debut),
+      fin: iso(finJob),
+      invocation: 'd'.repeat(32),
+      journal: 'journal ok',
+    }),
+    { mode: 0o600 },
+  );
+}
+
+/** Une clé générée par le vrai ssh-keygen ; ssh-keygen écrit aussi `<chemin>.pub`. */
+function genererCle(chemin: string, type = 'ed25519', phrase = ''): void {
+  execFileSync(
+    sshKeygenReel,
+    [
+      '-q',
+      '-t',
+      type,
+      ...(type === 'rsa' ? ['-b', '2048'] : []),
+      '-N',
+      phrase,
+      '-C',
+      'aid-ci-verdict',
+      '-f',
+      chemin,
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+}
+
+function clePublique(chemin: string): string {
+  return readFileSync(`${chemin}.pub`, 'utf8').trim();
+}
+
+/** L'empreinte OpenSSH de la clé publique : `SHA256:` puis base64 sans remplissage. */
+function empreinteCle(chemin: string): string {
+  const blob = clePublique(chemin).split(' ')[1]!;
+  const condensat = createHash('sha256').update(Buffer.from(blob, 'base64')).digest('base64');
+  return `SHA256:${condensat.replace(/=+$/, '')}`;
+}
+
+/** Remplace la clé configurée par une autre, au même chemin (rotation). */
+async function remplacerCle(source: string): Promise<void> {
+  await rm(cleSignature, { force: true });
+  await copyFile(source, cleSignature);
+  await chmod(cleSignature, 0o600);
+  await copyFile(`${source}.pub`, `${cleSignature}.pub`);
+}
+
+function modeSignature(mode: string): Promise<void> {
+  return writeFile(fichierMode, mode);
+}
+
+/** L'enveloppeur `ssh-keygen` du PATH de test : journal des arguments et de l'environnement. */
+async function installerOutils(): Promise<void> {
+  outils = join(racine, 'outils');
+  journalArguments = join(racine, 'ssh-keygen.arguments');
+  journalEnvironnement = join(racine, 'ssh-keygen.environnement');
+  fichierMode = join(racine, 'ssh-keygen.mode');
+  await mkdir(outils);
+  const script = `#!/bin/bash
+(IFS=$'\\x1f'; printf '%s\\n' "$*") >>'${journalArguments}'
+{ export -p; printf -- '--fin--\\n'; } >>'${journalEnvironnement}'
+mode=reel
+if [[ -f '${fichierMode}' ]]; then mode=$(<'${fichierMode}'); fi
+if [[ " $* " == *' -Y '* ]]; then
+    case $mode in
+        echec) exit 1 ;;
+        code1) '${sshKeygenReel}' "$@"; exit 1 ;;
+        sans-armure) printf 'pas une signature\\n'; exit 0 ;;
+        sans-saut-final) sortie=$('${sshKeygenReel}' "$@") || exit $?; printf '%s' "$sortie"; exit 0 ;;
+        bavard) printf 'Signing data on standard input\\nAvertissement sans effet\\n' >&2 ;;
+        lent) exec /bin/sleep 30 ;;
+    esac
+fi
+exec '${sshKeygenReel}' "$@"
+`;
+  await writeFile(join(outils, 'ssh-keygen'), script, { mode: 0o755 });
+}
+
+function appels(): string[][] {
+  let texte = '';
+  try {
+    texte = readFileSync(journalArguments, 'utf8');
+  } catch {
+    return [];
+  }
+  return texte
+    .split('\n')
+    .filter(Boolean)
+    .map((ligne) => ligne.split('\x1f'));
+}
+
+const appelsSignature = () => appels().filter((args) => args.includes('-Y'));
+const appelsValidation = () => appels().filter((args) => args.includes('-y'));
+
+function environnements(): Map<string, string | null>[] {
+  let texte = '';
+  try {
+    texte = readFileSync(journalEnvironnement, 'utf8');
+  } catch {
+    return [];
+  }
+  return texte
+    .split('--fin--\n')
+    .filter((bloc) => bloc.trim())
+    .map((bloc) => {
+      const variables = new Map<string, string | null>();
+      for (const ligne of bloc.split('\n')) {
+        const lu = ligne.match(/^declare -x ([A-Za-z_][A-Za-z0-9_]*)(?:="(.*)")?$/);
+        if (lu) variables.set(lu[1]!, lu[2] ?? null);
+      }
+      return variables;
+    });
+}
+
+const parChemin = (suffixe: string) => (requete: Requete) =>
+  requete.chemin.startsWith('/repos/') && requete.chemin.endsWith(suffixe);
+const commits = () => requetes.filter((r) => r.methode === 'POST' && parChemin('/git/commits')(r));
+const ecrituresRef = () =>
+  requetes.filter(
+    (r) =>
+      (r.methode === 'POST' && parChemin('/git/refs')(r)) ||
+      (r.methode === 'PATCH' && r.chemin.includes('/git/refs/')),
+  );
+const refPubliee = (nomDepot: string, tete: string) => refs.get(`${nomDepot}#refs/aid-ci/${tete}`);
+
+async function lireTrace(id: string, tete: string): Promise<Record<string, unknown>> {
+  return JSON.parse(await readFile(cheminTrace(id, tete), 'utf8')) as Record<string, unknown>;
+}
+
+/** Une copie sans les champs nommés. */
+function sans<T extends object>(objet: T, ...champs: string[]): T {
+  const copie: Record<string, unknown> = { ...objet };
+  for (const champ of champs) delete copie[champ];
+  return copie as T;
+}
+
+async function existe(chemin: string): Promise<boolean> {
+  return stat(chemin).then(
+    () => true,
+    () => false,
+  );
+}
+
+/**
+ * Preuve par git (D77.5-ai) : les objets reçus par le faux GitHub sont écrits dans un dépôt
+ * temporaire, puis le commit est vérifié par `git verify-commit`, sans configuration système
+ * ni globale, avec un HOME vide.
+ */
+async function prouverParGit(commit: string, cleAdmise: string) {
+  const depot = await mkdtemp(join(racine, 'preuve-'));
+  const domicile = await mkdtemp(join(racine, 'domicile-'));
+  const env = {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    HOME: domicile,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  };
+  const git = (args: string[], input?: Buffer) =>
+    spawnSync('git', ['-C', depot, ...args], { env, input, encoding: 'buffer' });
+  expect(git(['init', '-q']).status).toBe(0);
+  for (const [sha, { type, octets }] of objets) {
+    const ecrit = git(['hash-object', '-w', '-t', type, '--literally', '--stdin'], octets);
+    expect(ecrit.status).toBe(0);
+    expect(ecrit.stdout.toString().trim()).toBe(sha);
+  }
+  const signataires = join(racine, `signataires-${randomBytes(4).toString('hex')}`);
+  await writeFile(signataires, `${EMAIL_AUTEUR} ${clePublique(cleAdmise)}\n`);
+  const verification = git([
+    '-c',
+    'gpg.format=ssh',
+    '-c',
+    `gpg.ssh.allowedSignersFile=${signataires}`,
+    'verify-commit',
+    commit,
+  ]);
+  const arbre = git(['ls-tree', commit]).stdout.toString();
+  return { code: verification.status, arbre, git };
+}
+
+beforeAll(async () => {
+  api = (await import(publieurModule)) as PublieurDepots;
+  sshKeygenReel = execFileSync('/bin/sh', ['-c', 'command -v ssh-keygen'], {
+    encoding: 'utf8',
+  }).trim();
+  pem = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    .privateKey.export({ type: 'pkcs8', format: 'pem' })
+    .toString();
+}, delaiTest);
+
+beforeEach(async () => {
+  racine = await mkdtemp(join(tmpdir(), 'aid-ci-signature-'));
+  requetes = [];
+  objets = new Map();
+  refs = new Map();
+  divergence = null;
+  refus401Commits = 0;
+  maintenant = debut;
+  avertissements = [];
+  const noter = (...args: unknown[]) => {
+    avertissements.push(args.map((v) => (typeof v === 'string' ? v : inspect(v))).join(' '));
+  };
+  vi.spyOn(console, 'warn').mockImplementation(noter);
+  vi.spyOn(console, 'error').mockImplementation(noter);
+  await installerOutils();
+  const cle = join(racine, 'app.pem');
+  await writeFile(cle, pem, { mode: 0o600 });
+  cleSignature = join(racine, 'verdict_ed25519');
+  genererCle(cleSignature);
+  config = {
+    api: await ouvrirServeur(),
+    appId: 17,
+    installationId: 23,
+    cle,
+    resultats: join(racine, 'resultats'),
+    depots: [{ id: idA, nomDepot: nomDepotA }],
+    maintenant: () => maintenant,
+    signature: cleSignature,
+    chemin: outils,
+    delaiSignatureMs: 5_000,
+  };
+  await mkdir(config.resultats);
+}, delaiTest);
+
+afterEach(async () => {
+  try {
+    await fermerServeur();
+    if (racine) await rm(racine, { recursive: true, force: true });
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  }
+}, delaiTest);
+
+describe('validation de la clé de signature (D77.5-ae, N2, N4)', { timeout: delaiTest }, () => {
+  it.each([0o600, 0o400])(
+    'accepte une vraie clé ed25519 sans phrase de passe (mode %o)',
+    async (mode) => {
+      await chmod(cleSignature, mode);
+      await publierTeteValide();
+
+      expect(await api.publierDepots(config)).toBe(1);
+      expect(commits()).toHaveLength(1);
+      expect(typeof commits()[0]!.corps.signature).toBe('string');
+      expect(refPubliee(nomDepotA, teteA)).toBe(commits()[0]!.reponse.sha);
+    },
+  );
+
+  const refus: [string, () => Promise<void>][] = [
+    ['lisible par le groupe', () => chmod(cleSignature, 0o640)],
+    ['lisible par les autres', () => chmod(cleSignature, 0o604)],
+    [
+      'lien symbolique vers une clé valide',
+      async () => {
+        const cible = join(racine, 'cible_ed25519');
+        genererCle(cible);
+        await rm(cleSignature);
+        await symlink(cible, cleSignature);
+      },
+    ],
+    [
+      'clé RSA',
+      async () => {
+        await rm(cleSignature);
+        await rm(`${cleSignature}.pub`);
+        genererCle(cleSignature, 'rsa');
+      },
+    ],
+    [
+      'clé ECDSA',
+      async () => {
+        await rm(cleSignature);
+        await rm(`${cleSignature}.pub`);
+        genererCle(cleSignature, 'ecdsa');
+      },
+    ],
+    [
+      'clé avec phrase de passe',
+      async () => {
+        await rm(cleSignature);
+        await rm(`${cleSignature}.pub`);
+        genererCle(cleSignature, 'ed25519', 'phrase-de-test');
+      },
+    ],
+    [
+      'fichier qui n’est pas une clé',
+      async () => {
+        await rm(cleSignature);
+        await writeFile(cleSignature, 'ceci n’est pas une clé\n', { mode: 0o600 });
+      },
+    ],
+    ['fichier absent', () => unlink(cleSignature)],
+  ];
+
+  it.each(refus)(
+    'refuse une clé (%s) : texte fixe, aucune requête, aucune intention, aucun dépôt publié',
+    async (_cas, preparer) => {
+      config.depots = [
+        { id: idA, nomDepot: nomDepotA },
+        { id: idB, nomDepot: nomDepotB },
+      ];
+      await preparer();
+      await publierTeteValide({ id: idA, tete: teteA });
+      await publierTeteValide({ id: idB, tete: teteB });
+
+      expect(await api.publierDepots(config)).toBe(0);
+
+      expect(requetes).toEqual([]);
+      expect(await existe(cheminTrace(idA, teteA))).toBe(false);
+      expect(await existe(cheminTrace(idB, teteB))).toBe(false);
+      expect(appelsSignature()).toEqual([]);
+      expect(avertissements.filter((ligne) => ligne.includes(REFUS_CLE))).toHaveLength(1);
+      expect(avertissements.join('\n')).not.toMatch(/PRIVATE KEY|phrase-de-test/);
+    },
+  );
+
+  it('valide la clé une seule fois par passage, quel que soit le nombre de dépôts', async () => {
+    config.depots = [
+      { id: idA, nomDepot: nomDepotA },
+      { id: idB, nomDepot: nomDepotB },
+    ];
+    await publierTeteValide({ id: idA, tete: teteA });
+    await publierTeteValide({ id: idB, tete: teteB });
+
+    expect(await api.publierDepots(config)).toBe(2);
+    expect(appelsValidation()).toHaveLength(1);
+    expect(appelsSignature()).toHaveLength(2);
+    // N4 : la validation est exactement `ssh-keygen -y -P '' -f <clé>`.
+    expect([...appelsValidation()[0]!].sort()).toEqual(['-y', '-P', '', '-f', cleSignature].sort());
+
+    // passage suivant : la clé est relue, une fois, sans rien republier
+    await publierTeteValide({ id: idA, tete: teteA, finJob: debut + 5_000 });
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(appelsValidation()).toHaveLength(2);
+  });
+});
+
+describe('transition (D77.5-af)', { timeout: delaiTest }, () => {
+  it('sans signature : ssh-keygen n’est jamais lancé, le commit est celui d’aujourd’hui', async () => {
+    delete config.signature;
+    await publierTeteValide();
+
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(appels()).toEqual([]);
+    expect(commits().map(({ corps }) => corps)).toEqual([
+      {
+        message: `aid-ci success ${teteA}`,
+        tree: expect.any(String),
+        parents: [],
+      },
+    ]);
+    // B1 : la trace d'un verdict non signé porte `cle_signature: null`.
+    expect(await lireTrace(idA, teteA)).toMatchObject({ publie: true, cle_signature: null });
+  });
+
+  it('un échec de ssh-keygen -Y sign ne publie rien pour ce dépôt, le passage suivant publie', async () => {
+    await publierTeteValide();
+    await modeSignature('echec');
+
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(commits()).toEqual([]);
+    expect(ecrituresRef()).toEqual([]);
+    expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+
+    await modeSignature('reel');
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(commits()).toHaveLength(1);
+    expect(typeof commits()[0]!.corps.signature).toBe('string');
+    expect(refPubliee(nomDepotA, teteA)).toBe(commits()[0]!.reponse.sha);
+  });
+});
+
+describe('commit entièrement déterminé (D77.5-ag, N1)', { timeout: delaiTest }, () => {
+  it('envoie arbre, aucun parent, auteur et committer constants datés de juge_le tronqué, message fixe et signature', async () => {
+    const fin = debut + 1_789;
+    await publierTeteValide({ finJob: fin });
+    // l'instant de publication n'entre pas dans le commit
+    maintenant = debut + 5 * heure;
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const blob = requetes.find((r) => r.methode === 'POST' && parChemin('/git/blobs')(r));
+    assert(blob, 'blob absent');
+    const contenu = String(blob.corps.content);
+    expect(JSON.parse(contenu)).toMatchObject({ schema: 'aid-ci-verdict/2', juge_le: iso(fin) });
+    expect(blob.reponse.sha).toBe(shaBlob(contenu));
+
+    const arbre = requetes.find((r) => r.methode === 'POST' && parChemin('/git/trees')(r));
+    assert(arbre, 'arbre absent');
+    expect(arbre.corps).toEqual({
+      tree: [{ path: 'verdict.json', mode: '100644', type: 'blob', sha: shaBlob(contenu) }],
+    });
+    expect(arbre.reponse.sha).toBe(shaArbre(shaBlob(contenu)));
+
+    const date = isoSeconde(fin);
+    expect(date).toBe('2026-12-07T12:00:01Z');
+    expect(commits().map(({ corps }) => corps)).toEqual([
+      {
+        message: `aid-ci success ${teteA}`,
+        tree: shaArbre(shaBlob(contenu)),
+        parents: [],
+        author: { name: NOM_AUTEUR, email: EMAIL_AUTEUR, date },
+        committer: { name: NOM_AUTEUR, email: EMAIL_AUTEUR, date },
+        signature: expect.stringMatching(ARMURE_RE),
+      },
+    ]);
+    const objet = objets.get(String(commits()[0]!.reponse.sha));
+    assert(objet, 'commit absent');
+    const secondes = Math.floor(fin / 1000);
+    expect(objet.octets.toString('utf8')).toMatch(
+      new RegExp(
+        `^tree ${shaArbre(shaBlob(contenu))}\\nauthor aid-ci <aid-ci@aid-ci\\.invalid> ${secondes} \\+0000\\n` +
+          `committer aid-ci <aid-ci@aid-ci\\.invalid> ${secondes} \\+0000\\ngpgsig `,
+      ),
+    );
+    expect(objet.octets.toString('utf8').endsWith(`\n\naid-ci success ${teteA}`)).toBe(true);
+  });
+
+  it.each([
+    ['blob', '/git/trees'],
+    ['arbre', '/git/commits'],
+  ] as const)(
+    'un SHA de %s différent du calcul local arrête la publication, sans aucune ref',
+    async (objet, suivant) => {
+      await publierTeteValide();
+      divergence = objet;
+
+      expect(await api.publierDepots(config)).toBe(0);
+
+      expect(requetes.filter(parChemin(suivant))).toEqual([]);
+      expect(commits()).toEqual([]);
+      expect(ecrituresRef()).toEqual([]);
+      expect(refs.size).toBe(0);
+      const journal = avertissements.join('\n');
+      expect(journal).toContain(`${DIVERGENCE} ${idA}`);
+      for (const requete of requetes) {
+        if (typeof requete.reponse.sha === 'string') {
+          expect(journal).not.toContain(requete.reponse.sha);
+        }
+      }
+    },
+  );
+});
+
+describe('signature et SHA du commit (D77.5-ah, mesure 2)', { timeout: delaiTest }, () => {
+  it('SHA égal : la ref est créée, puis mise à jour par un commit signé pour un nouveau jugement', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+    const premier = commits()[0];
+    assert(premier, 'premier commit absent');
+    expect(refPubliee(nomDepotA, teteA)).toBe(premier.reponse.sha);
+    expect(
+      ecrituresRef().map(({ methode, statut, corps }) => [methode, statut, corps.sha]),
+    ).toEqual([['POST', 201, premier.reponse.sha]]);
+
+    await publierTeteValide({ empreinte: '1'.repeat(40), finJob: debut + 5_000 });
+    requetes.length = 0;
+    expect(await api.publierDepots(config)).toBe(1);
+    const second = commits()[0];
+    assert(second, 'second commit absent');
+    expect(second.corps.signature).toMatch(ARMURE_RE);
+    expect(ecrituresRef().map(({ methode, statut }) => [methode, statut])).toEqual([
+      ['POST', 422],
+      ['PATCH', 200],
+    ]);
+    expect(refPubliee(nomDepotA, teteA)).toBe(second.reponse.sha);
+  });
+
+  it('le faux GitHub fait diverger le SHA du commit : aucune ref créée ni mise à jour, texte fixe', async () => {
+    await publierTeteValide();
+    divergence = 'commit';
+
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(commits()).toHaveLength(1);
+    expect(ecrituresRef()).toEqual([]);
+    expect(refs.size).toBe(0);
+    const journal = avertissements.join('\n');
+    expect(journal).toContain(`${DIVERGENCE} ${idA}`);
+    expect(journal).not.toContain(String(commits()[0]!.reponse.sha));
+    // l'intention reste à `publie: false`, avec la clé qui aurait signé
+    expect(await lireTrace(idA, teteA)).toMatchObject({
+      publie: false,
+      cle_signature: empreinteCle(cleSignature),
+    });
+
+    // une ref déjà publiée n'est pas mise à jour non plus
+    divergence = null;
+    expect(await api.publierDepots(config)).toBe(1);
+    const publie = refPubliee(nomDepotA, teteA);
+    assert(publie, 'ref absente');
+    await publierTeteValide({ empreinte: '1'.repeat(40), finJob: debut + 5_000 });
+    divergence = 'commit';
+    requetes.length = 0;
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(ecrituresRef()).toEqual([]);
+    expect(refPubliee(nomDepotA, teteA)).toBe(publie);
+  });
+
+  it('la signature envoyée a l’armure SSH et se termine par un saut de ligne', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+    const signature = String(commits()[0]!.corps.signature);
+    expect(signature.startsWith('-----BEGIN SSH SIGNATURE-----\n')).toBe(true);
+    expect(signature.endsWith('\n-----END SSH SIGNATURE-----\n')).toBe(true);
+    expect(signature).toMatch(ARMURE_RE);
+  });
+
+  it('une ref déjà publiée n’est jamais remplacée par un verdict non signé quand signature est présent', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+    const publie = refPubliee(nomDepotA, teteA);
+
+    // la clé devient invalide, et un nouveau jugement arrive : aucun repli non signé
+    await chmod(cleSignature, 0o644);
+    await publierTeteValide({ empreinte: '1'.repeat(40), finJob: debut + 5_000 });
+    requetes.length = 0;
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(requetes).toEqual([]);
+    expect(refPubliee(nomDepotA, teteA)).toBe(publie);
+
+    // clé rétablie : le nouveau jugement est publié, signé
+    await chmod(cleSignature, 0o600);
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(commits().every(({ corps }) => typeof corps.signature === 'string')).toBe(true);
+  });
+});
+
+describe('preuve par git (D77.5-ai)', { timeout: delaiTest }, () => {
+  it('git verify-commit vérifie le commit publié avec la clé du VPS, et le refuse avec une autre', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+    const commit = refPubliee(nomDepotA, teteA);
+    assert(commit, 'ref absente');
+
+    const bonne = await prouverParGit(commit, cleSignature);
+    expect(bonne.code).toBe(0);
+
+    const blob = requetes.find((r) => r.methode === 'POST' && parChemin('/git/blobs')(r));
+    assert(blob, 'blob absent');
+    const contenu = String(blob.corps.content);
+    expect(bonne.arbre).toBe(`100644 blob ${shaBlob(contenu)}\tverdict.json\n`);
+    const lu = bonne.git(['cat-file', 'blob', shaBlob(contenu)]).stdout.toString('utf8');
+    expect(lu).toBe(contenu);
+    expect(JSON.parse(lu)).toMatchObject({
+      schema: 'aid-ci-verdict/2',
+      depot: idA,
+      tete: teteA,
+      conclusion: 'success',
+    });
+
+    const autre = join(racine, 'autre_ed25519');
+    genererCle(autre);
+    expect((await prouverParGit(commit, autre)).code).not.toBe(0);
+  });
+});
+
+describe('déterminisme (N1)', { timeout: delaiTest }, () => {
+  it('deux publications du même verdict avec la même clé donnent le même commit', async () => {
+    await publierTeteValide({ finJob: debut + 1_234 });
+    expect(await api.publierDepots(config)).toBe(1);
+    const premier = commits()[0];
+    assert(premier, 'premier commit absent');
+    expect(premier.corps.signature).toMatch(ARMURE_RE);
+
+    // trace effacée, processus neuf, une heure plus tard : le même verdict est republié
+    await rm(cheminTrace(idA, teteA));
+    maintenant = debut + 2 * heure;
+    requetes.length = 0;
+    expect(await api.publierDepots({ ...config })).toBe(1);
+    const second = commits()[0];
+    assert(second, 'second commit absent');
+    expect(second.brut).toBe(premier.brut);
+    expect(second.reponse.sha).toBe(premier.reponse.sha);
+    expect(refPubliee(nomDepotA, teteA)).toBe(premier.reponse.sha);
+  });
+
+  it('une reprise après 401 renvoie exactement le même objet, signé une seule fois', async () => {
+    await publierTeteValide();
+    refus401Commits = 1;
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const envoyes = commits();
+    expect(envoyes.map(({ statut }) => statut)).toEqual([401, 201]);
+    expect(envoyes[1]!.brut).toBe(envoyes[0]!.brut);
+    expect(appelsSignature()).toHaveLength(1);
+    expect(refPubliee(nomDepotA, teteA)).toBe(envoyes[1]!.reponse.sha);
+  });
+});
+
+describe('sous-processus ssh-keygen (N3)', { timeout: delaiTest }, () => {
+  it('sans SSH_AUTH_SOCK ni SSH_ASKPASS, avec le PATH maîtrisé, en signant l’entrée standard', async () => {
+    vi.stubEnv('SSH_AUTH_SOCK', join(racine, 'agent-factice'));
+    vi.stubEnv('SSH_ASKPASS', '/bin/false');
+    vi.stubEnv('AID_CI_TEMOIN_ENVIRONNEMENT', 'valeur-temoin');
+    await publierTeteValide();
+
+    expect(await api.publierDepots(config)).toBe(1);
+
+    const vus = environnements();
+    expect(vus).toHaveLength(appels().length);
+    expect(vus.length).toBeGreaterThanOrEqual(2);
+    for (const variables of vus) {
+      expect(variables.has('SSH_AUTH_SOCK')).toBe(false);
+      expect(variables.has('SSH_ASKPASS')).toBe(false);
+      expect(variables.has('AID_CI_TEMOIN_ENVIRONNEMENT')).toBe(false);
+      expect(variables.get('PATH')).toBe(outils);
+    }
+    // entrée et sortie standard, sans fichier : `-Y sign -n git -f <clé>`, rien d'autre
+    expect(appelsSignature()).toHaveLength(1);
+    expect([...appelsSignature()[0]!].sort()).toEqual(
+      ['-Y', 'sign', '-n', 'git', '-f', cleSignature].sort(),
+    );
+  });
+
+  it('un texte sur stderr avec un code 0 et une sortie bien formée est un succès', async () => {
+    await publierTeteValide();
+    await modeSignature('bavard');
+
+    expect(await api.publierDepots(config)).toBe(1);
+    expect(commits()[0]!.corps.signature).toMatch(ARMURE_RE);
+    const commit = refPubliee(nomDepotA, teteA);
+    assert(commit, 'ref absente');
+    expect((await prouverParGit(commit, cleSignature)).code).toBe(0);
+  });
+
+  it.each([
+    ['code non nul avec une signature valide', 'code1'],
+    ['code 0 sans armure', 'sans-armure'],
+    ['armure sans saut de ligne final', 'sans-saut-final'],
+    ['code non nul sans sortie', 'echec'],
+  ])('%s : échec, rien n’est publié pour ce dépôt', async (_cas, mode) => {
+    await publierTeteValide();
+    await modeSignature(mode);
+
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(commits()).toEqual([]);
+    expect(ecrituresRef()).toEqual([]);
+    expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+  });
+
+  it('un ssh-keygen qui ne rend pas la main est arrêté au délai borné', async () => {
+    await publierTeteValide();
+    await modeSignature('lent');
+    config.delaiSignatureMs = 1_500;
+
+    const depart = performance.now();
+    expect(await api.publierDepots(config)).toBe(0);
+    expect(performance.now() - depart).toBeLessThan(10_000);
+    expect(commits()).toEqual([]);
+    expect(ecrituresRef()).toEqual([]);
+    expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+  });
+
+  it('sans PATH injecté, ssh-keygen est pris dans CHEMIN_OUTILS et signe', async () => {
+    delete config.chemin;
+    await publierTeteValide();
+
+    expect(await api.publierDepots(config)).toBe(1);
+    const commit = refPubliee(nomDepotA, teteA);
+    assert(commit, 'ref absente');
+    expect((await prouverParGit(commit, cleSignature)).code).toBe(0);
+  });
+});
+
+describe(
+  'B1 : republication à l’activation ou à la rotation de la clé',
+  { timeout: delaiTest },
+  () => {
+    it('la trace d’un verdict signé porte l’empreinte de la clé publique', async () => {
+      await publierTeteValide();
+      expect(await api.publierDepots(config)).toBe(1);
+
+      const trace = await lireTrace(idA, teteA);
+      expect(trace).toEqual({
+        empreinte: expect.stringMatching(/^[0-9a-f]{64}$/),
+        juge_le: iso(debut + 1_000),
+        publie: true,
+        cle_signature: empreinteCle(cleSignature),
+      });
+      expect(trace.cle_signature).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+    });
+
+    it('publié non signé, puis clé ajoutée dans le même processus : republié signé une seule fois', async () => {
+      delete config.signature;
+      await publierTeteValide();
+      expect(await api.publierDepots(config)).toBe(1);
+      expect(await lireTrace(idA, teteA)).toMatchObject({ publie: true, cle_signature: null });
+
+      // même configuration, donc même mémoire du processus
+      config.signature = cleSignature;
+      requetes.length = 0;
+      expect(await api.publierDepots(config)).toBe(1);
+      expect(commits()).toHaveLength(1);
+      expect(commits()[0]!.corps.signature).toMatch(ARMURE_RE);
+      expect(refPubliee(nomDepotA, teteA)).toBe(commits()[0]!.reponse.sha);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteCle(cleSignature),
+      });
+
+      requetes.length = 0;
+      expect(await api.publierDepots(config)).toBe(0);
+      expect(requetes).toEqual([]);
+    });
+
+    it('publié non signé, puis clé ajoutée après un redémarrage : republié signé une seule fois', async () => {
+      const sansSignature = sans(config, 'signature');
+      await publierTeteValide();
+      expect(await api.publierDepots(sansSignature)).toBe(1);
+
+      const apres = { ...config };
+      requetes.length = 0;
+      expect(await api.publierDepots(apres)).toBe(1);
+      expect(commits()[0]!.corps.signature).toMatch(ARMURE_RE);
+
+      requetes.length = 0;
+      expect(await api.publierDepots(apres)).toBe(0);
+      expect(requetes).toEqual([]);
+      requetes.length = 0;
+      expect(await api.publierDepots({ ...config })).toBe(0);
+      expect(requetes).toEqual([]);
+    });
+
+    it('changement de clé au même chemin : republié une fois, signé par la nouvelle clé', async () => {
+      await publierTeteValide();
+      expect(await api.publierDepots(config)).toBe(1);
+
+      const nouvelle = join(racine, 'nouvelle_ed25519');
+      genererCle(nouvelle);
+      await remplacerCle(nouvelle);
+      requetes.length = 0;
+      expect(await api.publierDepots(config)).toBe(1);
+      const commit = refPubliee(nomDepotA, teteA);
+      assert(commit, 'ref absente');
+      expect(commit).toBe(commits()[0]!.reponse.sha);
+      expect((await prouverParGit(commit, nouvelle)).code).toBe(0);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteCle(nouvelle),
+      });
+
+      requetes.length = 0;
+      expect(await api.publierDepots(config)).toBe(0);
+      expect(requetes).toEqual([]);
+      expect(await api.publierDepots({ ...config })).toBe(0);
+      expect(requetes).toEqual([]);
+    });
+
+    it.each([
+      [
+        'sans cle_signature',
+        (trace: Record<string, unknown>) => {
+          return sans(trace, 'cle_signature');
+        },
+      ],
+      [
+        'sans cle_signature ni publie',
+        (trace: Record<string, unknown>) => {
+          return sans(trace, 'cle_signature', 'publie');
+        },
+      ],
+    ])(
+      'une trace d’un format antérieur (%s) vaut non signée : republiée une fois avec signature',
+      async (_cas, ancienne) => {
+        const sansSignature = sans(config, 'signature');
+        await publierTeteValide();
+        expect(await api.publierDepots(sansSignature)).toBe(1);
+        const trace = ancienne(await lireTrace(idA, teteA));
+        await writeFile(cheminTrace(idA, teteA), JSON.stringify(trace), { mode: 0o600 });
+
+        // sans signature, la trace ancienne n'entraîne aucune republication
+        requetes.length = 0;
+        expect(await api.publierDepots({ ...sansSignature })).toBe(0);
+        expect(requetes).toEqual([]);
+
+        // avec signature, elle est republiée une seule fois
+        expect(await api.publierDepots({ ...config })).toBe(1);
+        expect(commits()[0]!.corps.signature).toMatch(ARMURE_RE);
+        requetes.length = 0;
+        expect(await api.publierDepots({ ...config })).toBe(0);
+        expect(requetes).toEqual([]);
+      },
+    );
+
+    it('sans signature, une trace non signée n’entraîne aucune republication', async () => {
+      const sansSignature = sans(config, 'signature');
+      await publierTeteValide();
+      expect(await api.publierDepots(sansSignature)).toBe(1);
+
+      requetes.length = 0;
+      expect(await api.publierDepots(sansSignature)).toBe(0);
+      expect(await api.publierDepots({ ...sansSignature })).toBe(0);
+      expect(requetes).toEqual([]);
+      expect(appels()).toEqual([]);
+    });
+  },
+);

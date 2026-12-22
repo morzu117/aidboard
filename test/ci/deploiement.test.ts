@@ -1318,6 +1318,110 @@ exec ${vraiPython.stdout.trim()} "$@"`,
     expect(instantane()).toEqual(avant);
     expect(lire('trace-setpriv').split('\n').filter(Boolean)).toHaveLength(1);
   });
+
+  // 77.5.2 (D77.5-ae, N5) : la clé de signature des verdicts, champ `signature` de la
+  // configuration, masquée comme la clé de l'App. Choix du testeur : la ligne
+  // `InaccessiblePaths=-<signature>` figure une seule fois dans le drop-in hôte du job (et donc
+  // dans celui de la pause, qui en reprend les lignes), sa position est libre ; la construction
+  // la masque comme `cle` ; la sonde reçoit son chemin en argument, après celui de `cle`, pour
+  // vérifier qu'aid-ci ne peut pas la lire.
+  const signature = '/etc/aid-ci/verdict_ed25519';
+  const masqueSignature = `InaccessiblePaths=-${signature}`;
+  const configAvecSignature = JSON.stringify({
+    depot: 'https://example.com/ci/depot.git',
+    cle: '/etc/aid-ci/cle.pem',
+    signature,
+  });
+  const sansMasque = (texte: string) =>
+    texte
+      .split('\n')
+      .filter((ligne) => ligne !== masqueSignature)
+      .join('\n');
+
+  it('masque la clé de signature dans les unités de job, la pause, la construction et la sonde (D77.5-ae, N5)', () => {
+    ecrire('etc/aid-ci/config.json', configAvecSignature);
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const job = lire(`${dropIns}/60-hote.conf`);
+    expect(job.split('\n').filter((ligne) => ligne === masqueSignature)).toHaveLength(1);
+    expect(sansMasque(job)).toBe(hoteJob);
+    const pause = lire(`${dropInsPause}/60-hote.conf`);
+    expect(pause.split('\n').filter((ligne) => ligne === masqueSignature)).toHaveLength(1);
+    expect(sansMasque(pause)).toBe(hotePause);
+
+    const trace = lire('trace');
+    const sonde = trace
+      .split('\n')
+      .find((ligne) => ligne.startsWith('systemd-run ') && ligne.includes(' User=aid-ci '));
+    expect(sonde).toMatch(/-p InaccessiblePaths=[^\n]* -\/etc\/aid-ci\/verdict_ed25519(?: |$)/);
+    expect(trace).toMatch(
+      / sonde \/run\/user\/1234 \/etc\/aid-ci\/cle\.pem \/etc\/aid-ci\/verdict_ed25519\n/,
+    );
+    const construction = trace
+      .split('\n')
+      .find((ligne) => ligne.includes('--unit=aid-ci-deploie-construction.service'));
+    expect(construction).toContain('-p InaccessiblePaths="-/etc/aid-ci/cle.pem" ');
+    expect(construction).toContain(`-p InaccessiblePaths="-${signature}" `);
+  });
+
+  it('sans signature, aucune ligne de plus dans les drop-ins, la construction ni la sonde', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${dropIns}/60-hote.conf`)).toBe(hoteJob);
+    expect(lire(`${dropInsPause}/60-hote.conf`)).toBe(hotePause);
+    const trace = lire('trace');
+    expect(trace).not.toContain('verdict_ed25519');
+    expect(trace).toMatch(/ sonde \/run\/user\/1234 \/etc\/aid-ci\/cle\.pem\n/);
+  });
+
+  it('annule le passage sur une signature relative, comme pour la clé de l’App', () => {
+    ecrire(
+      'etc/aid-ci/config.json',
+      JSON.stringify({
+        depot: 'https://example.com/ci/depot.git',
+        cle: '/etc/aid-ci/cle.pem',
+        signature: 'aid-ci/verdict_ed25519',
+      }),
+    );
+
+    const execution = passage();
+
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:configuration');
+    expect(lire('trace')).not.toMatch(/systemd-run/);
+  });
+
+  it('redéploie une tête déjà installée quand signature est ajoutée sans être masquée (N5)', () => {
+    // l'état exact du court-circuit : tête installée, drop-ins appliqués sans la signature
+    ecrire(`${dropIns}/60-hote.conf`, hoteJob);
+    unlinkSync(chemin(`${dropIns}/40-banc.conf`));
+    unlinkSync(chemin(`${dropInsPause}/40-banc.conf`));
+    ecrire(`${dropInsPause}/60-hote.conf`, hotePause);
+    ecrire(marqueurPause, lire(unitePause) + hotePause);
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+    const temoin = passage();
+    expect(temoin.stdout).toContain(`${tete} installé`);
+    expect(lire('trace')).not.toMatch(/systemd-run/);
+
+    // l'administrateur ajoute la signature, puis redéploie : le masque est appliqué
+    ecrire('etc/aid-ci/config.json', configAvecSignature);
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire('trace')).toMatch(/systemd-run/);
+    expect(lire(`${dropIns}/60-hote.conf`).split('\n')).toContain(masqueSignature);
+    expect(lire(`${dropInsPause}/60-hote.conf`).split('\n')).toContain(masqueSignature);
+
+    // le passage suivant est de nouveau court-circuité
+    ecrire('trace', '');
+    const suivant = passage();
+    expect(suivant.status, suivant.stderr + suivant.stdout).toBe(0);
+    expect(lire('trace')).not.toMatch(/systemd-run/);
+  });
 });
 
 // D77.4-aq : la forme de la délégation dans deploie.sh, vérifiable sans Linux.
