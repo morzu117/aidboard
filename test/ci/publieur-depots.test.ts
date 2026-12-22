@@ -93,6 +93,21 @@ async function ecrireBilan(id: string, tete: string, empreinte: string, bilan: o
   const dossier = cheminEmpreinte(id, tete, empreinte);
   await mkdir(dossier, { recursive: true, mode: 0o700 });
   await writeFile(join(dossier, 'bilan.json'), JSON.stringify(bilan), { mode: 0o600 });
+  // 77.5.1 : une revue valide et vide, de même identité que le bilan, sans quoi rien ne se publie.
+  await writeFile(
+    join(dossier, '_revue.json'),
+    JSON.stringify({
+      schema: 'aid-ci-revue-depot/1',
+      depot: id,
+      tete,
+      main: (bilan as { main?: unknown }).main,
+      empreinte,
+      chemins: [],
+      trop_large: false,
+      illisible: false,
+    }),
+    { mode: 0o600 },
+  );
 }
 
 async function ecrireResultatJob(
@@ -373,12 +388,15 @@ describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, (
     const contenu = (blob.corps as { content: string }).content;
     const verdictPublie = JSON.parse(contenu);
     expect(verdictPublie).toMatchObject({
-      schema: 'aid-ci-verdict/1',
+      schema: 'aid-ci-verdict/2',
       depot: idA,
       tete: teteA,
       main: mainA,
       empreinte: empreinteA,
       conclusion: 'success',
+      revue: { chemins: [], trop_large: false, illisible: false },
+      refus: null,
+      fusion: null,
     });
 
     expect(tree.corps).toEqual({

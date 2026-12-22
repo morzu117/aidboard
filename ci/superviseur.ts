@@ -26,6 +26,14 @@ import { lireDeclaration } from './lecture-declaration.js';
 import { JOUR_MS, purger } from './purge.js';
 import { validerResultat, type Resultat } from './resultat.js';
 import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
+import {
+  lireRevue,
+  REVUE_ILLISIBLE,
+  SCHEMA_REVUE_DEPOT,
+  validerRevueStockee,
+  type RevueDepot,
+} from './revue-depot.js';
+import { validerRevue } from './verdict-depot-schema.js';
 import { INVOCATION_RE, verdictUnite } from './verdict.js';
 
 /** Un dépôt inscrit (DM157) : son identifiant court, son URL et le préfixe de ses branches. */
@@ -62,6 +70,7 @@ const MAX_BRANCHES_PAR_DEPOT_DEFAUT = 50;
 const AVERTISSEMENT_DECLARATION = 'Déclaration de CI absente ou invalide sur main du dépôt';
 const AVERTISSEMENT_PLAFOND = 'Branches au-delà du plafond ignorées pour le dépôt';
 const AVERTISSEMENT_ATTENTE = 'Tête candidate en attente de jugement depuis trop longtemps';
+const AVERTISSEMENT_REVUE = 'Revue de CI non écrite, nouvelle tentative au prochain jugement';
 const ALARME_ATTENTE_MS_DEFAUT = 2 * 60 * 60_000;
 
 interface ConfigSuperviseur {
@@ -80,6 +89,8 @@ interface ConfigSuperviseur {
   travailDeclarations?: string;
   maxBranchesParDepot?: number;
   alarmeAttenteMs?: number;
+  /** Le calcul de la revue d'une tête (77.5.1) ; `lireRevue` sur le dépôt inscrit par défaut. */
+  calculerRevue?: (tete: TeteDepot, signal?: AbortSignal) => Promise<RevueDepot>;
 }
 
 export { purger } from './purge.js';
@@ -424,6 +435,8 @@ async function lireResultatDepotDefinitif(
     if (
       resultat?.depot === tete.depot &&
       resultat.tete === tete.tete &&
+      // D77.5-w : un résultat d'un autre main est relancé, bilan et revue n'en mélangent jamais deux.
+      resultat.main === tete.main &&
       resultat.empreinte === tete.empreinte &&
       resultat.job === job &&
       resultatDepotDefinitif(resultat)
@@ -486,15 +499,144 @@ export function validerBilanDepot(entree: unknown): BilanDepot | null {
   return { schema, depot, tete, main, empreinte, jobs: jobs as string[], conclusion };
 }
 
+/** La revue par défaut : lue sur le dépôt inscrit de la tête, illisible s'il n'est pas inscrit. */
+async function revueParDefaut(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+  signal?: AbortSignal,
+): Promise<RevueDepot> {
+  const depot = config.depots?.find(({ id }) => id === tete.depot);
+  if (!depot) return REVUE_ILLISIBLE;
+  return lireRevue(
+    { depot: depot.url, chemin: config.chemin, travail: config.travailDeclarations ?? tmpdir() },
+    tete.main,
+    tete.tete,
+    signal,
+  );
+}
+
+/**
+ * Écrit `_revue.json` à côté de `bilan.json` (D77.5-n, D77.5-q), sauf si une revue valide, de
+ * même identité et lisible y est déjà. Un calcul qui échoue ou rend une revue invalide s'écrit
+ * comme une revue illisible : jamais d'absence silencieuse, jamais de levée. Rend `false` si
+ * l'écriture échoue (D77.5-u) : le jugement suivant retente. Limite (D77.5-ab) : si c'est la
+ * suppression de l'ancienne revue qui échoue (par exemple attribut immuable, montage en lecture
+ * seule ou erreur d'entrée-sortie), cette ancienne revue, de même identité, reste publiable
+ * pendant le report.
+ */
+async function assurerRevue(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const dossier = dossierEmpreinteDepot(config, tete);
+  const identite = {
+    depot: tete.depot,
+    tete: tete.tete,
+    main: tete.main,
+    empreinte: tete.empreinte,
+  };
+  try {
+    const stockee = validerRevueStockee(
+      JSON.parse(await readFile(join(dossier, '_revue.json'), 'utf8')),
+    );
+    if (
+      stockee?.depot === identite.depot &&
+      stockee.tete === identite.tete &&
+      stockee.main === identite.main &&
+      stockee.empreinte === identite.empreinte &&
+      !stockee.illisible
+    ) {
+      return true;
+    }
+  } catch {
+    // Une revue absente ou illisible est calculée.
+  }
+  let revue: RevueDepot;
+  try {
+    const calculee = await (config.calculerRevue
+      ? config.calculerRevue(tete, signal)
+      : revueParDefaut(config, tete, signal));
+    revue = validerRevue(calculee) ?? REVUE_ILLISIBLE;
+  } catch {
+    revue = REVUE_ILLISIBLE;
+  }
+  try {
+    // D77.5-y : l'ancienne revue disparaît d'abord ; si l'écriture échoue après la suppression,
+    // aucune revue de cette identité ne reste publiable. Si la suppression elle-même échoue
+    // (attribut immuable, lecture seule, erreur d'E/S), l'ancienne revue reste publiable
+    // pendant le report (D77.5-ab).
+    await rm(join(dossier, '_revue.json'), { force: true });
+    await ecrireAtomique(dossier, '_revue.json', {
+      schema: SCHEMA_REVUE_DEPOT,
+      ...identite,
+      chemins: revue.chemins,
+      trop_large: revue.trop_large,
+      illisible: revue.illisible,
+    });
+  } catch {
+    // Texte fixe : aucun chemin du disque, aucun contenu venu du dépôt.
+    console.warn(AVERTISSEMENT_REVUE);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Le bilan complet de la tête (D77.5-aa), ou `null` : un bilan valide de même dépôt, tête et
+ * empreinte, dont les jobs sont exactement ceux de la déclaration, dont chaque résultat est
+ * définitif et porte le main DU BILAN, et dont la conclusion concorde avec ces résultats.
+ */
+async function lireBilanComplet(
+  config: ConfigSuperviseur,
+  tete: TeteDepot,
+): Promise<{ main: string; resultats: ResultatDepot[] } | null> {
+  let bilan: BilanDepot | null;
+  try {
+    bilan = validerBilanDepot(
+      JSON.parse(await readFile(join(dossierEmpreinteDepot(config, tete), 'bilan.json'), 'utf8')),
+    );
+  } catch {
+    return null;
+  }
+  if (
+    bilan?.depot !== tete.depot ||
+    bilan.tete !== tete.tete ||
+    bilan.empreinte !== tete.empreinte ||
+    bilan.jobs.length !== tete.jobs.length ||
+    !bilan.jobs.every((job, i) => job === tete.jobs[i]!.nom)
+  ) {
+    return null;
+  }
+  const resultats: ResultatDepot[] = [];
+  for (const job of bilan.jobs) {
+    const stocke = await lireResultatDepotDefinitif(config, { ...tete, main: bilan.main }, job);
+    if (!stocke) return null;
+    resultats.push(stocke);
+  }
+  if (conclusionBilan(resultats) !== bilan.conclusion) return null;
+  return { main: bilan.main, resultats };
+}
+
 /**
  * Juge une tête de dépôt inscrit : les jobs de la déclaration dans l'ordre, un résultat par job,
  * puis le bilan de tête dès que tous les résultats sont définitifs.
+ * `suivi.revueEcrite` passe à `false` si `_revue.json` n'a pas pu être écrit (D77.5-u).
  */
 export async function jugerTeteDepot(
   tete: TeteDepot,
   config: ConfigSuperviseur,
   signal?: AbortSignal,
+  suivi?: { revueEcrite: boolean },
 ): Promise<ResultatDepot[]> {
+  // D77.5-aa : un bilan complet est final, quel que soit le main courant. Aucun job n'est
+  // relancé, le bilan garde son main, et la revue manquante se calcule contre CE main.
+  const complet = await lireBilanComplet(config, tete);
+  if (complet) {
+    const ecrite = await assurerRevue(config, { ...tete, main: complet.main }, signal);
+    if (suivi) suivi.revueEcrite = ecrite;
+    return complet.resultats;
+  }
   const resultats: ResultatDepot[] = [];
   for (const job of tete.jobs) {
     const stocke = await lireResultatDepotDefinitif(config, tete, job.nom);
@@ -542,6 +684,9 @@ export async function jugerTeteDepot(
     const valide = validerBilanDepot(bilan);
     if (!valide) throw new Error('Bilan de CI invalide');
     await ecrireAtomique(dossierEmpreinteDepot(config, tete), 'bilan.json', valide);
+    // La revue (77.5.1) ne change ni l'exécution des jobs ni leur conclusion.
+    const ecrite = await assurerRevue(config, tete, signal);
+    if (suivi) suivi.revueEcrite = ecrite;
   }
   return resultats;
 }
@@ -816,8 +961,10 @@ async function reprendre(config: ConfigSuperviseur): Promise<EtatCommun> {
     );
     if (complets.every(Boolean)) terminees.add(sha);
   }
-  // Aucune clé de dépôt n'est terminée d'office (D77.4-x) : chaque tête courante est jugée de
-  // nouveau, et `jugerTeteDepot` réutilise ses résultats définitifs sans relancer d'unité.
+  // Aucune clé de dépôt n'est terminée d'office : chaque tête courante est jugée de nouveau
+  // (D77.4-x, révisé par D77.5-w). Un bilan complet est final et ne relance aucune unité
+  // (D77.5-aa) ; sinon `jugerTeteDepot` ne réutilise que les résultats définitifs du même main
+  // (D77.5-w) et relance les autres.
   return { ...etatInitialCommun(), terminees };
 }
 
@@ -917,8 +1064,9 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
           const controleur = new AbortController();
           const signalJugement = AbortSignal.any([signalBoucle, controleur.signal]);
           const teteDepot = decision.tetes.get(action.cle);
+          const suivi = { revueEcrite: true };
           const juge = teteDepot
-            ? jugerTeteDepot(teteDepot, config, signalJugement)
+            ? jugerTeteDepot(teteDepot, config, signalJugement, suivi)
             : jugerTete(action.cle, config, signalJugement);
           const fin = juge
             .then((resultats: readonly Bilan[]) => {
@@ -936,6 +1084,22 @@ export async function superviser(config: ConfigSuperviseur, signal: AbortSignal)
                   etat,
                   action.cle,
                   maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                );
+                return;
+              }
+              if (!suivi.revueEcrite) {
+                // D77.5-u : la revue n'a pas pu être écrite, la tête n'est pas terminée. Elle est
+                // rejugée après le délai de réessai. Son bilan, complet, est final : aucun job
+                // relancé, même si main a avancé (D77.5-aa, D77.5-n) ; un bilan incomplet suit
+                // D77.5-w, qui a remplacé D77.4-x. Le délai laisse passer les autres têtes si
+                // l'écriture échoue encore.
+                // D77.5-x : elle repasse derrière les candidats déjà en attente, son ancienneté
+                // d'ordonnancement étant remise à l'instant du report.
+                etat = reporter(
+                  etat,
+                  action.cle,
+                  maintenant() + (config.delaiReessaiDisqueMs ?? 600_000),
+                  maintenant(),
                 );
                 return;
               }

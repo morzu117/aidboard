@@ -14,6 +14,7 @@ import {
   type ConfigPublieur,
 } from './publieur.js';
 import { validerResultatDepot, type ResultatDepot } from './resultat-depot.js';
+import { validerRevueStockee, type RevueDepot } from './revue-depot.js';
 import { validerBilanDepot, type BilanDepot } from './superviseur.js';
 import { construireVerdictDepot, type VerdictDepot } from './verdict-depot.js';
 
@@ -43,6 +44,9 @@ interface Candidat {
   verdict: VerdictDepot;
   recence: number;
   mtime: number;
+  dossier: string;
+  bilan: BilanDepot;
+  resultats: ResultatDepot[];
 }
 
 /**
@@ -304,6 +308,29 @@ async function lireBilanValide(dossier: string, id: string, tete: string, emprei
   return null;
 }
 
+/**
+ * La revue du bilan (77.5.1), lue dans `_revue.json` (D77.5-q) : `null` si elle est absente, invalide ou
+ * d'une autre identité que le bilan. Sans revue, aucun verdict n'est publié (D77.5-n).
+ */
+async function lireRevueDuBilan(dossier: string, bilan: BilanDepot): Promise<RevueDepot | null> {
+  try {
+    const lue = validerRevueStockee(
+      JSON.parse(await readFile(join(dossier, '_revue.json'), 'utf8')),
+    );
+    if (
+      lue?.depot === bilan.depot &&
+      lue.tete === bilan.tete &&
+      lue.main === bilan.main &&
+      lue.empreinte === bilan.empreinte
+    ) {
+      return { chemins: lue.chemins, trop_large: lue.trop_large, illisible: lue.illisible };
+    }
+  } catch {
+    // Une revue absente ou illisible ne donne aucun verdict.
+  }
+  return null;
+}
+
 async function lireResultatsDuBilan(
   dossier: string,
   bilan: BilanDepot,
@@ -338,6 +365,8 @@ async function lireResultatsDuBilan(
  * Le verdict à publier pour une tête : celui du bilan le plus récent (D77.4-z), c'est-à-dire
  * celui dont le plus grand `fin` de ses jobs est le plus tardif, le mtime de `bilan.json`
  * départageant les ex æquo. Un bilan invalide ou dont le verdict ne se construit pas est ignoré.
+ * La revue n'entre pas dans ce choix (D77.5-t) : elle est exigée ensuite, pour le bilan retenu
+ * seul ; si elle manque ou ne correspond pas, rien n'est publié, jamais un bilan plus ancien.
  */
 async function verdictDeLaTete(
   dossierDepot: string,
@@ -378,10 +407,18 @@ async function verdictDeLaTete(
       recence > meilleur.recence ||
       (recence === meilleur.recence && mtime > meilleur.mtime)
     ) {
-      meilleur = { verdict, recence, mtime };
+      meilleur = { verdict, recence, mtime, dossier, bilan, resultats };
     }
   }
-  return meilleur?.verdict ?? null;
+  if (!meilleur) return null;
+  const revue = await lireRevueDuBilan(meilleur.dossier, meilleur.bilan);
+  if (!revue) return null;
+  return construireVerdictDepot(
+    meilleur.bilan,
+    meilleur.resultats,
+    new Date(meilleur.recence).toISOString(),
+    revue,
+  );
 }
 
 function empreinteVerdict(contenu: string): string {
