@@ -983,3 +983,56 @@ it.each([true, false])(
   },
   delaiTest,
 );
+
+// 77.4.5 (D77.4-ah) : un start refusé ne se masque plus derrière l'échec de l'arrêt qui suit.
+it(
+  'garde la raison du démarrage quand le start échoue sans InvocationID et que l’arrêt échoue aussi',
+  async () => {
+    // Un systemctl dédié : start et stop échouent, l'unité reste inactive et sans invocation.
+    await writeFile(
+      join(racine, 'systemctl'),
+      `#!${process.execPath}
+const fs = require('node:fs');
+const { dirname, join } = require('node:path');
+const argv = process.argv.slice(2);
+fs.appendFileSync(join(dirname(process.argv[1]), 'systemctl-refus.jsonl'), JSON.stringify(argv) + '\\n');
+const verbe = argv.find((arg) => ['start', 'stop', 'show'].includes(arg));
+if (verbe !== 'show') process.exit(1);
+const etat = { ActiveState: 'inactive', SubState: 'dead', Job: '', InvocationID: '',
+  Result: 'success', ExecMainCode: '0', ExecMainStatus: '0' };
+const proprietes = argv.flatMap((arg, i) => {
+  if (arg === '-p' || arg === '--property') return (argv[i + 1] ?? '').split(',');
+  if (arg.startsWith('--property=')) return arg.slice(11).split(',');
+  if (arg.startsWith('-p') && arg.length > 2) return arg.slice(2).split(',');
+  return [];
+});
+const noms = proprietes.length ? proprietes : Object.keys(etat);
+process.stdout.write(noms.map((nom) =>
+  argv.includes('--value') ? (etat[nom] ?? '') + '\\n' : nom + '=' + (etat[nom] ?? '') + '\\n').join(''));
+`,
+      { mode: 0o700 },
+    );
+
+    // L'arrêt reste incertain : jugerJob écrit le résultat puis lève, comme avant, mais avec la
+    // raison du démarrage refusé.
+    await expect(api.jugerJob(sha, premier.cle, config)).rejects.toThrow(
+      'Échec pendant démarrage de l’unité',
+    );
+    expect(await lireResultat(sha, premier.cle)).toMatchObject({
+      conclusion: 'action_required',
+      invocation: null,
+      raison: 'Échec pendant démarrage de l’unité',
+    });
+    const verbes = (await readFile(join(racine, 'systemctl-refus.jsonl'), 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((ligne) =>
+        (JSON.parse(ligne) as string[]).find((arg) => ['start', 'stop', 'show'].includes(arg)),
+      );
+    const demarrage = verbes.indexOf('start');
+    expect(demarrage).toBeGreaterThanOrEqual(0);
+    // L'arrêt qui suit le start refusé a bien été tenté, et a échoué.
+    expect(verbes.slice(demarrage + 1)).toContain('stop');
+  },
+  delaiTest,
+);

@@ -6,6 +6,10 @@ umask 022
 racine=${AID_CI_DEPLOIE_RACINE:-}
 attente=5400
 uid_proprietaire=0
+# 77.4.5 (D77.4-ak) : propriétaire attendu de l'enregistrement d'identité de la pause.
+uid_enregistrement=0
+# 77.4.5 (D77.4-am) : propriétaire attendu du binaire catatonit de Podman (root en production).
+uid_catatonit=0
 if (( EUID == 0 )); then
     [[ -z $racine ]] || { echo 'Racine de test interdite sous root.' >&2; exit 1; }
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -16,6 +20,10 @@ else
     attente=${AID_CI_DEPLOIE_ATTENTE:-5400}
     uid_proprietaire=${AID_CI_DEPLOIE_UID_PROPRIETAIRE:-0}
     [[ $uid_proprietaire =~ ^[0-9]+$ ]] || exit 1
+    uid_enregistrement=${AID_CI_DEPLOIE_UID_ENREGISTREMENT:-0}
+    [[ $uid_enregistrement =~ ^[0-9]+$ ]] || exit 1
+    uid_catatonit=${AID_CI_DEPLOIE_UID_CATATONIT:-0}
+    [[ $uid_catatonit =~ ^[0-9]+$ ]] || exit 1
 fi
 outils=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 cd /
@@ -26,6 +34,9 @@ installation=$racine/opt/aid-ci
 version=$installation/VERSION-main
 systeme=$racine/etc/systemd/system
 drop_ins=$systeme/aid-ci-job@.service.d
+# 77.4.5 : l'unité pause est un geste root ; son drop-in est produit ici (D77.4-ae).
+unite_pause=aid-ci-podman-pause.service
+drop_ins_pause=$systeme/$unite_pause.d
 config=$racine/etc/aid-ci/config.json
 service=aid-ci-statut.service
 
@@ -38,15 +49,21 @@ sha=-
 resultat=annulé:erreur-inattendue
 travail=
 nouveaux_drop_ins=
+nouveaux_drop_ins_pause=
 paquet=
 paquet_bascule=0
 drop_ins_bascules=0
+drop_ins_pause_bascules=0
 ancien_drop_ins=0
+ancien_drop_ins_pause=0
+pause_changee=0
+pause_redemarree=0
 ancien_paquet=0
 precedent_deplace=0
 statut_arrete=0
 statut_relance=0
 version_posee=0
+marqueur_pose=0
 commis=0
 sans_changement=0
 
@@ -66,6 +83,13 @@ terminer() {
                 echanger "$drop_ins" "$nouveaux_drop_ins" || retour=1
             else
                 mv -T -- "$drop_ins" "$nouveaux_drop_ins" || retour=1
+            fi
+        fi
+        if (( drop_ins_pause_bascules )); then
+            if (( ancien_drop_ins_pause )); then
+                echanger "$drop_ins_pause" "$nouveaux_drop_ins_pause" || retour=1
+            else
+                mv -T -- "$drop_ins_pause" "$nouveaux_drop_ins_pause" || retour=1
             fi
         fi
         if (( paquet_bascule )); then
@@ -91,17 +115,34 @@ terminer() {
                 rm -f -- "$version" || retour=1
             fi
         fi
+        if (( marqueur_pose )); then
+            if [[ -e $travail/marqueur-avant || -L $travail/marqueur-avant ]]; then
+                mv -fT -- "$travail/marqueur-avant" "$etat/unite-pause-appliquee" || retour=1
+            else
+                rm -f -- "$etat/unite-pause-appliquee" || retour=1
+            fi
+        fi
         if (( drop_ins_bascules )); then systemctl daemon-reload || retour=1; fi
+        # La pause redémarrée sous le nouveau drop-in repart sous l'ancien, ou s'arrête sans lui.
+        if (( pause_redemarree )); then
+            if (( ancien_drop_ins_pause )); then
+                systemctl restart "$unite_pause" || retour=1
+            else
+                systemctl stop "$unite_pause" || retour=1
+            fi
+        fi
         if (( statut_arrete && ! retour )); then systemctl start "$service" || retour=1; fi
     fi
     if (( retour )); then
         resultat=annulé:restauration-incomplète
         code=1
         printf 'Sauvegardes conservées dans %s, %s et %s\n' "$travail" "$paquet" "$nouveaux_drop_ins" >&2
+        printf 'Sauvegarde du drop-in de la pause conservée dans %s\n' "$nouveaux_drop_ins_pause" >&2
     else
         if [[ -n $travail ]]; then rm -rf -- "$travail"; fi
         if [[ -n $paquet ]]; then rm -rf -- "$paquet"; fi
         if [[ -n $nouveaux_drop_ins ]]; then rm -rf -- "$nouveaux_drop_ins"; fi
+        if [[ -n $nouveaux_drop_ins_pause ]]; then rm -rf -- "$nouveaux_drop_ins_pause"; fi
     fi
     ligne="$(date -u +%FT%TZ) $sha $resultat"
     printf '%s\n' "$ligne" >&8
@@ -151,7 +192,45 @@ tete=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     ls-remote --exit-code --refs -- "$url" refs/heads/main)
 [[ $tete =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]] || annuler référence-invalide
 sha=${BASH_REMATCH[1]}
+# 77.4.5 (D77.4-af) : l'unité pause est un geste root. Son absence est un état de l'hôte, et non
+# de la tête : le refus n'est pas mémorisé, et un passage qui le répète laisse l'historique intact.
+# Review Codex, constat 4 : ce contrôle passe avant toute sortie anticipée.
+if [[ ! -f $systeme/$unite_pause ]]; then
+    resultat=refusé:unité-pause-absente
+    if [[ -f $etat/dernier && $(<"$etat/dernier") == *" $sha $resultat" ]]; then
+        sans_changement=1
+    fi
+    exit 1
+fi
+# D77.4-am : le binaire catatonit de Podman sur l'hôte, que l'unité pause exige comme exécutable
+# du processus pause. Premier fichier ordinaire, sans lien sur son chemin, propriété de root et
+# non modifiable par d'autres. Absent, c'est un état de l'hôte : refus non mémorisé.
+catatonit=
+for candidat in /usr/libexec/podman/catatonit /usr/lib/podman/catatonit /usr/bin/catatonit; do
+    if [[ -f $racine$candidat && ! -L $racine$candidat &&
+        $(realpath -e -- "$racine$candidat") == "$racine$candidat" &&
+        $(stat -c %u -- "$racine$candidat") == "$uid_catatonit" ]] &&
+        # Review Codex 2, constat 5 : exécutable par tous (S_IXOTH), sinon Podman passe au suivant.
+        (( (8#$(stat -c %a -- "$racine$candidat") & 8#001) != 0 )) &&
+        (( (8#$(stat -c %a -- "$racine$candidat") & 8#022) == 0 )); then
+        catatonit=$candidat
+        break
+    fi
+done
+if [[ -z $catatonit ]]; then
+    resultat=refusé:catatonit-absent
+    if [[ -f $etat/dernier && $(<"$etat/dernier") == *" $sha $resultat" ]]; then
+        sans_changement=1
+    fi
+    exit 1
+fi
 if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]] &&
+    [[ -f $drop_ins_pause/60-hote.conf ]] &&
+    # Constat 4 : l'unité pause et son drop-in sont ceux du marqueur appliqué, sinon bascule.
+    [[ $(ls -A -- "$drop_ins_pause") == 60-hote.conf ]] &&
+    grep -Fxq "Environment=AID_CI_CATATONIT=$catatonit" "$drop_ins_pause/60-hote.conf" &&
+    cat -- "$systeme/$unite_pause" "$drop_ins_pause/60-hote.conf" |
+    cmp -s -- - "$etat/unite-pause-appliquee" &&
     grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf"; then
     resultat=installé
     sans_changement=1
@@ -198,6 +277,9 @@ fi
 resultat=annulé:inventaire-de-l-hôte
 uid=$(id -u aid-ci)
 [[ $uid =~ ^[0-9]+$ && $uid != 0 ]]
+# 77.4.5 (D77.4-aq) : le gid d'aid-ci, pour lire pause.pid sous aid-ci ; jamais 0.
+gid=$(id -g aid-ci)
+[[ $gid =~ ^[1-9][0-9]*$ ]]
 runtime=/run/user/$uid
 IFS=: read -r _ _ _ _ _ domicile _ < <(getent passwd aid-ci-statut)
 chemin_sur() {
@@ -219,6 +301,33 @@ hote=$nouveaux_drop_ins/60-hote.conf
         printf 'InaccessiblePaths=-%s\n' "$fichier"
     done <"$travail/setuid"
 } >"$hote"
+
+# 77.4.5 (D77.4-ae) : le drop-in de la pause reprend les lignes du job sans PrivateTmp. Les
+# conteneurs vivent dans l'espace de montage de la pause : tout ce qu'ils montent ou écrivent
+# (/var/lib/aid-ci, le runtime) y est en écriture. L'UID d'aid-ci vient de l'hôte.
+nouveaux_drop_ins_pause=$(mktemp -d "$systeme/.aid-ci-pause.XXXXXX")
+chmod 0755 "$nouveaux_drop_ins_pause"
+hote_pause=$nouveaux_drop_ins_pause/60-hote.conf
+{
+    printf '[Unit]\nAfter=user-runtime-dir@%s.service\nRequires=user-runtime-dir@%s.service\n' \
+        "$uid" "$uid"
+    # D77.4-ao : le gestionnaire utilisateur d'aid-ci crée le scope podman-pause-*.scope à
+    # chaque boot. Wants= et non Requires=.
+    printf 'Wants=user@%s.service\nAfter=user@%s.service\n' "$uid" "$uid"
+    grep -vFx 'PrivateTmp=yes' "$hote"
+    printf 'Environment=XDG_RUNTIME_DIR=%s\nEnvironment=AID_CI_UID=%s\n' "$runtime" "$uid"
+    printf 'Environment=AID_CI_GID=%s\n' "$gid"
+    printf 'Environment=AID_CI_CATATONIT=%s\n' "$catatonit"
+} >"$hote_pause"
+# D77.4-af : la pause ne redémarre que si son drop-in ou son unité a changé. L'unité appliquée
+# est gardée dans l'état du déployeur après chaque redémarrage réussi.
+# Constat 4 : le marqueur porte l'unité et son drop-in appliqués, comparés octet à octet.
+cat -- "$systeme/$unite_pause" "$hote_pause" >"$travail/unite-pause"
+if ! [[ -d $drop_ins_pause && $(ls -A -- "$drop_ins_pause") == 60-hote.conf &&
+    $(<"$drop_ins_pause/60-hote.conf") == "$(<"$hote_pause")" ]] ||
+    ! cmp -s -- "$travail/unite-pause" "$etat/unite-pause-appliquee"; then
+    pause_changee=1
+fi
 
 jobs_actifs() {
     systemctl list-units --no-legend --plain --no-pager \
@@ -258,7 +367,20 @@ else
     mv -T -- "$nouveaux_drop_ins" "$drop_ins"
 fi
 drop_ins_bascules=1
+if [[ -d $drop_ins_pause ]]; then
+    ancien_drop_ins_pause=1
+    echanger "$nouveaux_drop_ins_pause" "$drop_ins_pause"
+else
+    mv -T -- "$nouveaux_drop_ins_pause" "$drop_ins_pause"
+fi
+drop_ins_pause_bascules=1
 systemctl daemon-reload
+# D77.4-af : aucun job n'est actif et le superviseur, seul à en démarrer, est arrêté. Requires=
+# propagerait aux jobs l'arrêt et le redémarrage de la pause.
+if (( pause_changee )); then
+    pause_redemarree=1
+    systemctl restart "$unite_pause"
+fi
 
 resultat=annulé:sonde
 declare -A proprietes=()
@@ -283,6 +405,47 @@ systemd-run --quiet --wait --pipe --collect -p User=aid-ci "${arguments[@]}" \
         ! test -r "$2"
     ' sonde "$runtime" "$cle" </dev/null >/dev/null 2>&1
 
+# 77.4.5 (D77.4-ak) : le processus pause est celui que son unité a enregistré dans un fichier
+# de root : même pid, même starttime (champ 22 de stat), uid réel d'aid-ci, et son /tmp. Égalité
+# exacte partout ; tout ce qui est illisible annule.
+identite_pause=$racine/run/aid-ci-pause/identite
+[[ -f $identite_pause && ! -L $identite_pause ]] || annuler sonde
+[[ $(stat -c %u -- "$identite_pause") == "$uid_enregistrement" ]] || annuler sonde
+enregistrement=
+{ IFS= read -r -d '' enregistrement || true; } <"$identite_pause" || annuler sonde
+[[ $enregistrement =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)$'\n'$ ]] || annuler sonde
+pid_pause=${BASH_REMATCH[1]}
+debut_pause=${BASH_REMATCH[2]}
+# Constats 3 et 8 : pause.pid, contrôlé par aid-ci, se lit comme dans l'unité. Fichier ordinaire
+# et pas un lien, 32 octets au plus sous timeout 5, un pid décimal suivi au plus d'un saut de ligne.
+fichier_pid=$racine$runtime/libpod/tmp/pause.pid
+# Review Codex 2, constat 4 : ouvert sans suivre de lien, puis vérifié sur le descripteur ouvert.
+# D77.4-aq : ouvert sous l'uid et le gid d'aid-ci, sans groupes supplémentaires : root n'ouvre
+# rien sous /run/user/<uid>/libpod. Un échec de la délégation annule, sans relecture en root.
+# Sous une racine de test, le PATH fournit le faux setpriv ; sous root, il est fixé (en tête).
+octets_pid=$(setpriv --reuid="$uid" --regid="$gid" --clear-groups timeout 5 python3 -I -c 'import os, stat, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC); stat.S_ISREG(os.fstat(fd).st_mode) or sys.exit(1); d = os.read(fd, 33); len(d) <= 32 or sys.exit(1); sys.stdout.buffer.write(d)' "$fichier_pid" | od -An -v -w64 -tu1) || annuler sonde
+read -r -a liste_pid <<<"$octets_pid"
+pid_lu=
+for i in "${!liste_pid[@]}"; do
+    if [[ ${liste_pid[i]} =~ ^(4[89]|5[0-7])$ ]]; then
+        pid_lu+=$((liste_pid[i] - 48))
+    elif [[ ${liste_pid[i]} != 10 || $i -ne $((${#liste_pid[@]} - 1)) ]]; then
+        annuler sonde
+    fi
+done
+[[ $pid_lu =~ ^[1-9][0-9]{0,9}$ && $pid_lu == "$pid_pause" ]] || annuler sonde
+stat_pause=
+{ IFS= read -r -d '' stat_pause || true; } <"$racine/proc/$pid_pause/stat" || annuler sonde
+[[ $stat_pause == *') '* ]] || annuler sonde
+read -r -a champs_pause <<<"${stat_pause##*) }"
+[[ ${champs_pause[19]:-} == "$debut_pause" ]] || annuler sonde
+uid_reel=
+while read -r cle_status valeur_status _; do
+    if [[ $cle_status == Uid: ]]; then uid_reel=$valeur_status; fi
+done <"$racine/proc/$pid_pause/status" || annuler sonde
+[[ $uid_reel == "$uid" ]] || annuler sonde
+[[ -d $racine/proc/$pid_pause/root/tmp ]] || annuler sonde
+
 resultat=annulé:finalisation
 if (( ancien_paquet )); then
     if [[ -e $installation/dist-ci.precedent ]]; then
@@ -301,6 +464,17 @@ version_posee=1
 if (( statut_arrete )); then
     statut_relance=1
     systemctl start "$service"
+fi
+# Constat 5 : le marqueur de la pause n'est publié qu'ici, sondes passées. Une annulation le
+# laisse tel quel : le passage suivant redémarre encore la pause.
+if (( pause_changee )); then
+    # Review Codex 2, constat 3 : l'ancien marqueur, ou son absence, est sauvegardé et restauré
+    # comme le reste. Le drapeau précède le renommage : un TERM qui suit le renommage le trouve.
+    if [[ -e $etat/unite-pause-appliquee || -L $etat/unite-pause-appliquee ]]; then
+        cp -P -- "$etat/unite-pause-appliquee" "$travail/marqueur-avant"
+    fi
+    marqueur_pose=1
+    mv -fT -- "$travail/unite-pause" "$etat/unite-pause-appliquee"
 fi
 commis=1
 paquet=
