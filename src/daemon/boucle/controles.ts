@@ -18,8 +18,8 @@ import { parse } from 'yaml';
 import { configGitGlobale, gitBoucle } from './git.js';
 import type { PasPlan } from './plan-structure.js';
 
-export function gitSujet(depot: string, args: string[]) {
-  return gitBoucle(depot, args).then(
+export function gitSujet(depot: string, args: string[], env?: NodeJS.ProcessEnv) {
+  return gitBoucle(depot, args, undefined, undefined, undefined, env).then(
     (stdout) => ({ ok: true, stdout: stdout.replace(/\s+$/, '') }),
     () => ({ ok: false, stdout: '' }),
   );

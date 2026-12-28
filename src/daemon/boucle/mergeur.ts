@@ -27,6 +27,23 @@ export const shaValide = (sha: unknown): sha is string =>
 export const depotValide = (depot: unknown): depot is string =>
   typeof depot === 'string' && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(depot);
 
+/** 77.6.3a (D77.6-am) : l'erreur d'une commande gh, dont le message est le stderr de gh. */
+export class ErreurGh extends AidHttpError {}
+
+/**
+ * D77.6-am : en mode vps, la raison persistée ou journalisée d'une erreur. Les textes fixes
+ * d'AID passent ; une sortie de gh ou de git, ou toute autre erreur, devient un texte fixe.
+ */
+export function raisonFixe(erreur: unknown): string {
+  if (erreur instanceof ErreurGh) return 'Commande GitHub en échec.';
+  if (erreur instanceof AidHttpError) return erreur.message;
+  return erreur instanceof Error &&
+    Object.getPrototypeOf(erreur) === Error.prototype &&
+    !['code', 'cmd', 'stderr'].some((cle) => cle in erreur)
+    ? erreur.message
+    : 'Commande externe en échec.';
+}
+
 export async function gh(depot: string, ...args: string[]) {
   try {
     return (
@@ -38,7 +55,7 @@ export async function gh(depot: string, ...args: string[]) {
     ).stdout.trim();
   } catch (erreur) {
     const detail = (erreur as { stderr?: string }).stderr?.trim();
-    throw new AidHttpError(409, detail || 'Lecture ou commande GitHub impossible');
+    throw new ErreurGh(409, detail || 'Lecture ou commande GitHub impossible');
   }
 }
 
@@ -208,8 +225,8 @@ export async function lireSourcesMerge(
   };
 }
 
-export async function lireRefDistante(depot: string, ref: string) {
-  const sortie = (await gitLivraison(depot, ['ls-remote', 'origin', ref])).trim();
+export async function lireRefDistante(depot: string, ref: string, executable?: string) {
+  const sortie = (await gitLivraison(depot, ['ls-remote', 'origin', ref], executable)).trim();
   if (!sortie) return '';
   const [sha, nom] = sortie.split('\t');
   if (!shaValide(sha) || nom !== ref) throw new Error('Référence distante illisible');
@@ -372,7 +389,8 @@ const BASE_PR_ILLISIBLE = 'Base de la PR illisible';
 
 /**
  * D77.6-t (a) : un merge à la fois par dépôt et par base, de la relecture de main à la réponse
- * de `gh pr merge`. Le verrou est en mémoire : un seul processus daemon.
+ * de `gh pr merge`. Le verrou est en mémoire : un seul processus daemon. En mode vps seulement
+ * (D77.6-ao).
  */
 const verrousMerge = new Map<string, Promise<void>>();
 async function avecVerrouMerge<T>(cle: string, travail: () => Promise<T>): Promise<T> {
@@ -401,6 +419,7 @@ async function refusVerdict(
   // D77.6-w : le contrôle chronologique des conditions ; un verdict vérifié plus récent, même
   // rouge, est persisté avant la décision.
   const { lecture, verdictsLus } = controlerRejeu(
+    db,
     await lireVerdictVps(depot, tete, { id, signataires }),
     `${id}/${tete}`,
     lire(db, boucleId)?.etat.verdictsLus,
@@ -443,7 +462,7 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
     protection = await lireProtection(sujet.worktree, preuve.repo, sujet.base);
     if (!protection.strict) throw new AidHttpError(409, 'Protection stricte absente');
   }
-  return avecVerrouMerge(`${preuve.repo.toLowerCase()}\0${sujet.base}`, async () => {
+  const corps = async () => {
     // D77.6-aa : en mode vps, les règles sont relues sous le verrou, avant main.
     if (vps && !garde) {
       const regles = await lireReglesBase(sujet.worktree, preuve.repo, sujet.base).catch(
@@ -505,10 +524,14 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
       if (garde && !gardeAidEnVigueur(garde.jusqu_au, Date.now()))
         throw new AidHttpError(409, GARDE_AID_EXPIREE);
       // D77.6-ad : la marque d'AID, persistée avant l'appel ; seule elle lui attribue le merge.
+      // D77.6-al : elle porte la tentative courante et remplace la précédente.
       if (vps)
         db.prepare(
-          "UPDATE boucles SET donnees = json_set(donnees, '$.mergeLance', ?) WHERE id = ?",
-        ).run(params.tete, daemon.boucleId);
+          "UPDATE boucles SET donnees = json_set(donnees, '$.mergeLance', json(?)) WHERE id = ?",
+        ).run(
+          JSON.stringify({ tete: params.tete, tentative: etat.etapes.at(-1)!.tentative }),
+          daemon.boucleId,
+        );
       await gh(
         sujet.worktree,
         'pr',
@@ -527,8 +550,9 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
         UPDATE boucle_etapes SET donnees = json_set(donnees, '$.erreurMerge', ?)
         WHERE boucle_id = ? AND type = 'merge'
       `,
-        ).run(erreur.message, daemon.boucleId);
+        ).run(vps ? raisonFixe(erreur) : erreur.message, daemon.boucleId);
       throw erreur;
     }
-  });
+  };
+  return vps ? avecVerrouMerge(`${preuve.repo.toLowerCase()}\0${sujet.base}`, corps) : corps();
 }

@@ -471,36 +471,40 @@ describe('mode gh : rien ne change', () => {
   }, 60_000);
 });
 
-// Un git qui échoue sur la seule lecture du verdict : le reste passe au vrai git.
+// A3 (D77.6-ah) : ls-remote du verdict passe par /usr/bin/git, hors PATH. L'échec est produit
+// côté origine : l'upload-pack, enveloppé par la config du clone (remote.origin.uploadpack, posée
+// par preparer avant les empreintes du GO), refuse la lecture des refs demandée par `commande`
+// avec `motif`, reconnue dans la ligne de commande du client git ; le reste passe au vrai git.
 async function gitDefaillant(montage: Montage, commande: 'ls-remote' | 'fetch', motif: string) {
   const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-  const bin = join(montage.dossier, 'bin-git');
   const journal = join(montage.dossier, 'git-refuse.log');
-  await mkdir(bin);
   await writeFile(journal, '');
   await writeFile(
-    join(bin, 'git'),
-    `#!/bin/sh
-commande=""
-trouve=0
-for arg in "$@"; do
-  case "$arg" in
-    ls-remote|fetch) [ -z "$commande" ] && commande="$arg" ;;
-  esac
-  case "$arg" in
-    *'${motif}'*) trouve=1 ;;
-  esac
-done
-if [ "$commande" = '${commande}' ] && [ "$trouve" = 1 ]; then
-  echo "$commande" >> '${journal}'
-  echo "fatal: unable to access 'origin': Could not resolve host" >&2
-  exit 128
-fi
-exec '${vrai}' "$@"
+    join(montage.dossier, 'upload-pack.cjs'),
+    `#!${process.execPath}
+const { execFileSync, spawn } = require('node:child_process');
+const { appendFileSync } = require('node:fs');
+let pid = process.ppid;
+for (let niveau = 0; niveau < 8 && pid > 1; niveau++) {
+  let ligne;
+  try {
+    ligne = execFileSync('ps', ['-ww', '-o', 'ppid=,args=', '-p', String(pid)], { encoding: 'utf8' });
+  } catch {
+    break;
+  }
+  const [parent, ...args] = ligne.trim().split(/\\s+/);
+  if (args.includes(${JSON.stringify(commande)}) && args.some((arg) => arg.includes(${JSON.stringify(motif)}))) {
+    appendFileSync(${JSON.stringify(journal)}, ${JSON.stringify(`${commande}\n`)});
+    process.stderr.write("fatal: unable to access 'origin': Could not resolve host\\n");
+    process.exit(128);
+  }
+  pid = Number(parent);
+}
+const enfant = spawn(${JSON.stringify(vrai)}, ['upload-pack', ...process.argv.slice(2)], { stdio: 'inherit' });
+enfant.on('exit', (code) => process.exit(code ?? 1));
 `,
     { mode: 0o755 },
   );
-  vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
   return async () => (await readFile(journal, 'utf8')).split('\n').filter(Boolean);
 }
 
@@ -570,7 +574,7 @@ describe('lecture du verdict en échec : la relecture du merge aboutit (§9 b)',
       const montage = await preparer({
         verdict: 'success',
         rollup: [],
-        uploadPack: cible === 'commit',
+        uploadPack: true,
       });
       const commit = sh(montage.origin, 'rev-parse', `refs/aid-ci/${montage.tete}`);
       const refus =

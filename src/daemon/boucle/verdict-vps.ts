@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import type { Db } from '../db.js';
 import { empreinteSignataires } from '../signataires.js';
 import { gitBoucle, gitLivraison, protectionsGit } from './git.js';
 import { depotValide, lireRefDistante, shaValide } from './mergeur.js';
@@ -78,10 +79,12 @@ const lireObjet = (depot: string, args: string[]) =>
 /**
  * D77.6-af : l'empreinte de l'unique ligne de succès SSH de `verify-commit`, sur stdout et
  * stderr réunis ; `null` sans ligne `Good`, avec plus d'une, ou si elle n'est pas reconnue.
+ * D77.6-an : la sortie réunie contient exactement une empreinte `SHA256:` reconnue.
  */
 export function empreinteSignatureSsh(stdout: string, stderr: string): string | null {
-  const succes = `${stdout}\n${stderr}`.split('\n').filter((ligne) => /\bGood\b/.test(ligne));
-  if (succes.length !== 1) return null;
+  const sortie = `${stdout}\n${stderr}`;
+  const succes = sortie.split('\n').filter((ligne) => /\bGood\b/.test(ligne));
+  if (succes.length !== 1 || sortie.match(/SHA256:[A-Za-z0-9+/]{43}/g)?.length !== 1) return null;
   return (
     /^Good "git" signature for .+ with ED25519 key (SHA256:[A-Za-z0-9+/]{43})$/.exec(
       succes[0]!,
@@ -149,13 +152,14 @@ async function verifierSignature(depot: string, commit: string, signataires: unk
 }
 
 async function formatSha1(depot: string): Promise<boolean> {
-  return (await gitBoucle(depot, ['rev-parse', '--show-object-format'])).trim() === 'sha1';
+  return (await lireObjet(depot, ['rev-parse', '--show-object-format'])).trim() === 'sha1';
 }
 
 /**
  * Lit le verdict publié par le VPS dans `refs/aid-ci/<tête>` d'`origin` (D77.6-b).
  * Le commit est récupéré par son SHA : aucune ref locale créée, `FETCH_HEAD` intact.
- * 77.6.3a : sa signature est vérifiée avant toute lecture de son arbre (D77.6-q).
+ * 77.6.3a : sa signature est vérifiée avant toute lecture de son arbre (D77.6-q). Toute la
+ * lecture passe par le git fixe, vérifié avant tout autre appel (D77.6-ah).
  * Ne lève jamais : toute erreur rend `illisible` (§9 b).
  */
 export async function lireVerdictVps(
@@ -164,16 +168,16 @@ export async function lireVerdictVps(
   { id, signataires }: { id: string; signataires: string },
 ): Promise<LectureVerdictVps> {
   try {
+    exiger(existsSync(GIT_FIXE), RAISON_GIT);
     exiger(shaValide(tete), 'Tête illisible.');
     exiger(
       await etape('Format d’objet du dépôt illisible.', () => formatSha1(depot)),
       'Format d’objet du dépôt autre que sha1.',
     );
     const commit = await etape('Référence de verdict distante illisible.', () =>
-      lireRefDistante(depot, `refs/aid-ci/${tete}`),
+      lireRefDistante(depot, `refs/aid-ci/${tete}`, GIT_FIXE),
     );
     if (!commit) return { etat: 'absent' };
-    exiger(existsSync(GIT_FIXE), RAISON_GIT);
     await etape('Récupération du commit de verdict impossible.', () =>
       gitLivraison(
         depot,
@@ -238,7 +242,7 @@ export async function lireVerdictVps(
     exiger(verdict.juge_par === JUGE_PAR, 'Verdict jugé par un autre que la CI locale.');
     // La ref distante est relue : déplacée ou disparue depuis ls-remote, le verdict est illisible.
     const relue = await etape('Référence de verdict distante illisible.', () =>
-      lireRefDistante(depot, `refs/aid-ci/${tete}`),
+      lireRefDistante(depot, `refs/aid-ci/${tete}`, GIT_FIXE),
     );
     exiger(relue === commit, 'Référence de verdict déplacée pendant la lecture.');
 
@@ -269,16 +273,39 @@ export async function lireVerdictVps(
  * l'exécution du merge. Un verdict vérifié plus ancien que le dernier lu pour `cle`
  * (`<id>/<tête>`) devient illisible ; sinon, même rouge, il devient la mémoire, que l'appelant
  * persiste avant de décider.
+ * D77.6-ai, A4 : le dernier lu est le plus récent de deux sources, le maximum commun à toutes
+ * les boucles, dans l'état du daemon, qui fait foi, et la copie de la boucle (`verdictsLus`).
+ * Le maximum commun est comparé et mis à jour dans une seule transaction.
  */
 export function controlerRejeu(
+  db: Db,
   lecture: LectureVerdictVps,
   cle: string,
   verdictsLus: Record<string, string> | undefined,
 ): { lecture: LectureVerdictVps; verdictsLus: Record<string, string> | undefined } {
   if (lecture.etat !== 'lu') return { lecture, verdictsLus };
-  const dernier = verdictsLus?.[cle];
-  if (dernier !== undefined && Date.parse(lecture.verdict.juge_le) < Date.parse(dernier))
-    return { lecture: { etat: 'illisible', raison: RAISON_REJEU }, verdictsLus };
+  const juge = Date.parse(lecture.verdict.juge_le);
+  const retenu = db
+    .transaction(() => {
+      // Créée à la demande, sans migration : la version du schéma de la base ne change pas.
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS verdicts_vps_lus (cle TEXT PRIMARY KEY NOT NULL, juge_le TEXT NOT NULL)',
+      );
+      const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
+        { juge_le: string } | undefined;
+      if (
+        [commun?.juge_le, verdictsLus?.[cle]].some(
+          (dernier) => dernier !== undefined && juge < Date.parse(dernier),
+        )
+      )
+        return false;
+      db.prepare(
+        'INSERT INTO verdicts_vps_lus (cle, juge_le) VALUES (?, ?) ON CONFLICT (cle) DO UPDATE SET juge_le = excluded.juge_le',
+      ).run(cle, lecture.verdict.juge_le);
+      return true;
+    })
+    .immediate();
+  if (!retenu) return { lecture: { etat: 'illisible', raison: RAISON_REJEU }, verdictsLus };
   return { lecture, verdictsLus: { ...verdictsLus, [cle]: lecture.verdict.juge_le } };
 }
 
@@ -291,8 +318,9 @@ export async function empreinteDeclarationMain(
   shaMain: string,
 ): Promise<string | null> {
   try {
+    // D77.6-ah : lue par le git fixe, comme le verdict auquel elle est comparée.
     if (!shaValide(shaMain) || !(await formatSha1(depot))) return null;
-    const lecture = await lireDeclarationAuCommit((args) => gitBoucle(depot, args), shaMain);
+    const lecture = await lireDeclarationAuCommit((args) => lireObjet(depot, args), shaMain);
     return lecture.etat === 'valide' ? lecture.empreinte : null;
   } catch {
     return null;

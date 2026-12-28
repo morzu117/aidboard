@@ -83,12 +83,19 @@ function executerGit(
   });
 }
 
+/**
+ * 77.6.3a (D77.6-aj) : l'environnement des parcours d'ascendance du mode vps, sans grafts ni
+ * objets de remplacement.
+ */
+export const ENV_ASCENDANCE = { GIT_GRAFT_FILE: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' };
+
 export function gitBoucle(
   depot: string,
   args: string[],
   entree?: string,
   signal?: AbortSignal,
   executable?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   const lectureLongue =
     (args[0] === 'worktree' && args[1] === 'add') ||
@@ -96,7 +103,7 @@ export function gitBoucle(
   return executerGit(
     depot,
     ['-c', 'credential.helper=', '-c', 'core.sshCommand=false', ...args],
-    { ...environnementGate(), ...configGitGlobale() },
+    { ...environnementGate(), ...configGitGlobale(), ...env },
     lectureLongue ? 60_000 : 10_000,
     entree,
     signal,

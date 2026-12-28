@@ -25,7 +25,7 @@ interface GroupesMerge {
   sources: SourcesMerge | { source: 'vps' };
   arret: { demande: boolean };
   pr: { brouillon: boolean; base: string; baseAttendue: string; fork: boolean };
-  protection: { strict: boolean } | ProtectionRuleset | ProtectionAid;
+  protection: { strict: boolean } | ProtectionRuleset | ProtectionAid | ProtectionIllisible;
   isolation: { active: boolean };
 }
 
@@ -44,6 +44,12 @@ export interface ProtectionAid {
   /** Les commits de main depuis le GO qu'aucune boucle d'AID n'a mergés. */
   horsAid: readonly string[];
   alerte?: string;
+}
+
+/** 77.6.3a (D77.6-aj) : une ascendance falsifiable (grafts, clone superficiel), à texte fixe. */
+export interface ProtectionIllisible {
+  garde: 'ruleset' | 'aid';
+  raison: string;
 }
 
 /** D77.6-o : les trois règles du ruleset de transition. */
@@ -167,6 +173,7 @@ function evaluerProtection(
 ): Evaluation {
   if ('strict' in protection)
     return typeof protection.strict === 'boolean' ? protection.strict : 'illisible';
+  if ('raison' in protection) return 'illisible';
   if (protection.garde === 'ruleset')
     return listeLisible(protection.regles)
       ? REGLES_TRANSITION.every((type) => protection.regles.includes(type))
