@@ -8,6 +8,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   stat,
   symlink,
@@ -1088,16 +1089,20 @@ describe(
       await publierTeteValide();
       expect(await api.publierDepots(sansSignature)).toBe(1);
 
+      vi.resetModules();
+      const redemarre = (await import(publieurModule)) as PublieurDepots;
       const apres = { ...config };
       requetes.length = 0;
-      expect(await api.publierDepots(apres)).toBe(1);
+      expect(await redemarre.publierDepots(apres)).toBe(1);
       expect(commits()[0]!.corps.signature).toMatch(ARMURE_RE);
 
       requetes.length = 0;
-      expect(await api.publierDepots(apres)).toBe(0);
+      expect(await redemarre.publierDepots(apres)).toBe(0);
       expect(requetes).toEqual([]);
       requetes.length = 0;
-      expect(await api.publierDepots({ ...config })).toBe(0);
+      vi.resetModules();
+      const neuf = (await import(publieurModule)) as PublieurDepots;
+      expect(await neuf.publierDepots({ ...config })).toBe(0);
       expect(requetes).toEqual([]);
     });
 
@@ -1150,14 +1155,20 @@ describe(
 
         // sans signature, la trace ancienne n'entraîne aucune republication
         requetes.length = 0;
-        expect(await api.publierDepots({ ...sansSignature })).toBe(0);
+        vi.resetModules();
+        const sansCle = (await import(publieurModule)) as PublieurDepots;
+        expect(await sansCle.publierDepots({ ...sansSignature })).toBe(0);
         expect(requetes).toEqual([]);
 
         // avec signature, elle est republiée une seule fois
-        expect(await api.publierDepots({ ...config })).toBe(1);
+        vi.resetModules();
+        const avecCle = (await import(publieurModule)) as PublieurDepots;
+        expect(await avecCle.publierDepots({ ...config })).toBe(1);
         expect(commits()[0]!.corps.signature).toMatch(ARMURE_RE);
         requetes.length = 0;
-        expect(await api.publierDepots({ ...config })).toBe(0);
+        vi.resetModules();
+        const neuf = (await import(publieurModule)) as PublieurDepots;
+        expect(await neuf.publierDepots({ ...config })).toBe(0);
         expect(requetes).toEqual([]);
       },
     );
@@ -1883,4 +1894,245 @@ describe('plage de dates contrôlée avant l’intention (D77.5-as)', { timeout:
       });
     },
   );
+});
+
+/*
+ * Retours de Codex, passe 3 (tri D77.5-at et au, tri-codex-7752c.md). Choix du testeur :
+ * - at : « requête Git de publication » garde le sens de la passe 1 : toute requête sous
+ *   `/repos/<dépôt>/git/`. Le jeton de l'App n'est pas contraint. Une préparation en échec n'en
+ *   émet aucune pour ce dépôt à ce passage, et aucune trace de ce dépôt ne passe à
+ *   `publie: true`. L'écriture d'une intention `publie: false` n'est pas contrainte ;
+ * - at : l'échec au second appel de signature est obtenu par un enveloppeur qui compte les
+ *   `ssh-keygen -Y` du passage, quel que soit l'ordre des têtes. Deux variantes : `ssh-keygen`
+ *   sort en 1, ou il signe avec une autre clé que celle validée (clé remplacée entre deux
+ *   signatures). Le troisième appel, celui du second dépôt, signe normalement ;
+ * - at : la « seconde tête » hors plage est la seconde dans l'ordre de `readdir` du dossier du
+ *   dépôt, celui que parcourt le publieur. Le test lit cet ordre, puis date la seconde tête hors
+ *   plage ; sur le code de 1ce31c58, la première est donc publiée avant le contrôle de la seconde ;
+ * - at : « dans l'ordre actuel » : pour chaque tête, dans l'ordre de `readdir`, blob, arbre,
+ *   commit puis ref, la première tête entièrement avant la seconde. Ce test de non-régression est
+ *   vert sur 1ce31c58 ;
+ * - at : la préparation avant le réseau est observée directement : à la première requête sous
+ *   `/repos/<dépôt>/git/`, les deux `ssh-keygen -Y sign` du dépôt ont déjà eu lieu ;
+ * - at : le passage retourne le nombre de publications, soit 1 (le second dépôt), et le passage
+ *   suivant, signature rétablie, publie les deux têtes du premier dépôt ;
+ * - au : un redémarrage est `vi.resetModules()` puis un import dynamique du publieur, comme dans
+ *   le test de déterminisme. Les autres `{ ...config }` du fichier, hors des deux tests nommés
+ *   par le tri, restent des objets de configuration du même processus (D77.5-ar).
+ */
+
+const teteA2 = 'e'.repeat(40);
+
+/** Les têtes d'un dépôt, dans l'ordre où `readdir` les rend, celui du publieur. */
+async function ordreDesTetes(id: string): Promise<string[]> {
+  const entrees = await readdir(join(config.resultats, 'depots', id));
+  return entrees.filter((nom) => /^[0-9a-f]{40}$/.test(nom));
+}
+
+/** L'enveloppeur `ssh-keygen` : le second `-Y` du passage échoue selon `mode`, les autres signent. */
+async function secondeSignatureEnEchec(mode: 'echec' | 'autre-cle'): Promise<string> {
+  const autre = join(racine, 'autre_ed25519');
+  genererCle(autre);
+  const compteur = join(racine, 'signatures.compte');
+  const action =
+    mode === 'echec'
+      ? 'exit 1'
+      : `args=(); suivant=0
+        for a in "$@"; do
+            if (( suivant )); then args+=('${autre}'); suivant=0; else args+=("$a"); fi
+            if [[ $a == -f ]]; then suivant=1; fi
+        done
+        exec '${sshKeygenReel}' "\${args[@]}"`;
+  await enveloppeur(`if [[ " $* " == *' -Y '* ]]; then
+    n=0; if [[ -f '${compteur}' ]]; then n=$(<'${compteur}'); fi
+    n=$((n + 1)); printf '%s' "$n" >'${compteur}'
+    if (( n == 2 )); then
+        ${action}
+    fi
+fi
+exec '${sshKeygenReel}' "$@"`);
+  return compteur;
+}
+
+/** Le second dépôt du passage est publié, signé par la clé validée. */
+async function secondDepotPublie(): Promise<void> {
+  const commitB = refPubliee(nomDepotB, teteB);
+  assert(commitB, 'ref du second dépôt absente');
+  const envoye = commits().find((r) => r.chemin.includes(nomDepotB));
+  expect(envoye?.corps.signature).toMatch(ARMURE_RE);
+  expect(envoye?.reponse.sha).toBe(commitB);
+  expect((await prouverParGit(commitB, cleSignature)).code).toBe(0);
+  expect(await lireTrace(idB, teteB)).toMatchObject({
+    publie: true,
+    cle_signature: empreinteCle(cleSignature),
+  });
+}
+
+/** Aucune publication du premier dépôt à ce passage : ni requête Git, ni ref, ni trace publiée. */
+async function premierDepotIntact(): Promise<void> {
+  expect(requetesDepot(nomDepotA)).toEqual([]);
+  expect(refPubliee(nomDepotA, teteA)).toBeUndefined();
+  expect(refPubliee(nomDepotA, teteA2)).toBeUndefined();
+  expect(await tracePubliee(idA, teteA)).toBe(false);
+  expect(await tracePubliee(idA, teteA2)).toBe(false);
+  expect(avertissements.join('\n')).toContain(`${ECHEC_SIGNATURE} ${idA}`);
+}
+
+describe(
+  'toutes les signatures d’un dépôt sont préparées avant son premier envoi (D77.5-at)',
+  { timeout: delaiTest },
+  () => {
+    it.each([
+      ['ssh-keygen sort en 1', 'echec'],
+      ['ssh-keygen signe avec une autre clé que celle validée', 'autre-cle'],
+    ] as const)(
+      'deux têtes du même dépôt, échec au second appel de signature (%s) : rien n’est publié pour ce dépôt, le second dépôt l’est',
+      async (_cas, mode) => {
+        config.depots = [
+          { id: idA, nomDepot: nomDepotA },
+          { id: idB, nomDepot: nomDepotB },
+        ];
+        await publierTeteValide({ id: idA, tete: teteA });
+        await publierTeteValide({ id: idA, tete: teteA2 });
+        await publierTeteValide({ id: idB, tete: teteB });
+        const compteur = await secondeSignatureEnEchec(mode);
+
+        expect(await api.publierDepots(config)).toBe(1);
+
+        // l'échec a bien eu lieu au second appel, celui de la seconde tête du premier dépôt
+        expect(readFileSync(compteur, 'utf8')).toBe('3');
+        await premierDepotIntact();
+        await secondDepotPublie();
+
+        // signature rétablie : le passage suivant publie les deux têtes du premier dépôt
+        await enveloppeur(`exec '${sshKeygenReel}' "$@"`);
+        requetes.length = 0;
+        expect(await api.publierDepots(config)).toBe(2);
+        for (const tete of [teteA, teteA2]) {
+          const commit = refPubliee(nomDepotA, tete);
+          assert(commit, 'ref du premier dépôt absente');
+          expect((await prouverParGit(commit, cleSignature)).code).toBe(0);
+          expect(await lireTrace(idA, tete)).toMatchObject({
+            publie: true,
+            cle_signature: empreinteCle(cleSignature),
+          });
+        }
+        expect(requetesDepot(nomDepotB)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['+010000-01-01T00:00:00.000Z', Date.UTC(10000, 0, 1)],
+      ['1969-12-31T23:59:59.999Z', -1],
+    ])(
+      'deux têtes du même dépôt, la seconde jugée hors plage (%s) : rien n’est publié pour ce dépôt, le second dépôt l’est',
+      async (date, horsPlage) => {
+        expect(iso(horsPlage)).toBe(date);
+        config.depots = [
+          { id: idA, nomDepot: nomDepotA },
+          { id: idB, nomDepot: nomDepotB },
+        ];
+        await publierTeteValide({ id: idA, tete: teteA });
+        await publierTeteValide({ id: idA, tete: teteA2 });
+        await publierTeteValide({ id: idB, tete: teteB });
+        const ordre = await ordreDesTetes(idA);
+        expect([...ordre].sort()).toEqual([teteA, teteA2].sort());
+        const seconde = ordre[1]!;
+        await publierTeteDatee({ id: idA, tete: seconde, fin: horsPlage });
+        // réécrire les fichiers de la seconde tête ne change pas l'ordre du dossier du dépôt
+        expect(await ordreDesTetes(idA)).toEqual(ordre);
+
+        expect(await api.publierDepots(config)).toBe(1);
+
+        await premierDepotIntact();
+        await secondDepotPublie();
+      },
+    );
+
+    it('deux têtes qui se signent bien : les deux refs sont publiées, dans l’ordre actuel', async () => {
+      await publierTeteValide({ id: idA, tete: teteA });
+      await publierTeteValide({ id: idA, tete: teteA2 });
+      const ordre = await ordreDesTetes(idA);
+
+      expect(await api.publierDepots(config)).toBe(2);
+
+      const base = `/repos/${nomDepotA}/git`;
+      expect(
+        requetesDepot(nomDepotA).map(({ methode, chemin, statut, corps }) => [
+          methode,
+          chemin,
+          statut,
+          chemin.endsWith('/refs') ? corps.ref : undefined,
+        ]),
+      ).toEqual(
+        ordre.flatMap((tete) => [
+          ['POST', `${base}/blobs`, 201, undefined],
+          ['POST', `${base}/trees`, 201, undefined],
+          ['POST', `${base}/commits`, 201, undefined],
+          ['POST', `${base}/refs`, 201, `refs/aid-ci/${tete}`],
+        ]),
+      );
+      expect(commits().map(({ corps }) => corps.message)).toEqual(
+        ordre.map((tete) => `aid-ci success ${tete}`),
+      );
+      expect(appelsSignature()).toHaveLength(2);
+      for (const tete of ordre) {
+        const commit = refPubliee(nomDepotA, tete);
+        assert(commit, 'ref absente');
+        expect((await prouverParGit(commit, cleSignature)).code).toBe(0);
+        expect(await lireTrace(idA, tete)).toMatchObject({
+          publie: true,
+          cle_signature: empreinteCle(cleSignature),
+        });
+      }
+    });
+
+    it('les signatures des deux têtes sont faites avant la première requête Git du dépôt', async () => {
+      await publierTeteValide({ id: idA, tete: teteA });
+      await publierTeteValide({ id: idA, tete: teteA2 });
+      const signaturesAuPremierEnvoi: number[] = [];
+      const reel = globalThis.fetch.bind(globalThis);
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        (entree: string | URL | Request, init?: RequestInit) => {
+          const adresse = entree instanceof Request ? entree.url : String(entree);
+          if (
+            signaturesAuPremierEnvoi.length === 0 &&
+            new URL(adresse).pathname.startsWith(`/repos/${nomDepotA}/git/`)
+          ) {
+            signaturesAuPremierEnvoi.push(appelsSignature().length);
+          }
+          return reel(entree, init);
+        },
+      );
+
+      expect(await api.publierDepots(config)).toBe(2);
+
+      expect(signaturesAuPremierEnvoi).toEqual([2]);
+      expect(appelsSignature()).toHaveLength(2);
+      expect(refPubliee(nomDepotA, teteA)).toBeDefined();
+      expect(refPubliee(nomDepotA, teteA2)).toBeDefined();
+    });
+  },
+);
+
+describe('redémarrage réel du publieur (D77.5-au)', { timeout: delaiTest }, () => {
+  it('un processus neuf, avec la même clé et la trace signée sur disque, n’émet aucune requête', async () => {
+    await publierTeteValide();
+    expect(await api.publierDepots(config)).toBe(1);
+    const trace = await readFile(cheminTrace(idA, teteA), 'utf8');
+    expect(JSON.parse(trace)).toMatchObject({
+      publie: true,
+      cle_signature: empreinteCle(cleSignature),
+    });
+    const signatures = appelsSignature().length;
+
+    vi.resetModules();
+    const neuf = (await import(publieurModule)) as PublieurDepots;
+    requetes.length = 0;
+    expect(await neuf.publierDepots({ ...config })).toBe(0);
+
+    expect(requetes).toEqual([]);
+    expect(appelsSignature()).toHaveLength(signatures);
+    expect(await readFile(cheminTrace(idA, teteA), 'utf8')).toBe(trace);
+  });
 });
