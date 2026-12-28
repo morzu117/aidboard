@@ -1,6 +1,14 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { vi } from 'vitest';
 import { empreinteDepot, empreinteMetadonnees } from '../../src/daemon/boucle/controles.js';
 import { creer } from '../../src/daemon/boucle/depot.js';
@@ -89,6 +97,24 @@ export interface EtatGh {
   refuserRollup?: boolean;
   /** `gh pr view` sort en 1 pour une PR déjà mergée (relecture impossible après le merge). */
   echecVueApresMerge?: boolean;
+  /**
+   * 77.6.3a, passe 3 (retours de Codex, passe 2) : une fois `gh pr merge` appelé (qu'il ait
+   * mergé ou non), `gh pr view` rend ce JSON tel quel, avec le code 0 (relecture incomplète).
+   */
+  vueApresMerge?: unknown;
+  /** Une fois `gh pr merge` appelé, mergée ou non, `gh pr view` sort en 1 (avec `stderrVue`). */
+  echecVueApresTentative?: boolean;
+  /** Le stderr de `gh pr merge` en échec (`echecMerge`), à la place du texte par défaut. */
+  stderrMerge?: string;
+  /** `gh pr view --json <champs>`, pour ces champs exactement, sort en 1 (avec `stderrVue`). */
+  echecVueChamps?: string;
+  /**
+   * Le stderr de `gh pr view` en échec (`echecVueApresTentative`, `echecVueChamps`), à la place
+   * de `HTTP 502`.
+   */
+  stderrVue?: string;
+  /** Posé par le faux gh à l'entrée de `gh pr merge` : la commande a été lancée. */
+  mergeAppele?: boolean;
 }
 
 export type AppelGh = string[];
@@ -154,6 +180,12 @@ if (!branche) erreur('aucune PR');
 const tete = git('rev-parse', '--verify', 'refs/heads/' + branche);
 const fusion = etat.fusions[numero];
 if (action === 'view') {
+  if (etat.echecVueChamps && valeur('--json') === etat.echecVueChamps) erreur(etat.stderrVue || 'HTTP 502');
+  if (etat.mergeAppele && etat.echecVueApresTentative) erreur(etat.stderrVue || 'HTTP 502');
+  if (etat.mergeAppele && 'vueApresMerge' in etat) {
+    json(etat.vueApresMerge);
+    process.exit(0);
+  }
   if (fusion && etat.echecVueApresMerge) erreur('HTTP 502');
   json({
     number: Number(numero), headRefOid: tete, baseRefName: (etat.bases && etat.bases[numero]) || 'main', headRefName: branche,
@@ -166,6 +198,11 @@ if (action === 'view') {
   process.exit(0);
 }
 if (action !== 'merge') erreur('action PR inattendue');
+{
+  const entree = JSON.parse(readFileSync(fichier, 'utf8'));
+  entree.mergeAppele = true;
+  writeFileSync(fichier, JSON.stringify(entree));
+}
 if (fusion) erreur('PR déjà mergée');
 if (valeur('--match-head-commit') !== tete) erreur('tête de PR modifiée');
 if (etat.reglesPendantMerge) {
@@ -174,7 +211,7 @@ if (etat.reglesPendantMerge) {
   writeFileSync(fichier, JSON.stringify(pendant));
 }
 if (etat.delaiMergeMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, etat.delaiMergeMs);
-if (etat.echecMerge === 'avant') erreur('fusion refusée');
+if (etat.echecMerge === 'avant') erreur(etat.stderrMerge || 'fusion refusée');
 const main = git('rev-parse', 'refs/heads/main');
 const jetons = etat.parents ?? (args.includes('--merge') ? ['main', 'tete'] : ['main']);
 const parents = jetons.flatMap((jeton) => ['-p', jeton === 'main' ? main : jeton === 'tete' ? tete : jeton]);
@@ -184,7 +221,7 @@ git('update-ref', 'refs/heads/main', commit);
 const apres = JSON.parse(readFileSync(fichier, 'utf8'));
 apres.fusions[numero] = commit;
 writeFileSync(fichier, JSON.stringify(apres));
-if (etat.echecMerge === 'apres') erreur('délai de réponse dépassé');
+if (etat.echecMerge === 'apres') erreur(etat.stderrMerge || 'délai de réponse dépassé');
 `,
     { mode: 0o700 },
   );
@@ -201,6 +238,35 @@ if (etat.echecMerge === 'apres') erreur('délai de réponse dépassé');
         .map((ligne) => JSON.parse(ligne) as AppelGh);
     },
   };
+}
+
+/** Le vrai git, résolu dans le PATH du test avant qu'il ne soit remplacé. */
+function vraiGit() {
+  for (const dossier of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dossier)) continue;
+    try {
+      accessSync(join(dossier, 'git'), constants.X_OK);
+      return join(dossier, 'git');
+    } catch {
+      // Dossier suivant.
+    }
+  }
+  throw new Error('git introuvable');
+}
+
+/**
+ * 77.6.3a, passe 3 (D77.6-ah) : un faux `git` en tête du PATH du processus. Chaque entrée de
+ * `cas` est une branche de `case " $* " in … esac` (sh) ; tout le reste est délégué au vrai git.
+ */
+export function poserFauxGit(dossier: string, cas: string[]) {
+  const bin = mkdtempSync(join(dossier, 'bin-git-'));
+  writeFileSync(
+    join(bin, 'git'),
+    ['#!/bin/sh', 'case " $* " in', ...cas, 'esac', `exec ${vraiGit()} "$@"`, ''].join('\n'),
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+  return bin;
 }
 
 /** Les appels `gh api` dont la route contient `fragment`. */

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -878,3 +878,286 @@ describe.skipIf(!sshKeygenDisponible)('required_approving_review_count validé (
     });
   }, 30_000);
 });
+
+/*
+ * 77.6.3a, passe 3 : les retours de Codex sur fbb8a487 (tri-codex-7763a-b.md, D77.6-ai à
+ * D77.6-am), au niveau du service.
+ *
+ * Choix du testeur :
+ * - D77.6-ai : la mémoire du rejeu est commune à toutes les boucles d'un couple (dépôt,
+ *   tête). Une seule boucle active par sujet (index `boucles_sujet_actif`) : la boucle 1 est
+ *   abandonnée (`arretee`), puis une boucle 2 reprend la même tête. La mémoire est alimentée par
+ *   une vraie lecture de la boucle 1, jamais écrite à la main : son emplacement reste libre ;
+ * - D77.6-aj : `info/grafts` ou `shallow` dans le dépôt git du clone, présents dès le GO
+ *   (avant le relevé des métadonnées), rendent la protection `illisible`
+ *   (`{ vraie: false, raison: 'illisible' }`), en garde aid comme en garde ruleset ; le texte
+ *   fixe est libre, mais ne contient aucun chemin local ; aucun `gh pr merge` ;
+ * - D77.6-ak : la relecture d'après merge est rendue incomplète par le faux gh
+ *   (`vueApresMerge` : `{}`, état nul, `MERGED` sans SHA, `MERGED` avec un SHA invalide) ou
+ *   impossible (`echecVueApresMerge`). La boucle reste en `merge_en_cours`, sans escalade ; au
+ *   passage suivant, la relecture fiable conclut : merge d'AID consigné dans `shaMerge` (la
+ *   marque a donc été gardée), contrôle des parents compris ;
+ * - D77.6-al : la seconde tentative est posée comme la pose le service après une demande de
+ *   confirmation PDA restée sans réponse (étape `merge` suivante, `merger`, `tentativeMerge`,
+ *   même preuve ; demande `ouverte` échue), comme le test D77.6-ad ci-dessus ; la marque n'est
+ *   jamais lue directement : seul compte où le merge humain est consigné ;
+ * - D77.6-am : la chaîne sentinelle du stderr de gh est cherchée dans TOUTES les tables de la
+ *   base SQLite (données de boucle, étapes, demandes…) et dans tout ce qui passe par console.
+ */
+
+/** Toutes les lignes de toutes les tables de la base, sérialisées. */
+function toutLeContenu(montage: Montage) {
+  const tables = montage.db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all() as { name: string }[];
+  return tables
+    .map(({ name }) => JSON.stringify(montage.db.prepare(`SELECT * FROM "${name}"`).all()))
+    .join('\n');
+}
+
+describe.skipIf(!sshKeygenDisponible)('mémoire du rejeu commune aux boucles (D77.6-ai)', () => {
+  test('la boucle 1 lit un rouge de 10:30 ; une boucle 2 sur la même tête voit un vert signé de 10:05 republié : ci illisible, merge refusé', async () => {
+    const horloge = midi('2026-12-22');
+    const montage = await preparerMontage();
+    const vertAncien = montage.publier('success', '2026-12-18T10:05:00.000Z').commit;
+    montage.publier('failure', '2026-12-18T10:30:00.000Z');
+    await bouclePrete(montage, montage.premier, 'boucle-1');
+    const service = creerService(montage, montage.modeVps(), horloge);
+    await service.tic();
+    expect(conditions(montage).ci).toMatchObject({
+      vraie: false,
+      valeur: { lecture: 'lu', verdict: { conclusion: 'failure' } },
+    });
+
+    // La boucle 1 est abandonnée ; une boucle 2, d'un autre identifiant, reprend la même tête.
+    const abandonnee = lireDerniere(montage.db, montage.premier.id)!;
+    expect(abandonnee.id).toBe('boucle-1');
+    abandonnee.etat.phase = 'arretee';
+    enregistrer(montage.db, abandonnee);
+    sh(montage.origin, 'update-ref', `refs/aid-ci/${montage.premier.tete}`, vertAncien);
+    await bouclePrete(montage, montage.premier, 'boucle-2');
+    horloge.heure += 5 * 60_000;
+    await service.tic();
+
+    expect(lireDerniere(montage.db, montage.premier.id)!.id).toBe('boucle-2');
+    expect(conditions(montage).ci).toMatchObject({
+      vraie: false,
+      raison: 'illisible',
+      valeur: { source: 'vps', lecture: 'illisible', verdict: null, raison: RAISON_REJEU },
+    });
+    expect(service.lire(montage.premier.id)).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: 'merge_refuse' },
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('grafts et clones superficiels refusés (D77.6-aj)', () => {
+  test.each([
+    ['info/grafts', 'garde aid'],
+    ['shallow', 'garde aid'],
+    ['info/grafts', 'garde ruleset'],
+    ['shallow', 'garde ruleset'],
+  ] as const)(
+    '%s présent dès le GO, %s : protection illisible, aucun merge',
+    async (fichier, cas) => {
+      tenirHorsPerimetre();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const garde = cas === 'garde aid' ? garde2027 : undefined;
+      const horloge = midi('2027-01-05');
+      const montage = await preparerMontage(garde ? { regles: 'erreur' } : {});
+      montage.publier('success');
+      // Une ligne qui ne retire aucun commit de l'histoire : seule la présence du fichier compte.
+      const gitDir = sh(montage.clone, 'rev-parse', '--absolute-git-dir');
+      mkdirSync(join(gitDir, 'info'), { recursive: true });
+      writeFileSync(join(gitDir, fichier), `${montage.go}\n`);
+      await bouclePrete(montage);
+      const service = creerService(montage, montage.modeVps(garde), horloge);
+      await service.tic();
+      const protection = conditions(montage).protection;
+      expect(protection).toMatchObject({ vraie: false, raison: 'illisible' });
+      expect(JSON.stringify(protection)).not.toContain(montage.dossier);
+      horloge.heure += 2 * 60_000;
+      await service.tic();
+      expect(appelsMerge(montage.appels())).toEqual([]);
+    },
+    60_000,
+  );
+});
+
+describe.skipIf(!sshKeygenDisponible)('relecture de la PR après gh pr merge (D77.6-ak)', () => {
+  test.each([
+    ['{}', {}],
+    ['un état nul', { state: null, mergeCommit: null }],
+    ['MERGED sans SHA', { state: 'MERGED', mergeCommit: null }],
+    ['MERGED avec un SHA invalide', { state: 'MERGED', mergeCommit: { oid: 'zzz' } }],
+  ])(
+    'merge effectif, gh en erreur, relecture %s : merge_en_cours, puis réconciliation',
+    async (_cas, vue) => {
+      const { montage, service, horloge } = await jusquAuMerge((montage) => {
+        montage.configurer({ echecMerge: 'apres', vueApresMerge: vue });
+      });
+      const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+      expect(fusion).not.toBe(montage.base);
+      const lu = service.lire(montage.premier.id) as { phase: string; escalade: unknown };
+      expect(lu.phase).toBe('merge_en_cours');
+      expect(lu.escalade).toBeNull();
+
+      // La relecture redevient fiable : le passage suivant réconcilie, sans relancer de merge.
+      montage.configurer({ vueApresMerge: undefined });
+      horloge.heure += 2 * 60_000;
+      await service.tic();
+      expect(appelsMerge(montage.appels())).toHaveLength(1);
+      const etat = lireDerniere(montage.db, montage.premier.id)!.etat as {
+        mergeExterne?: string;
+      };
+      expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'mergee', shaMerge: fusion });
+      expect(etat.mergeExterne).toBeUndefined();
+    },
+    60_000,
+  );
+
+  test('gh pr merge réussit, la relecture subit une erreur réseau : merge_en_cours, puis contrôle des parents', async () => {
+    const { montage, service, horloge } = await jusquAuMerge((montage, concurrent) => {
+      montage.configurer({ parents: [concurrent], echecVueApresMerge: true });
+    });
+    const fusion = sh(montage.origin, 'rev-parse', 'refs/heads/main');
+    const lu = service.lire(montage.premier.id) as { phase: string; escalade: unknown };
+    expect(lu.phase).toBe('merge_en_cours');
+    expect(lu.escalade).toBeNull();
+
+    montage.configurer({ echecVueApresMerge: false });
+    horloge.heure += 2 * 60_000;
+    await service.tic();
+    expect(appelsMerge(montage.appels())).toHaveLength(1);
+    expect(service.lire(montage.premier.id)).toMatchObject({
+      phase: 'escalade',
+      shaMerge: fusion,
+      escalade: {
+        raison: 'merge_hors_base',
+        constats: expect.arrayContaining([MERGE_HORS_BASE]),
+      },
+    });
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('marque de merge rattachée à la tentative (D77.6-al)', () => {
+  test('deux tentatives sur la même tête : la première échoue sans merger et se réconcilie par reprise ; un merge humain après l’expiration de la seconde va dans mergeExterne', async () => {
+    // Tentative 1 : gh pr merge échoue sans merger, la relecture immédiate est impossible.
+    const { montage, service, horloge } = await jusquAuMerge((montage) => {
+      montage.configurer({ echecMerge: 'avant', echecVueApresTentative: true });
+    });
+    expect(sh(montage.origin, 'rev-parse', 'refs/heads/main')).toBe(montage.base);
+    expect(service.lire(montage.premier.id)).toMatchObject({ phase: 'merge_en_cours' });
+
+    // Reprise : la PR est relue ouverte, réconciliation définitive sans merge.
+    montage.configurer({ echecVueApresTentative: false });
+    horloge.heure += 2 * 60_000;
+    await service.tic();
+    expect(service.lire(montage.premier.id)).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: 'merge_refuse' },
+    });
+
+    // Tentative 2 sur la même tête : sa demande de confirmation expire sans réponse.
+    const boucle = lireDerniere(montage.db, montage.premier.id)!;
+    const premiere = boucle.etat.etapes.at(-1)!;
+    expect(premiere).toMatchObject({ type: 'merge', tentative: 1 });
+    boucle.etat.phase = 'merge_en_cours';
+    delete boucle.etat.escalade;
+    delete boucle.etat.constats;
+    boucle.etat.etapes.push({
+      type: 'merge',
+      tentative: 2,
+      sousEtat: 'merger',
+      debut: horloge.heure,
+      echeance: null,
+      agentId: null,
+      issue: null,
+      teteDepart: montage.premier.tete,
+      tentativeMerge: true,
+      modeCi: premiere.modeCi,
+      preuve: premiere.preuve,
+    } as (typeof boucle.etat.etapes)[number]);
+    enregistrer(montage.db, boucle);
+    montage.db
+      .prepare(
+        `INSERT INTO pda_demandes (id, action, sujet, h_demande, numero, echeance, etat, cree_a, params)
+         VALUES ('dem-seconde', 'merge', 'merge', 'h', '1235', ?, 'ouverte', 'date', ?)`,
+      )
+      .run(horloge.heure + 30_000, JSON.stringify({ daemon: { boucleId: boucle.id } }));
+    // Après l'expiration, un administrateur merge la PR à la main.
+    const manuel = sh(
+      montage.origin,
+      'commit-tree',
+      `${montage.premier.tete}^{tree}`,
+      '-p',
+      montage.base,
+      '-m',
+      'Merge manuel',
+    );
+    sh(montage.origin, 'update-ref', 'refs/heads/main', manuel);
+    montage.configurer({ fusions: { [montage.premier.numero]: manuel } });
+    horloge.heure += 60_000;
+    await service.tic();
+
+    expect(appelsMerge(montage.appels())).toHaveLength(1);
+    const etat = lireDerniere(montage.db, montage.premier.id)!.etat as {
+      shaMerge?: string;
+      mergeExterne?: string;
+    };
+    expect(etat.shaMerge).toBeUndefined();
+    expect(etat).toMatchObject({ mergeExterne: manuel });
+  }, 60_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)(
+  'erreurs externes traduites avant persistance (D77.6-am)',
+  () => {
+    const SENTINELLE = 'SENTINELLE-77-6-am https://jeton:secret@exemple.invalid/x';
+
+    test.each([
+      [
+        'gh pr merge refusé sans merger, PR relue ouverte',
+        { echecMerge: 'avant', stderrMerge: SENTINELLE },
+      ],
+      [
+        'gh pr view en erreur à la préparation du merge',
+        { echecVueChamps: 'number,headRefOid,state', stderrVue: SENTINELLE },
+      ],
+    ] as const)(
+      'stderr de gh (%s) : la sentinelle n’est ni persistée ni journalisée',
+      async (_cas, reglage) => {
+        const journaux = (['error', 'warn', 'log', 'info', 'debug'] as const).map((niveau) =>
+          vi.spyOn(console, niveau).mockImplementation(() => {}),
+        );
+        tenirHorsPerimetre();
+        const horloge = midi('2026-12-22');
+        const montage = await preparerMontage();
+        montage.publier('success');
+        montage.configurer(reglage);
+        await bouclePrete(montage);
+        const service = creerService(montage, montage.modeVps(), horloge);
+        // La relecture passe en attente, la suivante tente le merge, la dernière réconcilie.
+        for (let passage = 0; passage < 3; passage++) {
+          await service.tic();
+          horloge.heure += 2 * 60_000;
+        }
+        expect(service.lire(montage.premier.id)).toMatchObject({
+          phase: 'escalade',
+          escalade: { raison: 'merge_refuse' },
+        });
+        expect(sh(montage.origin, 'rev-parse', 'refs/heads/main')).toBe(montage.base);
+        // Témoin : le faux gh a bien été réglé pour écrire la sentinelle sur son stderr.
+        expect(readFileSync(join(montage.dossier, 'gh-etat.json'), 'utf8')).toContain(SENTINELLE);
+
+        expect(toutLeContenu(montage)).not.toContain('SENTINELLE');
+        expect(JSON.stringify(service.lire(montage.premier.id))).not.toContain('SENTINELLE');
+        for (const journal of journaux)
+          expect(JSON.stringify(journal.mock.calls)).not.toContain('SENTINELLE');
+      },
+      60_000,
+    );
+  },
+);

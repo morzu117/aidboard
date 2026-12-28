@@ -519,3 +519,81 @@ describe('analyse de la sortie de verify-commit (D77.6-af)', () => {
     expect(empreinteSignatureSsh(stdout, stderr)).toBeNull();
   });
 });
+
+/*
+ * 77.6.3a, passe 3 : les retours de Codex sur fbb8a487 (tri-codex-7763a-b.md, D77.6-ah,
+ * D77.6-an).
+ *
+ * Choix du testeur :
+ * - D77.6-ah : la sélection du verdict (les deux `ls-remote` de la ref) passe par le git au
+ *   chemin fixe. Un faux git du PATH qui ne ment QUE sur `ls-remote`, en désignant un ancien
+ *   vert signé déjà présent dans le clone, ne change pas le verdict lu : le rouge publié, ou
+ *   `illisible`, jamais le vert ;
+ * - D77.6-an : `empreinteSignatureSsh` exige exactement une empreinte `SHA256:` reconnue
+ *   (`SHA256:` suivi de 43 caractères base64) dans stdout et stderr réunis, en plus de
+ *   l'unique ligne `Good`. Deux empreintes, même identiques, même sur la seule ligne `Good`,
+ *   rendent `null`.
+ */
+
+describe.skipIf(!sshKeygenDisponible)('sélection du verdict par le git fixe (D77.6-ah)', () => {
+  test('un vert signé ancien déjà récupéré, un rouge courant, un faux git qui ment sur ls-remote : jamais le vert', async () => {
+    const montage = preparer();
+    const vert = { ...montage.verdict, juge_le: '2026-12-18T10:05:00.000Z' };
+    const rouge = {
+      ...verdictValide({ depot: id, tete: montage.tete, main, empreinte, conclusion: 'failure' }),
+      juge_le: '2026-12-18T10:30:00.000Z',
+    };
+    expect(validerVerdictDepot(vert)).toEqual(vert);
+    expect(validerVerdictDepot(rouge)).toEqual(rouge);
+    const commitVert = rapatrier(montage, publierVerdictSigne(montage.origin, vert, montage.vps));
+    // Le VPS rejuge la tête en rouge : la ref distante désigne désormais le rouge.
+    const commitRouge = publierVerdictSigne(montage.origin, rouge, montage.vps);
+    expect(sh(montage.origin, 'rev-parse', `refs/aid-ci/${montage.tete}`)).toBe(commitRouge);
+    fauxGit(montage, [
+      `  *" ls-remote "*"refs/aid-ci/"*) printf '%s\\trefs/aid-ci/%s\\n' ${commitVert} ${montage.tete}; exit 0 ;;`,
+    ]);
+    // Témoin : le git du PATH désigne bien le vieux vert.
+    const temoin = spawnSync('git', ['ls-remote', 'origin', `refs/aid-ci/${montage.tete}`], {
+      cwd: montage.clone,
+      encoding: 'utf8',
+    });
+    expect(temoin.stdout.trim()).toBe(`${commitVert}\trefs/aid-ci/${montage.tete}`);
+
+    const lecture = await montage.lire();
+
+    expect(lecture).not.toMatchObject({ etat: 'lu', commit: commitVert });
+    const issue =
+      lecture.etat === 'lu'
+        ? { commit: lecture.commit, verdict: lecture.verdict }
+        : { etat: lecture.etat };
+    expect([
+      { commit: commitRouge, verdict: resumeAttendu(rouge) },
+      { etat: 'illisible' },
+    ]).toContainEqual(issue);
+  });
+});
+
+describe('une seule empreinte dans la sortie réunie (D77.6-an)', () => {
+  const attendue = `SHA256:${'A'.repeat(43)}`;
+  const autre = `SHA256:${'B'.repeat(43)}`;
+  const bonne = (empreinte: string, principal = 'aid-ci') =>
+    `Good "git" signature for ${principal} with ED25519 key ${empreinte}`;
+
+  test.each([
+    ['deux empreintes sur la seule ligne Good', '', `${bonne(attendue, autre)}\n`],
+    ['la même empreinte deux fois sur la seule ligne Good', '', `${bonne(attendue, attendue)}\n`],
+    [
+      'une ligne Good et une autre empreinte sur une autre ligne',
+      '',
+      `${bonne(attendue)}\n${autre}\n`,
+    ],
+    [
+      'une ligne Good sur stdout, une autre empreinte sur stderr',
+      `${bonne(attendue)}\n`,
+      `clé ${autre}\n`,
+    ],
+    ['une autre empreinte avant la ligne Good', `note ${autre}\n`, `${bonne(attendue)}\n`],
+  ])('%s : null', (_cas, stdout, stderr) => {
+    expect(empreinteSignatureSsh(stdout, stderr)).toBeNull();
+  });
+});

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { enregistrer, lire } from '../../src/daemon/boucle/depot.js';
 import { executerMergeDaemon, preparerMergeDaemon } from '../../src/daemon/boucle/mergeur.js';
@@ -6,15 +7,17 @@ import {
   appelsApi,
   appelsMerge,
   boucleAuMerge,
+  DECLARATION,
   ID,
   nettoyerMontages,
+  poserFauxGit,
   preparerMontage,
   reglesTransition,
   type ModeCiGarde,
   type Montage,
   type Sujet,
 } from '../helpers/montage-garde-vps.js';
-import { sshKeygenDisponible } from '../helpers/verdict-signe.js';
+import { publierVerdictSigne, sshKeygenDisponible } from '../helpers/verdict-signe.js';
 import { publierVerdict, verdictValide } from '../helpers/verdict-vps.js';
 
 /*
@@ -443,3 +446,165 @@ describe.skipIf(!sshKeygenDisponible)('ruleset relu sous le verrou (D77.6-aa)', 
     );
   }, 60_000);
 });
+
+/*
+ * 77.6.3a, passe 3 : les retours de Codex sur fbb8a487 (tri-codex-7763a-b.md, D77.6-ah,
+ * D77.6-ai, D77.6-ao).
+ *
+ * Choix du testeur :
+ * - D77.6-ah : l'empreinte de déclaration de main, comparée à celle du verdict, est lue par le
+ *   git au chemin fixe. Un faux git du PATH qui ne ment que sur `ls-tree <main> -- .aid/ci.json`
+ *   (il désigne une autre déclaration valide, présente dans le clone) ne fait pas accepter un
+ *   verdict jugé sur cette autre déclaration ;
+ * - D77.6-ai : la mémoire du rejeu est commune à toutes les boucles d'un couple (dépôt, tête).
+ *   Elle est alimentée ici par une vraie lecture (la boucle 1 lit le rouge à l'exécution), sans
+ *   écrire nulle part à la main : son emplacement reste libre ;
+ * - D77.6-ao : en mode gh, l'exécution est celle de la base 7f0fd5bb. Une exécution seule fait
+ *   les groupes d'appels gh dans cet ordre : la vue de la PR, la protection, les trois lectures
+ *   des sources (lancées en parallèle, ordre libre entre elles), puis `gh pr merge`. Deux
+ *   exécutions simultanées sur le même dépôt et la même base ne s'attendent pas : chacune
+ *   relit main avant que la première n'ait écrit, et lance son `gh pr merge`.
+ */
+
+describe.skipIf(!sshKeygenDisponible)('empreinte de main lue par le git fixe (D77.6-ah)', () => {
+  test('un faux git du PATH qui substitue la déclaration de main : 409, aucun merge', async () => {
+    const montage = await preparerMontage();
+    // Une autre déclaration valide, écrite dans le clone du daemon.
+    const autreDeclaration = DECLARATION.replace('"delaiMinutes":15', '"delaiMinutes":20');
+    expect(autreDeclaration).not.toBe(DECLARATION);
+    const autre = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: montage.clone,
+      input: autreDeclaration,
+      encoding: 'utf8',
+    }).trim();
+    expect(autre).not.toBe(montage.empreinte);
+    // Un vert bien signé, mais jugé sur l'autre déclaration.
+    publierVerdictSigne(
+      montage.origin,
+      {
+        ...verdictValide({
+          depot: ID,
+          tete: montage.premier.tete,
+          main: montage.base,
+          empreinte: autre,
+        }),
+        juge_le: '2026-12-18T10:05:00.000Z',
+      },
+      montage.vps,
+    );
+    const params = await preparerMerge(montage, montage.modeVps());
+    poserFauxGit(montage.dossier, [
+      `  *" ls-tree ${montage.base} -- .aid/ci.json "*) printf '100644 blob %s\\t.aid/ci.json\\n' ${autre}; exit 0 ;;`,
+    ]);
+    // Témoin : le git du PATH désigne bien l'autre déclaration pour main.
+    expect(sh(montage.clone, 'ls-tree', montage.base, '--', '.aid/ci.json')).toBe(
+      `100644 blob ${autre}\t.aid/ci.json`,
+    );
+
+    await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_ILLISIBLE,
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+  }, 30_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)('mémoire du rejeu commune aux boucles (D77.6-ai)', () => {
+  test('la boucle 1 lit un rouge de 10:30, une boucle 2 sur la même tête voit un vert signé de 10:05 republié : 409, aucun merge', async () => {
+    const montage = await preparerMontage();
+    const vert = montage.publier('success', '2026-12-18T10:05:00.000Z').commit;
+    const boucle1 = boucleAuMerge(montage, montage.modeVps(), montage.premier, 'boucle-1');
+    const params1 = await preparerMergeDaemon(montage.db, montage.premier.id, {
+      type: 'daemon',
+      boucleId: boucle1,
+      tete: montage.premier.tete,
+    });
+    montage.publier('failure', '2026-12-18T10:30:00.000Z');
+    // La boucle 1 lit le rouge de 10:30 (vérifié) à l'exécution.
+    await expect(executerMergeDaemon(montage.db, params1)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_NON_VERT,
+    });
+
+    // La boucle 1 est abandonnée (arrêtée) ; une boucle 2, d'un autre identifiant, reprend la
+    // même tête, et le vieux vert, toujours bien signé, est remis en place.
+    const abandonnee = lire(montage.db, boucle1)!;
+    abandonnee.etat.phase = 'arretee';
+    enregistrer(montage.db, abandonnee);
+    const boucle2 = boucleAuMerge(montage, montage.modeVps(), montage.premier, 'boucle-2');
+    sh(montage.origin, 'update-ref', `refs/aid-ci/${montage.premier.tete}`, vert);
+    const params2 = await preparerMergeDaemon(montage.db, montage.premier.id, {
+      type: 'daemon',
+      boucleId: boucle2,
+      tete: montage.premier.tete,
+    });
+
+    await expect(executerMergeDaemon(montage.db, params2)).rejects.toMatchObject({
+      status: 409,
+      message: VERDICT_ILLISIBLE,
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+  }, 30_000);
+});
+
+describe.skipIf(!sshKeygenDisponible)(
+  'mode gh : exécution de la base, sans verrou (D77.6-ao)',
+  () => {
+    /** Le groupe d'un appel gh de l'exécution en mode gh, dans l'ordre de la base 7f0fd5bb. */
+    function groupe(args: string[]) {
+      if (args[0] === 'pr' && args[1] === 'view') return 0;
+      if (args[0] === 'api' && args[1]!.endsWith('/protection')) return 1;
+      if (args[0] === 'api' && /\/rules\/branches\/|\/check-runs|\/statuses/.test(args[1]!))
+        return 2;
+      if (args[0] === 'pr' && args[1] === 'merge') return 3;
+      return -1;
+    }
+
+    test('ordre des groupes d’appels d’une exécution, puis deux exécutions simultanées qui ne s’attendent pas', async () => {
+      // Une exécution seule : les groupes, dans l'ordre de la base.
+      const seul = await preparerMontage();
+      const params = await preparerMerge(seul, { ci: 'gh' });
+      const avant = seul.appels().length;
+      await expect(executerMergeDaemon(seul.db, params)).resolves.toBeUndefined();
+      const tete = seul.premier.tete;
+      const appels = seul.appels().slice(avant);
+      const rangs = appels.map(groupe);
+      expect(rangs).toEqual([...rangs].sort((a, b) => a - b));
+      const parGroupe = [0, 1, 2, 3].map((rang) =>
+        appels
+          .filter((args) => groupe(args) === rang)
+          .map((args) => JSON.stringify(args.slice(0, 6)).replaceAll(tete, '<tete>'))
+          .sort(),
+      );
+      expect(parGroupe).toEqual([
+        ['["pr","view","7","--json","number,headRefOid,state"]'],
+        ['["api","repos/exemple/depot/branches/main/protection"]'],
+        [
+          '["api","repos/exemple/depot/commits/<tete>/check-runs?filter=latest","--paginate","--slurp"]',
+          '["api","repos/exemple/depot/commits/<tete>/statuses","--paginate","--slurp"]',
+          '["api","repos/exemple/depot/rules/branches/main","--paginate","--slurp"]',
+        ],
+        ['["pr","merge","7","--squash","--match-head-commit","<tete>"]'],
+      ]);
+
+      // Deux exécutions simultanées sur la même base : aucun verrou en mode gh.
+      const montage = await preparerMontage();
+      const second = montage.ajouterSujet();
+      const paires = [
+        await preparerMerge(montage, { ci: 'gh' }, montage.premier),
+        await preparerMerge(montage, { ci: 'gh' }, second),
+      ];
+      // gh pr merge prend son temps avant d'écrire main : sans verrou, les relectures se croisent.
+      montage.configurer({ delaiMergeMs: 3000 });
+
+      const issues = await Promise.allSettled(
+        paires.map((parametres) => executerMergeDaemon(montage.db, parametres)),
+      );
+
+      expect(appelsMerge(montage.appels())).toHaveLength(2);
+      expect(
+        issues.map((issue) => (issue.status === 'rejected' ? issue.reason : null)),
+      ).not.toContainEqual(expect.objectContaining({ message: 'La base a changé' }));
+    }, 60_000);
+  },
+);
