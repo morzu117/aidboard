@@ -1398,3 +1398,157 @@ describe.skipIf(!sshKeygenDisponible)('pas de merge-base sur un clone altéré (
     60_000,
   );
 });
+
+/*
+ * Mini-passage final 77.6.3a (tri-final-b.md), D77.6-aw : en mode vps, avant toute sauvegarde
+ * qui suit `executerMergeDaemon`, le service reprend aussi `erreurMerge` de l'étape `merge` de
+ * même numéro de tentative (comme `verdictsLus` et `mergeLance`), pour que `enregistrerEtapes`
+ * ne l'efface pas.
+ *
+ * Choix du testeur :
+ * - tout passe par `ServiceBoucle.tic()`, porte non armée (DEFAULT_CONFIG) : sans confirmation
+ *   PDA, la porte appelle directement `executerMergeDaemon`. Premier tic : la relecture passe en
+ *   attente ; second tic, deux minutes plus tard : conditions vraies, puis exécution ;
+ * - pour que le verdict soit lu vert aux conditions mais refusé à l'exécution, un relais est
+ *   posé devant le faux gh (AID_GH_BIN) : à la relecture de la base de la PR par l'exécuteur
+ *   (`gh pr view <n> --json baseRefName`, que seul l'exécuteur fait, sous le verrou, avant la
+ *   lecture du verdict), il pose une fois `refs/aid-ci/<tête>` sur un commit préparé, puis
+ *   délègue au faux gh. Témoin : la bascule a servi ;
+ * - tentative 1 : le commit préparé est un verdict vert signé par une autre clé, d'où
+ *   VERDICT_ILLISIBLE ; tentative 2 (boucle remise en livraison, nouveau service) : un rouge
+ *   plus récent bien signé, d'où VERDICT_NON_VERT. Les deux raisons sont aussi témoins dans
+ *   `constats` (le refus vient bien de l'exécuteur, avec cette raison) ;
+ * - « réouverture de la boucle » : le service est fermé, et l'état est relu de SQLite
+ *   (`lireDerniere`), étapes comprises ;
+ * - les `juge_le` (19 décembre) sont postérieurs à ceux des autres cas du fichier : une valeur
+ *   que la carte en mémoire de D77.6-av garderait d'un autre cas sur une même tête ne peut pas
+ *   changer leur issue.
+ */
+
+const VERDICT_ILLISIBLE_MERGE = 'Verdict de la tête illisible';
+const VERDICT_NON_VERT_MERGE = 'Verdict de la tête non vert';
+
+/**
+ * Un relais devant le faux gh : à la relecture de la base de la PR par l'exécuteur, il pose une
+ * fois `refs/aid-ci/<tête>` sur le commit en attente (`basculer`), puis délègue au faux gh.
+ */
+function relaisBascule(montage: Montage) {
+  const fauxGh = process.env.AID_GH_BIN!;
+  const bascule = join(montage.dossier, 'bascule');
+  writeFileSync(bascule, '');
+  const relais = join(montage.dossier, 'gh-relais.cjs');
+  writeFileSync(
+    relais,
+    `#!${process.execPath}
+const { execFileSync, spawnSync } = require('node:child_process');
+const { readFileSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const bascule = ${JSON.stringify(bascule)};
+const champs = args.indexOf('--json') === -1 ? null : args[args.indexOf('--json') + 1];
+if (args[0] === 'pr' && args[1] === 'view' && champs === 'baseRefName') {
+  const commit = readFileSync(bascule, 'utf8').trim();
+  if (commit) {
+    execFileSync('git', ['--git-dir', ${JSON.stringify(montage.origin)}, 'update-ref',
+      ${JSON.stringify(`refs/aid-ci/${montage.premier.tete}`)}, commit]);
+    writeFileSync(bascule, '');
+  }
+}
+const issue = spawnSync(${JSON.stringify(fauxGh)}, args, { stdio: 'inherit' });
+process.exit(issue.status ?? 1);
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('AID_GH_BIN', relais);
+  return {
+    basculer: (commit: string) => writeFileSync(bascule, commit),
+    enAttente: () => readFileSync(bascule, 'utf8').trim(),
+  };
+}
+
+/** Deux tics : la relecture passe en attente, puis la suivante exécute le merge. */
+async function tenterLeMerge(service: ServiceBoucle, horloge: Horloge) {
+  await service.tic();
+  horloge.heure += 2 * 60_000;
+  await service.tic();
+}
+
+/** Les étapes `merge` persistées : [tentative, erreurMerge]. */
+function erreursPersistees(montage: Montage) {
+  return lireDerniere(montage.db, montage.premier.id)!
+    .etat.etapes.filter(({ type }) => type === 'merge')
+    .map(({ tentative, erreurMerge }) => [tentative, erreurMerge]);
+}
+
+/** Tentative 1, par le service sans confirmation PDA : verdict illisible à l'exécution. */
+async function premiereTentativeRefusee() {
+  tenirHorsPerimetre();
+  const horloge = midi('2026-12-22');
+  const montage = await preparerMontage();
+  const malSigne = montage.publier('success', '2026-12-19T10:06:00.000Z', {
+    cle: montage.autre,
+  }).commit;
+  montage.publier('success', '2026-12-19T10:05:00.000Z');
+  const relais = relaisBascule(montage);
+  relais.basculer(malSigne);
+  await bouclePrete(montage);
+  const service = creerService(montage, montage.modeVps(), horloge);
+  await tenterLeMerge(service, horloge);
+  // Témoins : la bascule a servi à l'exécution, les conditions avaient lu le vert bien signé.
+  expect(relais.enAttente()).toBe('');
+  expect(conditions(montage).ci).toMatchObject({
+    vraie: true,
+    valeur: { lecture: 'lu', verdict: { conclusion: 'success' } },
+  });
+  expect(appelsMerge(montage.appels())).toEqual([]);
+  await service.fermer();
+  return { montage, horloge, relais };
+}
+
+describe.skipIf(!sshKeygenDisponible)(
+  'erreurMerge survit à la sauvegarde du service (D77.6-aw)',
+  () => {
+    test('sans confirmation PDA, un verdict illisible à l’exécution refuse le merge : après réouverture de la boucle, l’étape merge de la tentative porte erreurMerge', async () => {
+      const { montage } = await premiereTentativeRefusee();
+
+      const etat = lireDerniere(montage.db, montage.premier.id)!.etat;
+      expect(etat).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'merge_refuse' },
+        constats: [VERDICT_ILLISIBLE_MERGE],
+      });
+      expect(erreursPersistees(montage)).toEqual([[1, VERDICT_ILLISIBLE_MERGE]]);
+    }, 60_000);
+
+    test('deux tentatives refusées pour deux raisons (verdict illisible, puis non vert) : après réouverture, chaque étape merge garde la sienne', async () => {
+      const { montage, horloge, relais } = await premiereTentativeRefusee();
+
+      // Tentative 2, par un nouveau service : vert plus récent aux conditions, rouge plus récent
+      // encore à l'exécution.
+      const rouge = montage.publier('failure', '2026-12-19T10:30:00.000Z').commit;
+      montage.publier('success', '2026-12-19T10:20:00.000Z');
+      relais.basculer(rouge);
+      remettreEnLivraison(montage);
+      horloge.heure += 5 * 60_000;
+      const service = creerService(montage, montage.modeVps(), horloge);
+      await tenterLeMerge(service, horloge);
+      expect(relais.enAttente()).toBe('');
+      expect(conditions(montage).ci).toMatchObject({
+        vraie: true,
+        valeur: { lecture: 'lu', verdict: { conclusion: 'success' } },
+      });
+      expect(appelsMerge(montage.appels())).toEqual([]);
+      await service.fermer();
+
+      const etat = lireDerniere(montage.db, montage.premier.id)!.etat;
+      expect(etat).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'merge_refuse' },
+        constats: [VERDICT_NON_VERT_MERGE],
+      });
+      expect(erreursPersistees(montage)).toEqual([
+        [1, VERDICT_ILLISIBLE_MERGE],
+        [2, VERDICT_NON_VERT_MERGE],
+      ]);
+    }, 60_000);
+  },
+);
