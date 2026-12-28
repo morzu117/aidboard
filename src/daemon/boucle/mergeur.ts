@@ -541,8 +541,14 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
         throw new AidHttpError(409, GARDE_AID_EXPIREE);
       // D77.6-ap : après toutes les lectures asynchrones, le maximum partagé du couple (dépôt,
       // tête) est relu ; une autre boucle a pu y mémoriser un verdict plus récent entre-temps.
+      // D77.6-av : le maximum en mémoire compte aussi ; une lecture de la base en erreur refuse.
       if (vps && verdict && verdict.refus === null) {
-        const dernier = maximumVerdictLu(db, `${vps.id}/${params.tete}`);
+        let dernier: string | null;
+        try {
+          dernier = maximumVerdictLu(db, `${vps.id}/${params.tete}`);
+        } catch {
+          throw new AidHttpError(409, VERDICT_PLUS_RECENT);
+        }
         if (dernier !== null && !(Date.parse(dernier) <= Date.parse(verdict.jugeLe)))
           throw new AidHttpError(409, VERDICT_PLUS_RECENT);
       }

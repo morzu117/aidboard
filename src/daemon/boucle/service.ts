@@ -3056,10 +3056,18 @@ export class ServiceBoucle {
       nomErreur = 'github';
       // D77.6-w, D77.6-ad : executerMergeDaemon persiste verdictsLus et sa marque ; la boucle en
       // mémoire les reprend avant toute sauvegarde.
+      // D77.6-aw : en mode vps, elle reprend aussi l'erreur écrite sur l'étape `merge` de la même
+      // tentative (D77.6-at), que `enregistrerEtapes` effacerait sinon.
       const reprendre = () => {
         const relue = depotBoucle.lire(this.deps.db, boucle.id)?.etat as EtatService | undefined;
         if (relue?.verdictsLus) boucle.etat.verdictsLus = relue.verdictsLus;
         if (relue?.mergeLance) boucle.etat.mergeLance = relue.mergeLance;
+        if (etape.modeCi?.ci === 'vps') {
+          const erreurMerge = relue?.etapes.find(
+            ({ type, tentative }) => type === 'merge' && tentative === etape.tentative,
+          )?.erreurMerge;
+          if (erreurMerge !== undefined) etape.erreurMerge = erreurMerge;
+        }
       };
       let demande;
       try {

@@ -277,6 +277,45 @@ const TABLE_VERDICTS_LUS =
   'CREATE TABLE IF NOT EXISTS verdicts_vps_lus (cle TEXT PRIMARY KEY NOT NULL, juge_le TEXT NOT NULL)';
 
 /**
+ * D77.6-av : le maximum de sécurité en mémoire, `<id du dépôt>/<tête>` → `juge_le` le plus
+ * récent authentifié, partagé par toutes les boucles du processus (même portée que le verrou de
+ * merge vps). Il ne recule jamais et survit à un échec de la persistance SQLite, qu'il permet de
+ * réessayer. Valable pour un seul processus daemon : perdu au redémarrage.
+ */
+const maximaEnMemoire = new Map<string, string>();
+
+function avancerEnMemoire(cle: string, jugeLe: string): void {
+  const connu = maximaEnMemoire.get(cle);
+  if (connu === undefined || Date.parse(jugeLe) > Date.parse(connu))
+    maximaEnMemoire.set(cle, jugeLe);
+}
+
+/** Avance le maximum persisté de `cle` jusqu'à `jugeLe`, sans jamais le faire reculer. */
+function persisterMaximum(db: Db, cle: string, jugeLe: string): void {
+  const juge = Date.parse(jugeLe);
+  db.transaction(() => {
+    db.exec(TABLE_VERDICTS_LUS);
+    const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
+      { juge_le: string } | undefined;
+    if (commun !== undefined && !(juge > Date.parse(commun.juge_le))) return;
+    db.prepare(
+      'INSERT INTO verdicts_vps_lus (cle, juge_le) VALUES (?, ?) ON CONFLICT (cle) DO UPDATE SET juge_le = excluded.juge_le',
+    ).run(cle, jugeLe);
+  }).immediate();
+}
+
+/** D77.6-av : nouvel essai de persistance du maximum en mémoire ; un échec est sans effet. */
+function reessayerPersistance(db: Db, cle: string): void {
+  const enMemoire = maximaEnMemoire.get(cle);
+  if (enMemoire === undefined) return;
+  try {
+    persisterMaximum(db, cle, enMemoire);
+  } catch {
+    // La mémoire garde la valeur ; le prochain contrôle ou la prochaine mémorisation réessaie.
+  }
+}
+
+/**
  * D77.6-v, D77.6-w : le contrôle chronologique d'un verdict, partagé par les conditions et
  * l'exécution du merge. Un verdict vérifié plus ancien que le dernier lu pour `cle`
  * (`<id>/<tête>`) devient illisible ; sinon, même rouge, il devient la mémoire, que l'appelant
@@ -284,6 +323,8 @@ const TABLE_VERDICTS_LUS =
  * D77.6-ai, A4 : le dernier lu est le plus récent de deux sources, le maximum commun à toutes
  * les boucles, dans l'état du daemon, qui fait foi, et la copie de la boucle (`verdictsLus`).
  * Le maximum commun est comparé et mis à jour dans une seule transaction.
+ * D77.6-av : le maximum en mémoire du daemon compte aussi ; un rejeu refusé réessaie de le
+ * persister.
  */
 export function controlerRejeu(
   db: Db,
@@ -299,7 +340,7 @@ export function controlerRejeu(
       const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
         { juge_le: string } | undefined;
       if (
-        [commun?.juge_le, verdictsLus?.[cle]].some(
+        [commun?.juge_le, verdictsLus?.[cle], maximaEnMemoire.get(cle)].some(
           (dernier) => dernier !== undefined && juge < Date.parse(dernier),
         )
       )
@@ -310,35 +351,43 @@ export function controlerRejeu(
       return true;
     })
     .immediate();
-  if (!retenu) return { lecture: { etat: 'illisible', raison: RAISON_REJEU }, verdictsLus };
+  if (!retenu) {
+    reessayerPersistance(db, cle);
+    return { lecture: { etat: 'illisible', raison: RAISON_REJEU }, verdictsLus };
+  }
   return { lecture, verdictsLus: { ...verdictsLus, [cle]: lecture.verdict.juge_le } };
 }
 
 /**
  * D77.6-aq : un verdict authentifié, même refusé ensuite (ref déplacée pendant la lecture), fait
  * avancer le maximum partagé de `cle`, sans jamais le faire reculer.
+ * D77.6-av : le maximum en mémoire avance d'abord, puis la persistance est tentée avec sa valeur
+ * (ce qui réessaie un échec antérieur). Un échec de persistance est levé : la lecture en cours
+ * reste illisible, mais la mémoire garde la valeur.
  */
 export function memoriserVerdictLu(db: Db, cle: string, jugeLe: string): void {
-  const juge = Date.parse(jugeLe);
-  if (!Number.isFinite(juge)) return;
-  db.transaction(() => {
-    db.exec(TABLE_VERDICTS_LUS);
-    const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
-      { juge_le: string } | undefined;
-    if (commun !== undefined && !(juge > Date.parse(commun.juge_le))) return;
-    db.prepare(
-      'INSERT INTO verdicts_vps_lus (cle, juge_le) VALUES (?, ?) ON CONFLICT (cle) DO UPDATE SET juge_le = excluded.juge_le',
-    ).run(cle, jugeLe);
-  }).immediate();
+  if (!Number.isFinite(Date.parse(jugeLe))) return;
+  avancerEnMemoire(cle, jugeLe);
+  persisterMaximum(db, cle, maximaEnMemoire.get(cle)!);
 }
 
 /**
  * D77.6-ap : le maximum partagé `juge_le` de `cle`, relu juste avant le merge, ou `null`.
+ * D77.6-av : le plus récent de la base et du maximum en mémoire ; si la mémoire dépasse la base,
+ * sa persistance est réessayée. Une erreur de lecture de la base est levée.
  */
 export function maximumVerdictLu(db: Db, cle: string): string | null {
   db.exec(TABLE_VERDICTS_LUS);
   const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
     { juge_le: string } | undefined;
+  const enMemoire = maximaEnMemoire.get(cle);
+  if (
+    enMemoire !== undefined &&
+    (commun === undefined || Date.parse(enMemoire) > Date.parse(commun.juge_le))
+  ) {
+    reessayerPersistance(db, cle);
+    return enMemoire;
+  }
   return commun?.juge_le ?? null;
 }
 
