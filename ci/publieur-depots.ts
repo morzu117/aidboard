@@ -346,6 +346,8 @@ async function preparerCommitVerdict(
   return { message, signe: { identite, signature, blob, arbre, commit } };
 }
 
+type CommitVerdict = Awaited<ReturnType<typeof preparerCommitVerdict>>;
+
 function configJwt(config: ConfigPublieurDepots, depot: DepotPublie): ConfigPublieur {
   return {
     api: config.api,
@@ -480,14 +482,13 @@ async function creerObjet(
 async function ecrireRefVerdict(
   config: ConfigPublieurDepots,
   depot: DepotPublie,
-  contexte: ContexteSignature,
+  { message, signe }: CommitVerdict,
   verdict: VerdictDepot,
   contenu: string,
   signal?: AbortSignal,
 ): Promise<void> {
   const api = adresseApi(config.api);
   const base = `repos/${depot.nomDepot}/git`;
-  const { message, signe } = await preparerCommitVerdict(config, contexte, depot, verdict, contenu);
   const divergence = () => new Error(`${DIVERGENCE} ${depot.id}`);
 
   for (let essai = 0; essai < 2; essai++) {
@@ -782,9 +783,12 @@ async function publierDepot(
   });
 
   const connues = publicationsConnues;
-  let publies = 0;
+  // D77.5-at : toutes les publications du dépôt sont préparées, signatures comprises, avant sa
+  // première écriture réseau. Une seule préparation en échec, et rien n'est publié pour ce dépôt
+  // à ce passage. Les objets préparés servent aussi aux reprises 401 et 422.
+  const lot: { cle: string; prepare: Prepare; commit: CommitVerdict }[] = [];
   for (const tete of tetes) {
-    if (signal?.aborted) return publies;
+    if (signal?.aborted) return 0;
 
     const prepare = await preparerTete(config, depot, tete);
     if (!prepare) continue;
@@ -809,8 +813,27 @@ async function publierDepot(
     // hors plage, rien n'est écrit, et un bilan corrigé reste publiable au passage suivant.
     if (contexte !== null && secondesSignees(prepare.verdict.juge_le) === null) {
       console.warn(`${ECHEC_SIGNATURE} ${depot.id}`);
-      return publies;
+      return 0;
     }
+    try {
+      const commit = await preparerCommitVerdict(
+        config,
+        contexte,
+        depot,
+        prepare.verdict,
+        prepare.contenu,
+      );
+      lot.push({ cle, prepare, commit });
+    } catch {
+      console.warn(`${ECHEC_SIGNATURE} ${depot.id}`);
+      return 0;
+    }
+  }
+
+  let publies = 0;
+  for (const { cle, prepare, commit } of lot) {
+    if (signal?.aborted) return publies;
+
     const publication = {
       empreinte: prepare.empreinte,
       juge_le: prepare.verdict.juge_le,
@@ -829,7 +852,7 @@ async function publierDepot(
     connues.delete(cle);
 
     try {
-      await ecrireRefVerdict(config, depot, contexte, prepare.verdict, prepare.contenu, signal);
+      await ecrireRefVerdict(config, depot, commit, prepare.verdict, prepare.contenu, signal);
     } catch (erreur) {
       if (signal?.aborted) return publies;
       if (depot.prive) {
