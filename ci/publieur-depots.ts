@@ -104,6 +104,7 @@ const AVERTISSEMENT_PUBLICATION = 'Publication du verdict impossible pour le dé
 const REFUS_CLE = 'Clé de signature des verdicts refusée : aucun verdict publié';
 const ECHEC_SIGNATURE = 'Signature du verdict impossible pour le dépôt inscrit';
 const DIVERGENCE = 'Objet de verdict divergent pour le dépôt inscrit';
+const RACINE_ILLISIBLE = 'Racine des résultats illisible pour le dépôt inscrit';
 /** D77.5-ag : auteur et committer constants, sans donnée personnelle ni nom de machine. */
 const NOM_AUTEUR = 'aid-ci';
 const EMAIL_AUTEUR = 'aid-ci@aid-ci.invalid';
@@ -768,19 +769,28 @@ async function publierDepot(
   signal?: AbortSignal,
 ): Promise<number> {
   const cleSignature = contexte?.empreinte ?? null;
-  let racineReelle = '';
-  const tetes = await avecResultats(config.resultats, async (racine) => {
+  const lu = await avecResultats(config.resultats, async (racine) => {
     // D77.5-ar : la mémoire est indexée par la racine en chemin réel, liens symboliques résolus.
-    racineReelle = await realpath(racine).catch(() => racine);
+    // D77.5-av : jamais de chemin non résolu comme identité ; `realpath` en échec, ce dépôt
+    // attend le passage suivant, avant toute intention et toute écriture réseau.
+    const reelle = await realpath(racine).catch(() => null);
+    if (reelle === null) return null;
     try {
       const entrees = await readdir(join(racine, 'depots', depot.id), { withFileTypes: true });
-      return entrees
+      const tetes = entrees
         .filter((entree) => entree.isDirectory() && SHA_RE.test(entree.name))
         .map(({ name }) => name);
+      return { racineReelle: reelle, tetes };
     } catch {
-      return [];
+      return { racineReelle: reelle, tetes: [] };
     }
   });
+  if (lu === null) {
+    // Texte fixe : ni chemin, ni message d'erreur système.
+    console.warn(`${RACINE_ILLISIBLE} ${depot.id} : verdict non publié`);
+    return 0;
+  }
+  const { racineReelle, tetes } = lu;
 
   const connues = publicationsConnues;
   // D77.5-at : toutes les publications du dépôt sont préparées, signatures comprises, avant sa

@@ -407,6 +407,7 @@ describe.skipIf(!sshKeygenDisponible)('garde aid (D77.6-p, D77.6-u)', () => {
       (montage) => {
         montage.publier('success');
         // Une boucle mergée d'un autre sujet : son shaMerge est ce commit de main.
+        // D77.6-ar : elle compte parce que sa preuve porte ce dépôt et son sujet cette base.
         montage.db
           .prepare(
             "INSERT INTO topics VALUES ('tp_merge','ws_1','m','T','feat','feat/m','main','/definitely/missing','merged',NULL,'disabled','t0','t0',NULL,NULL,NULL)",
@@ -419,7 +420,32 @@ describe.skipIf(!sshKeygenDisponible)('garde aid (D77.6-p, D77.6-u)', () => {
             phase: 'mergee',
             tete: montage.base,
             livraison: 'preuves',
-            etapes: [],
+            go: montage.go,
+            etapes: [
+              {
+                type: 'merge',
+                tentative: 1,
+                sousEtat: 'merger',
+                debut: 0,
+                echeance: null,
+                agentId: null,
+                issue: null,
+                tentativeMerge: true,
+                modeCi: montage.modeVps(garde),
+                preuve: construirePreuve(
+                  REPO,
+                  montage.base,
+                  montage.go,
+                  montage.base,
+                  [],
+                  montage.go,
+                  0,
+                  ['77.6'],
+                  0,
+                  0,
+                ),
+              },
+            ],
             shaMerge: montage.base,
           } as unknown as EtatBoucle,
         });

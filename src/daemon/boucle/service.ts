@@ -107,6 +107,7 @@ import {
   depotGitHubLocal,
   empreinteDeclarationMain,
   lireVerdictVps,
+  memoriserVerdictLu,
 } from './verdict-vps.js';
 
 // 77.6.3a : textes fixes de la garde du merge en mode vps.
@@ -2750,8 +2751,11 @@ export class ServiceBoucle {
       // D77.6-g, D77.6-i : en mode vps, le verdict est relu à chaque relecture, jamais gardé.
       const modeCi = etape.modeCi;
       const vps = modeCi?.ci === 'vps' ? modeCi : null;
+      // D77.6-aq : un verdict authentifié fait avancer le maximum partagé, même refusé ensuite.
       const lectureVerdict = vps
-        ? lireVerdictVps(depot, tete, { id: vps.id, signataires: vps.signataires })
+        ? lireVerdictVps(depot, tete, { id: vps.id, signataires: vps.signataires }, (jugeLe) =>
+            memoriserVerdictLu(this.deps.db, `${vps.id}/${tete}`, jugeLe),
+          )
         : null;
       const [vue, distante, shaBase, locale, statut, diff, rapport, controles] = await Promise.all([
         lire(() => lirePrMerge(depot, pr, vps !== null)),
@@ -2838,14 +2842,28 @@ export class ServiceBoucle {
                 'origin',
                 shaBase,
               ]);
+              // D77.6-ar : seuls comptent les merges d'AID du même dépôt (`repo` persisté dans la
+              // preuve d'une étape `merge`) et de la même base ; sans identité persistée, une
+              // boucle ne compte pas.
               const nosMerges = new Set(
-                (
-                  this.deps.db
-                    .prepare(
-                      "SELECT json_extract(donnees, '$.shaMerge') AS sha FROM boucles WHERE json_extract(donnees, '$.shaMerge') IS NOT NULL",
+                repo
+                  ? (
+                      this.deps.db
+                        .prepare(
+                          `
+                  SELECT json_extract(b.donnees, '$.shaMerge') AS sha
+                  FROM boucles b JOIN topics t ON t.id = b.sujet_id
+                  WHERE json_extract(b.donnees, '$.shaMerge') IS NOT NULL AND t.base = ?
+                    AND EXISTS (
+                      SELECT 1 FROM boucle_etapes e
+                      WHERE e.boucle_id = b.id AND e.type = 'merge'
+                        AND lower(json_extract(e.donnees, '$.preuve.repo')) = lower(?)
                     )
-                    .all() as { sha: string }[]
-                ).map(({ sha }) => sha),
+                `,
+                        )
+                        .all(base, repo) as { sha: string }[]
+                    ).map(({ sha }) => sha)
+                  : [],
               );
               const commits = await gitBoucle(
                 depot,
@@ -2900,18 +2918,20 @@ export class ServiceBoucle {
           locale && distante && vue && statut !== null
             ? { locale, poussee: distante, pr: vue.headRefOid, propre: statut === '' }
             : null,
-        base: shaValide(shaBase)
-          ? {
-              sha: shaBase,
-              incluse: (
-                await gitSujet(
-                  depot,
-                  ['merge-base', '--is-ancestor', shaBase, tete],
-                  vps ? ENV_ASCENDANCE : undefined,
-                )
-              ).ok,
-            }
-          : null,
+        // D77.6-as : en mode vps, aucun contrôle d'ascendance sur un clone altéré.
+        base:
+          shaValide(shaBase) && !histoireAlteree
+            ? {
+                sha: shaBase,
+                incluse: (
+                  await gitSujet(
+                    depot,
+                    ['merge-base', '--is-ancestor', shaBase, tete],
+                    vps ? ENV_ASCENDANCE : undefined,
+                  )
+                ).ok,
+              }
+            : null,
         ci:
           !vps && vue && Array.isArray(vue.statusCheckRollup)
             ? {

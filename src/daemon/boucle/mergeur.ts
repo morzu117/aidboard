@@ -17,7 +17,13 @@ import {
   type ProtectionRuleset,
   type SourcesMerge,
 } from './conditions-merge.js';
-import { controlerRejeu, empreinteDeclarationMain, lireVerdictVps } from './verdict-vps.js';
+import {
+  controlerRejeu,
+  empreinteDeclarationMain,
+  lireVerdictVps,
+  maximumVerdictLu,
+  memoriserVerdictLu,
+} from './verdict-vps.js';
 
 const executer = promisify(execFile);
 
@@ -383,6 +389,8 @@ const VERDICT_NON_VERT = 'Verdict de la tête non vert';
 const VERDICT_ILLISIBLE = 'Verdict de la tête illisible';
 const RULESET_INCOMPLET = 'Ruleset de la base incomplet';
 const RULESET_ILLISIBLE = 'Ruleset de la base illisible';
+// D77.6-ap : le maximum partagé, relu juste avant le merge, est plus récent que le verdict retenu.
+const VERDICT_PLUS_RECENT = 'Verdict plus récent connu : merge refusé.';
 const GARDE_AID_EXPIREE = 'Garde aid expirée';
 const BASE_PR_MODIFIEE = 'Base de la PR modifiée';
 const BASE_PR_ILLISIBLE = 'Base de la PR illisible';
@@ -407,7 +415,10 @@ async function avecVerrouMerge<T>(cle: string, travail: () => Promise<T>): Promi
   }
 }
 
-/** D77.6-r : le verdict signé de la tête, vert, jugé sur la déclaration du main relu. */
+/**
+ * D77.6-r : le verdict signé de la tête, vert, jugé sur la déclaration du main relu. Rend la
+ * raison du refus, ou, sans refus, le `juge_le` du verdict retenu (D77.6-ap).
+ */
 async function refusVerdict(
   db: Db,
   boucleId: string,
@@ -415,24 +426,29 @@ async function refusVerdict(
   tete: string,
   main: string,
   { id, signataires }: { id: string; signataires: string },
-) {
+): Promise<{ refus: string } | { refus: null; jugeLe: string }> {
   // D77.6-w : le contrôle chronologique des conditions ; un verdict vérifié plus récent, même
   // rouge, est persisté avant la décision.
+  const cle = `${id}/${tete}`;
   const { lecture, verdictsLus } = controlerRejeu(
     db,
-    await lireVerdictVps(depot, tete, { id, signataires }),
-    `${id}/${tete}`,
+    await lireVerdictVps(depot, tete, { id, signataires }, (jugeLe) =>
+      memoriserVerdictLu(db, cle, jugeLe),
+    ),
+    cle,
     lire(db, boucleId)?.etat.verdictsLus,
   );
   if (lecture.etat === 'lu')
     db.prepare(
       "UPDATE boucles SET donnees = json_set(donnees, '$.verdictsLus', json(?)) WHERE id = ?",
     ).run(JSON.stringify(verdictsLus), boucleId);
-  if (lecture.etat !== 'lu' || lecture.verdict.tete !== tete) return VERDICT_ILLISIBLE;
+  if (lecture.etat !== 'lu' || lecture.verdict.tete !== tete) return { refus: VERDICT_ILLISIBLE };
   const empreinteMain = await empreinteDeclarationMain(depot, main);
   if (!shaValide(empreinteMain) || empreinteMain !== lecture.verdict.empreinte)
-    return VERDICT_ILLISIBLE;
-  return lecture.verdict.conclusion === 'success' ? null : VERDICT_NON_VERT;
+    return { refus: VERDICT_ILLISIBLE };
+  return lecture.verdict.conclusion === 'success'
+    ? { refus: null, jugeLe: lecture.verdict.juge_le }
+    : { refus: VERDICT_NON_VERT };
 }
 
 export async function executerMergeDaemon(db: Db, params: ParametresActions['merge']) {
@@ -505,7 +521,7 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
     if (params.strategie !== 'merge' && params.strategie !== 'squash')
       throw new AidHttpError(409, 'Stratégie de merge invalide');
     try {
-      if (verdict) throw new AidHttpError(409, verdict);
+      if (verdict?.refus) throw new AidHttpError(409, verdict.refus);
       if (issue !== true) {
         const raison =
           raisonSources ??
@@ -523,6 +539,13 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
       // D77.6-y : la date de la garde aid, réévaluée juste avant le merge.
       if (garde && !gardeAidEnVigueur(garde.jusqu_au, Date.now()))
         throw new AidHttpError(409, GARDE_AID_EXPIREE);
+      // D77.6-ap : après toutes les lectures asynchrones, le maximum partagé du couple (dépôt,
+      // tête) est relu ; une autre boucle a pu y mémoriser un verdict plus récent entre-temps.
+      if (vps && verdict && verdict.refus === null) {
+        const dernier = maximumVerdictLu(db, `${vps.id}/${params.tete}`);
+        if (dernier !== null && !(Date.parse(dernier) <= Date.parse(verdict.jugeLe)))
+          throw new AidHttpError(409, VERDICT_PLUS_RECENT);
+      }
       // D77.6-ad : la marque d'AID, persistée avant l'appel ; seule elle lui attribue le merge.
       // D77.6-al : elle porte la tentative courante et remplace la précédente.
       if (vps)
@@ -544,13 +567,21 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
         '```aid-preuve/1\n' + JSON.stringify(preuve) + '\n```',
       );
     } catch (erreur) {
-      if (erreur instanceof Error)
+      // D77.6-at : en mode vps, seule la tentative exécutée reçoit son erreur.
+      if (erreur instanceof Error && vps)
+        db.prepare(
+          `
+        UPDATE boucle_etapes SET donnees = json_set(donnees, '$.erreurMerge', ?)
+        WHERE boucle_id = ? AND type = 'merge' AND tentative = ?
+      `,
+        ).run(raisonFixe(erreur), daemon.boucleId, etat.etapes.at(-1)!.tentative);
+      else if (erreur instanceof Error)
         db.prepare(
           `
         UPDATE boucle_etapes SET donnees = json_set(donnees, '$.erreurMerge', ?)
         WHERE boucle_id = ? AND type = 'merge'
       `,
-        ).run(vps ? raisonFixe(erreur) : erreur.message, daemon.boucleId);
+        ).run(erreur.message, daemon.boucleId);
       throw erreur;
     }
   };

@@ -132,6 +132,8 @@ Ouvrir, merger (avec `sha` et le contrôle du `main` courant) et fermer, sur dem
 
 Le client git du VPS dans AID, les conditions de merge, `aid doctor`, et le réglage par dépôt.
 
+Suite au 77.6.4, reportée du 77.6.3a (limites L1 et L2 de `docs/ci-locale.md`) : faire passer par le git fixe toute lecture de la base en mode `vps` (SHA de `main`, contrôles d'ascendance, parents après le merge), et rendre la reprise PDA consciente d'une exécution de `gh pr merge` encore en vol.
+
 ### 77.7 La migration
 
 Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test, des check runs et de la permission `checks`.

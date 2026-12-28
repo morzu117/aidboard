@@ -166,6 +166,7 @@ export async function lireVerdictVps(
   depot: string,
   tete: string,
   { id, signataires }: { id: string; signataires: string },
+  memoriser?: (jugeLe: string) => void,
 ): Promise<LectureVerdictVps> {
   try {
     exiger(existsSync(GIT_FIXE), RAISON_GIT);
@@ -240,6 +241,9 @@ export async function lireVerdictVps(
     exiger(verdict.tete === tete, 'Verdict publié pour une autre tête.');
     exiger(verdict.depot === id, 'Verdict d’un autre dépôt.');
     exiger(verdict.juge_par === JUGE_PAR, 'Verdict jugé par un autre que la CI locale.');
+    // D77.6-aq : authentifié, le verdict est mémorisé avant la relecture de la ref ; si elle a
+    // bougé, il reste refusé, mais le maximum partagé a avancé.
+    memoriser?.(verdict.juge_le);
     // La ref distante est relue : déplacée ou disparue depuis ls-remote, le verdict est illisible.
     const relue = await etape('Référence de verdict distante illisible.', () =>
       lireRefDistante(depot, `refs/aid-ci/${tete}`, GIT_FIXE),
@@ -268,6 +272,10 @@ export async function lireVerdictVps(
   }
 }
 
+// Créée à la demande, sans migration : la version du schéma de la base ne change pas.
+const TABLE_VERDICTS_LUS =
+  'CREATE TABLE IF NOT EXISTS verdicts_vps_lus (cle TEXT PRIMARY KEY NOT NULL, juge_le TEXT NOT NULL)';
+
 /**
  * D77.6-v, D77.6-w : le contrôle chronologique d'un verdict, partagé par les conditions et
  * l'exécution du merge. Un verdict vérifié plus ancien que le dernier lu pour `cle`
@@ -287,10 +295,7 @@ export function controlerRejeu(
   const juge = Date.parse(lecture.verdict.juge_le);
   const retenu = db
     .transaction(() => {
-      // Créée à la demande, sans migration : la version du schéma de la base ne change pas.
-      db.exec(
-        'CREATE TABLE IF NOT EXISTS verdicts_vps_lus (cle TEXT PRIMARY KEY NOT NULL, juge_le TEXT NOT NULL)',
-      );
+      db.exec(TABLE_VERDICTS_LUS);
       const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
         { juge_le: string } | undefined;
       if (
@@ -307,6 +312,34 @@ export function controlerRejeu(
     .immediate();
   if (!retenu) return { lecture: { etat: 'illisible', raison: RAISON_REJEU }, verdictsLus };
   return { lecture, verdictsLus: { ...verdictsLus, [cle]: lecture.verdict.juge_le } };
+}
+
+/**
+ * D77.6-aq : un verdict authentifié, même refusé ensuite (ref déplacée pendant la lecture), fait
+ * avancer le maximum partagé de `cle`, sans jamais le faire reculer.
+ */
+export function memoriserVerdictLu(db: Db, cle: string, jugeLe: string): void {
+  const juge = Date.parse(jugeLe);
+  if (!Number.isFinite(juge)) return;
+  db.transaction(() => {
+    db.exec(TABLE_VERDICTS_LUS);
+    const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
+      { juge_le: string } | undefined;
+    if (commun !== undefined && !(juge > Date.parse(commun.juge_le))) return;
+    db.prepare(
+      'INSERT INTO verdicts_vps_lus (cle, juge_le) VALUES (?, ?) ON CONFLICT (cle) DO UPDATE SET juge_le = excluded.juge_le',
+    ).run(cle, jugeLe);
+  }).immediate();
+}
+
+/**
+ * D77.6-ap : le maximum partagé `juge_le` de `cle`, relu juste avant le merge, ou `null`.
+ */
+export function maximumVerdictLu(db: Db, cle: string): string | null {
+  db.exec(TABLE_VERDICTS_LUS);
+  const commun = db.prepare('SELECT juge_le FROM verdicts_vps_lus WHERE cle = ?').get(cle) as
+    { juge_le: string } | undefined;
+  return commun?.juge_le ?? null;
 }
 
 /**
