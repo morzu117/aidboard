@@ -49,6 +49,7 @@ Chaque étape se fait depuis le compte d'administration (DM129), jamais depuis u
 3. **Node.** Installer Node 22 dans `/opt/aid-ci/node`, propriété de root.
 4. **Le paquet.** Depuis un clone propre de `main`, à la tête vérifiée : `npm ci`, puis `npm run build:ci`. Copier `dist-ci/` dans `/opt/aid-ci/dist-ci/`, propriété de root, en mode 755 pour les dossiers, 644 pour les fichiers, et 755 pour `docker-imbrique`, qui est copié exécutable dans l'image du labo.
 5. **Les images.** Seulement après l'étape 7, une fois l'unité pause démarrée et vérifiée : construire une première fois les images, sous `aid-ci`, depuis les `Containerfile` installés. Sans cela, la construction a lieu au premier job, et le délai de sécurité du superviseur doit la couvrir.
+   Sous `aid-ci`, créer d’abord le dossier avec `install -d -m 0700 /var/lib/aid-ci/tmp-images`, puis lancer chaque construction avec `TMPDIR=/var/lib/aid-ci/tmp-images podman build …`.
 6. **La configuration.** Écrire `/etc/aid-ci/config.json`, avec sept champs obligatoires et le tableau facultatif `depots` : `depot` (l'URL HTTPS du dépôt, sans identifiants), `api` (l'URL HTTPS de l'API GitHub), `appId` et `installationId` (des nombres), puis les chemins absolus `cle`, `travail` et `resultats`. Un champ inconnu, absent ou mal formé arrête le service, avec un message qui ne cite aucune valeur.
 7. **Les unités.** Créer d’abord la remise avec `install -d -o aid-ci-statut -g aid-ci -m 0750 /var/lib/aid-ci-remise`. Copier `ci/systemd/aid-ci-job@.service` et `ci/systemd/aid-ci-statut.service` dans `/etc/systemd/system/`, puis `systemctl daemon-reload`.
    - Copier aussi `ci/systemd/aid-ci-podman-pause.service` dans `/etc/systemd/system/` avec les deux autres, puis `systemctl enable --now aid-ci-podman-pause.service`. Cette unité crée au boot le processus pause de Podman, avant tout job (77.4.5). Elle tient son UID et son runtime du drop-in produit par le déployeur : sur un hôte neuf, elle échoue jusqu'au premier passage du déployeur, qui la démarre.
@@ -206,6 +207,7 @@ Le noyau est la dernière barrière entre le code d'une PR et l'hôte (DM130). I
 
 Dans l’espace de montage du processus pause, `/var/tmp` est en lecture seule et les appels à Podman du lanceur utilisent `TMPDIR=<domicile>/tmp-images`.
 Une image de base absente est alors téléchargée au premier job qui la demande.
+Le lanceur purge `<domicile>/tmp-images` après la vérification de la place disque. Si la place manque, vider ce dossier à la main quand aucun job n’est actif.
 
 `aid-ci-podman-pause.service` crée le processus pause de Podman au boot, avant tout
 job. Le lanceur ne le crée pas lui-même : il exige le processus enregistré par l'unité. Vérifier en root, avant de compter sur les jobs :

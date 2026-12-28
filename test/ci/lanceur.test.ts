@@ -10,6 +10,11 @@ import { CODE_PANNE_HOTE, JOBS } from '../../ci/jobs.js';
 import { existsSync } from 'node:fs';
 import { symlink } from 'node:fs/promises';
 
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, chmod: vi.fn(fs.chmod), rm: vi.fn(fs.rm) };
+});
+
 const sha = 'a'.repeat(40);
 const autreSha = 'b'.repeat(40);
 const depot = 'https://example.com/depot.git';
@@ -338,6 +343,75 @@ describe('lanceur de CI locale (75.3b)', () => {
       for (const { outil, env, argv } of appels) {
         expect(env.TMPDIR).toBe(avecDomicile && outil === 'podman' ? dossier : undefined);
         expect(valeurs(argv, '--env')).not.toContainEqual(expect.stringMatching(/^TMPDIR=/));
+      }
+    },
+    delaiTest,
+  );
+
+  it(
+    'ramène les permissions de tmp-images de 0755 à 0700',
+    async () => {
+      config.domicile = racine;
+      const dossier = join(racine, 'tmp-images');
+      await mkdir(dossier);
+      await chmod(dossier, 0o755);
+      expect(await executer()).toBe(0);
+      expect((await lstat(dossier)).mode & 0o777).toBe(0o700);
+    },
+    delaiTest,
+  );
+
+  it('refuse un lien symbolique vers un dossier à la place de tmp-images', async () => {
+    config.domicile = racine;
+    await symlink(config.travail, join(racine, 'tmp-images'));
+    expect(await executer()).toBe(CODE_PANNE_HOTE);
+    expect(await historique()).toEqual([]);
+  });
+
+  it('signale une panne de l’hôte si chmod échoue sur tmp-images', async () => {
+    config.domicile = racine;
+    const droits = vi.mocked(chmod).mockRejectedValueOnce(new Error('EPERM'));
+    const journal = vi.spyOn(console, 'log');
+    try {
+      expect(await executer()).toBe(CODE_PANNE_HOTE);
+      expect(droits).toHaveBeenCalledWith(join(racine, 'tmp-images'), 0o700);
+      expect(journal).toHaveBeenCalledWith(
+        'Panne de l’hôte pendant préparation du dossier temporaire de Podman',
+      );
+      expect(await historique()).toEqual([]);
+    } finally {
+      droits.mockRestore();
+      journal.mockRestore();
+    }
+  });
+
+  it(
+    'poursuit la purge et le job si rm puis podman unshare échouent sur une entrée',
+    async () => {
+      config.domicile = racine;
+      const dossier = join(racine, 'tmp-images');
+      await mkdir(dossier);
+      const hier = new Date(Date.now() - 25 * 3600_000);
+      for (const nom of ['a', 'b']) {
+        const chemin = join(dossier, nom);
+        await writeFile(chemin, '');
+        await utimes(chemin, hier, hier);
+      }
+      // Le faux Podman refuse toute suppression hors du répertoire de travail.
+      const suppression = vi.mocked(rm).mockClear().mockRejectedValueOnce(new Error('EACCES'));
+      const avertissement = vi.spyOn(console, 'warn');
+      try {
+        expect(await executer()).toBe(0);
+        const chemin = suppression.mock.calls[0]![0];
+        expect(await readdir(dossier)).toHaveLength(1);
+        expect(existsSync(chemin)).toBe(true);
+        const repli = (await historique()).find(({ argv }) => argv[0] === 'unshare');
+        expect(repli?.argv).toEqual(['unshare', 'rm', '-rf', '--', chemin]);
+        expect(repli?.env.TMPDIR).toBe(dossier);
+        expect(avertissement).toHaveBeenCalledOnce();
+      } finally {
+        suppression.mockRestore();
+        avertissement.mockRestore();
       }
     },
     delaiTest,

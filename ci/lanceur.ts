@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
 import { lstat, stat } from 'node:fs/promises';
 // 77.4.5, review Codex (constat 3) : lecture bornée de pause.pid.
 import { constants } from 'node:fs';
-import { mkdir, readdir } from 'node:fs/promises';
+import { chmod, mkdir, readdir } from 'node:fs/promises';
 import { open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -214,24 +214,31 @@ async function executerConteneur(
   }
 }
 
-async function preparerTemporairesPodman(env: NodeJS.ProcessEnv): Promise<void> {
+async function preparerTemporairesPodman(env: NodeJS.ProcessEnv, entretien: Podman): Promise<void> {
   if (env.HOME === undefined) return;
   const dossier = join(env.HOME, 'tmp-images');
   await mkdir(dossier, { recursive: true, mode: 0o700 });
   if (!(await lstat(dossier)).isDirectory()) throw new Error();
+  await chmod(dossier, 0o700);
   env.TMPDIR = dossier;
 
   // Seul le lanceur peut écrire ici. Comme pour les bundles, un jour dépasse la durée d'un job.
   const limite = Date.now() - 24 * 60 * 60 * 1000;
-  try {
-    for (const nom of await readdir(dossier)) {
-      const chemin = join(dossier, nom);
-      if ((await lstat(chemin)).mtimeMs < limite) {
-        await rm(chemin, { recursive: true, force: true });
-      }
-    }
-  } catch {
+  const entrees = await readdir(dossier).catch(() => {
     console.warn('Purge des fichiers temporaires de Podman en échec');
+    return [];
+  });
+  for (const nom of entrees) {
+    const chemin = join(dossier, nom);
+    try {
+      if ((await lstat(chemin)).mtimeMs < limite) {
+        await rm(chemin, { recursive: true, force: true }).catch(() =>
+          entretien(['unshare', 'rm', '-rf', '--', chemin]),
+        );
+      }
+    } catch {
+      console.warn('Purge d’une entrée temporaire de Podman en échec');
+    }
   }
 }
 
@@ -282,7 +289,7 @@ async function lancerDepot(
     if (!placeSuffisante(place, config.seuilDisque)) throw new Error();
 
     phase = 'préparation du dossier temporaire de Podman';
-    await preparerTemporairesPodman(env);
+    await preparerTemporairesPodman(env, entretien);
 
     phase = 'création de la copie';
     copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
@@ -453,7 +460,7 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
     if (!placeSuffisante(place, config.seuilDisque)) throw new Error();
 
     phase = 'préparation du dossier temporaire de Podman';
-    await preparerTemporairesPodman(env);
+    await preparerTemporairesPodman(env, entretien);
 
     phase = 'création de la copie';
     copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
