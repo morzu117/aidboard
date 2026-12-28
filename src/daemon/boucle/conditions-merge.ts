@@ -148,6 +148,19 @@ function evaluerCi(ci: GroupesMerge['ci'], tete: string): Evaluation {
   return attendre ? 'attendre' : true;
 }
 
+/**
+ * D77.6-u, D77.6-y : la garde aid vaut jusqu'au jour dit compris, en UTC. Partagée par la
+ * condition `protection` et la relecture sous verrou de `executerMergeDaemon`.
+ */
+export function gardeAidEnVigueur(jusqu_au: unknown, maintenant: number | undefined): boolean {
+  return (
+    Number.isFinite(maintenant) &&
+    typeof jusqu_au === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(jusqu_au) &&
+    new Date(maintenant!).toISOString().slice(0, 10) <= jusqu_au
+  );
+}
+
 function evaluerProtection(
   protection: GroupesMerge['protection'],
   maintenant: number | undefined,
@@ -167,7 +180,7 @@ function evaluerProtection(
   )
     return 'illisible';
   // Le dernier jour compris, en UTC ; après, la garde aid ne vaut plus.
-  return new Date(maintenant!).toISOString().slice(0, 10) <= protection.jusqu_au;
+  return gardeAidEnVigueur(protection.jusqu_au, maintenant);
 }
 
 function idAppLisible(id: number) {

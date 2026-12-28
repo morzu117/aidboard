@@ -62,10 +62,11 @@ function executerGit(
   timeout: number,
   entree?: string,
   signal?: AbortSignal,
+  executable = 'git',
 ): Promise<string> {
   return new Promise((resoudre, rejeter) => {
     const enfant = execFile(
-      'git',
+      executable,
       [...protectionsGit, ...args],
       {
         cwd: depot,
@@ -87,6 +88,7 @@ export function gitBoucle(
   args: string[],
   entree?: string,
   signal?: AbortSignal,
+  executable?: string,
 ): Promise<string> {
   const lectureLongue =
     (args[0] === 'worktree' && args[1] === 'add') ||
@@ -98,6 +100,7 @@ export function gitBoucle(
     lectureLongue ? 60_000 : 10_000,
     entree,
     signal,
+    executable,
   );
 }
 
@@ -129,7 +132,7 @@ const adressesDistantes = [
 ];
 
 // La livraison est un acte du daemon et utilise ses identifiants Git.
-export function gitLivraison(depot: string, args: string[]): Promise<string> {
+export function gitLivraison(depot: string, args: string[], executable?: string): Promise<string> {
   const env: NodeJS.ProcessEnv = { ...process.env, ...configGitGlobale() };
   for (const nom of Object.keys(env)) {
     if (
@@ -139,7 +142,7 @@ export function gitLivraison(depot: string, args: string[]): Promise<string> {
     )
       delete env[nom];
   }
-  return executerGit(depot, args, env, 120_000);
+  return executerGit(depot, args, env, 120_000, undefined, undefined, executable);
 }
 
 export async function lireBaseDistante(depot: string, base: string): Promise<string> {

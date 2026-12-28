@@ -11,12 +11,13 @@ import { AidHttpError } from '../errors.js';
 import { gitLivraison } from './git.js';
 import {
   evaluerSources,
+  gardeAidEnVigueur,
   REGLES_TRANSITION,
   type ConditionMerge,
   type ProtectionRuleset,
   type SourcesMerge,
 } from './conditions-merge.js';
-import { empreinteDeclarationMain, lireVerdictVps } from './verdict-vps.js';
+import { controlerRejeu, empreinteDeclarationMain, lireVerdictVps } from './verdict-vps.js';
 
 const executer = promisify(execFile);
 
@@ -56,7 +57,8 @@ export interface PrMerge {
   mergeCommit?: { oid?: string };
 }
 
-export async function lirePrMerge(depot: string, pr: number) {
+/** 77.6.3a (D77.6-ae) : en mode vps, sans `statusCheckRollup` ; en gh, les champs d'aujourd'hui. */
+export async function lirePrMerge(depot: string, pr: number, vps = false) {
   const champs = [
     'number',
     'headRefOid',
@@ -70,7 +72,7 @@ export async function lirePrMerge(depot: string, pr: number) {
     'statusCheckRollup',
     'state',
     'mergeCommit',
-  ];
+  ].filter((champ) => !vps || champ !== 'statusCheckRollup');
   return JSON.parse(
     await gh(depot, 'pr', 'view', String(pr), '--json', champs.join(',')),
   ) as PrMerge;
@@ -128,8 +130,11 @@ export async function lireReglesBase(
     if (typeof regle?.type !== 'string' || !regle.type.trim())
       throw new Error('Règle de branche illisible');
     const nombre = regle.parameters?.required_approving_review_count;
-    if (regle.type === 'pull_request' && Number.isSafeInteger(nombre))
-      approbations = Math.max(approbations ?? 0, nombre as number);
+    if (regle.type !== 'pull_request' || nombre === undefined) continue;
+    // D77.6-ag : absente, `null` ; présente, un entier naturel, ou la réponse est illisible.
+    if (!Number.isSafeInteger(nombre) || (nombre as number) < 0)
+      throw new Error('Approbations de la règle illisibles');
+    approbations = Math.max(approbations ?? 0, nombre as number);
   }
   return {
     garde: 'ruleset',
@@ -361,6 +366,9 @@ const VERDICT_NON_VERT = 'Verdict de la tête non vert';
 const VERDICT_ILLISIBLE = 'Verdict de la tête illisible';
 const RULESET_INCOMPLET = 'Ruleset de la base incomplet';
 const RULESET_ILLISIBLE = 'Ruleset de la base illisible';
+const GARDE_AID_EXPIREE = 'Garde aid expirée';
+const BASE_PR_MODIFIEE = 'Base de la PR modifiée';
+const BASE_PR_ILLISIBLE = 'Base de la PR illisible';
 
 /**
  * D77.6-t (a) : un merge à la fois par dépôt et par base, de la relecture de main à la réponse
@@ -383,12 +391,24 @@ async function avecVerrouMerge<T>(cle: string, travail: () => Promise<T>): Promi
 
 /** D77.6-r : le verdict signé de la tête, vert, jugé sur la déclaration du main relu. */
 async function refusVerdict(
+  db: Db,
+  boucleId: string,
   depot: string,
   tete: string,
   main: string,
   { id, signataires }: { id: string; signataires: string },
 ) {
-  const lecture = await lireVerdictVps(depot, tete, { id, signataires });
+  // D77.6-w : le contrôle chronologique des conditions ; un verdict vérifié plus récent, même
+  // rouge, est persisté avant la décision.
+  const { lecture, verdictsLus } = controlerRejeu(
+    await lireVerdictVps(depot, tete, { id, signataires }),
+    `${id}/${tete}`,
+    lire(db, boucleId)?.etat.verdictsLus,
+  );
+  if (lecture.etat === 'lu')
+    db.prepare(
+      "UPDATE boucles SET donnees = json_set(donnees, '$.verdictsLus', json(?)) WHERE id = ?",
+    ).run(JSON.stringify(verdictsLus), boucleId);
   if (lecture.etat !== 'lu' || lecture.verdict.tete !== tete) return VERDICT_ILLISIBLE;
   const empreinteMain = await empreinteDeclarationMain(depot, main);
   if (!shaValide(empreinteMain) || empreinteMain !== lecture.verdict.empreinte)
@@ -417,17 +437,30 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
   // 77.6.3a (D77.6-r) : en mode vps, ni strict ni sources, mais le ruleset et le verdict signé.
   const modeCi = etat.etapes.at(-1)!.modeCi;
   const vps = modeCi?.ci === 'vps' ? modeCi : null;
+  const garde = typeof vps?.garde === 'object' && vps.garde?.type === 'aid' ? vps.garde : null;
   let protection: Awaited<ReturnType<typeof lireProtection>> | null = null;
   if (!vps) {
     protection = await lireProtection(sujet.worktree, preuve.repo, sujet.base);
     if (!protection.strict) throw new AidHttpError(409, 'Protection stricte absente');
-  } else if (typeof vps.garde !== 'object' || vps.garde?.type !== 'aid') {
-    const regles = await lireReglesBase(sujet.worktree, preuve.repo, sujet.base).catch(() => null);
-    if (!regles) throw new AidHttpError(409, RULESET_ILLISIBLE);
-    if (!REGLES_TRANSITION.every((type) => regles.regles.includes(type)))
-      throw new AidHttpError(409, RULESET_INCOMPLET);
   }
   return avecVerrouMerge(`${preuve.repo.toLowerCase()}\0${sujet.base}`, async () => {
+    // D77.6-aa : en mode vps, les règles sont relues sous le verrou, avant main.
+    if (vps && !garde) {
+      const regles = await lireReglesBase(sujet.worktree, preuve.repo, sujet.base).catch(
+        () => null,
+      );
+      if (!regles) throw new AidHttpError(409, RULESET_ILLISIBLE);
+      if (!REGLES_TRANSITION.every((type) => regles.regles.includes(type)))
+        throw new AidHttpError(409, RULESET_INCOMPLET);
+    }
+    // D77.6-z : la base effective de la PR, celle que `gh pr merge` vise.
+    if (vps) {
+      const vue = await gh(sujet.worktree, 'pr', 'view', String(params.pr), '--json', 'baseRefName')
+        .then((sortie) => JSON.parse(sortie) as PrMerge)
+        .catch(() => null);
+      if (!vue) throw new AidHttpError(409, BASE_PR_ILLISIBLE);
+      if (vue.baseRefName !== sujet.base) throw new AidHttpError(409, BASE_PR_MODIFIEE);
+    }
     if ((await lireRefDistante(sujet.worktree, `refs/heads/${sujet.base}`)) !== preuve.base)
       throw new AidHttpError(409, 'La base a changé');
     const sources = vps
@@ -444,7 +477,9 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
       check,
       raison: raisonSources,
     } = vps ? { issue: true } : evaluerSources(sources, checksAttendus);
-    const verdict = vps ? await refusVerdict(sujet.worktree, params.tete, preuve.base, vps) : null;
+    const verdict = vps
+      ? await refusVerdict(db, daemon.boucleId, sujet.worktree, params.tete, preuve.base, vps)
+      : null;
     const actuelle = lire(db, daemon.boucleId)?.etat;
     if (actuelle?.phase !== 'merge_en_cours' || actuelle.tete !== params.tete)
       throw new AidHttpError(409, 'Boucle arrêtée ou tête modifiée');
@@ -466,6 +501,14 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
           { condition: 'sources' },
         );
       }
+      // D77.6-y : la date de la garde aid, réévaluée juste avant le merge.
+      if (garde && !gardeAidEnVigueur(garde.jusqu_au, Date.now()))
+        throw new AidHttpError(409, GARDE_AID_EXPIREE);
+      // D77.6-ad : la marque d'AID, persistée avant l'appel ; seule elle lui attribue le merge.
+      if (vps)
+        db.prepare(
+          "UPDATE boucles SET donnees = json_set(donnees, '$.mergeLance', ?) WHERE id = ?",
+        ).run(params.tete, daemon.boucleId);
       await gh(
         sujet.worktree,
         'pr',
