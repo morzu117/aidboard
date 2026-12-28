@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,7 @@ import { WorkspaceQueue } from '../../src/daemon/actions/queue.js';
 import * as conditionsMerge from '../../src/daemon/boucle/conditions-merge.js';
 import { creer, enregistrer, lireDerniere } from '../../src/daemon/boucle/depot.js';
 import type { EtatBoucle } from '../../src/daemon/boucle/etat.js';
+import { construirePreuve } from '../../src/daemon/boucle/mergeur.js';
 import { ServiceBoucle } from '../../src/daemon/boucle/service.js';
 import { DEFAULT_CONFIG } from '../../src/daemon/config.js';
 import { creerActionsConfirmation } from '../../src/daemon/confirmations/actions.js';
@@ -25,6 +27,7 @@ import {
   bouclePrete,
   ID,
   nettoyerMontages,
+  poserFauxGit,
   preparerMontage,
   REPO,
   reglesTransition,
@@ -1161,3 +1164,211 @@ describe.skipIf(!sshKeygenDisponible)(
     );
   },
 );
+
+/*
+ * Dernier passage commun 77.5.2 + 77.6.3a (tri-final-77-verdicts-signes.md, D77.6-aq à as),
+ * au niveau du service.
+ *
+ * Choix du testeur :
+ * - D77.6-aq : la ref du verdict revient au vert pendant la lecture du rouge, par une enveloppe
+ *   d'upload-pack déclarée dans la config du clone (comme A2 et A3) : au fetch qui demande le
+ *   rouge, elle replace la ref d'origin sur le vert avant de rendre la main. Le second
+ *   `ls-remote` voit donc le vert : la première lecture reste `illisible` (refus inchangé, texte
+ *   fixe libre). La lecture suivante, ref stable sur le vert, passe par les conditions d'une
+ *   relecture de la même boucle remise en livraison : `illisible`, RAISON_REJEU, aucun merge.
+ *   L'emplacement du maximum partagé reste libre : il n'est observé que par ce refus ;
+ * - D77.6-ar : l'identité persistée d'une boucle est le `repo` (`owner/repo`) de la preuve de son
+ *   étape `merge` (le seul `owner/repo` qu'AID persiste aujourd'hui), et sa base la base du
+ *   sujet (`topics.base`). Trois commits sont sur main après le GO, chacun le `shaMerge` d'une
+ *   boucle mergée : S1 par une boucle du même dépôt et de la même base (exclu de `horsAid`),
+ *   S2 par une boucle d'un autre dépôt qui partage l'objet (signalé), S3 par une boucle du même
+ *   dépôt mais d'une autre base (signalé). `horsAid` vaut exactement [S3, S2], dans l'ordre de
+ *   `rev-list --first-parent` ;
+ * - D77.6-as : un faux git du PATH (comme D77.6-ah) journalise chaque appel. `shallow` présent
+ *   dès le GO : aucun appel `merge-base` ; témoin : le relevé de `histoireAlteree`
+ *   (`rev-parse --path-format=absolute`) passe bien par ce git, comme le contrôle de base.
+ */
+
+describe.skipIf(!sshKeygenDisponible)(
+  'verdict authentifié mémorisé même si sa ref bouge pendant la lecture (D77.6-aq)',
+  () => {
+    test('rouge signé de 10:30 vérifié, la ref revient au vert de 10:05 avant le second ls-remote : illisible ; la lecture suivante du vert est refusée', async () => {
+      const horloge = midi('2026-12-22');
+      const montage = await preparerMontage();
+      const tete = montage.premier.tete;
+      const vert = montage.publier('success', '2026-12-18T10:05:00.000Z').commit;
+      const rouge = montage.publier('failure', '2026-12-18T10:30:00.000Z').commit;
+      // Le vert reste joignable sur origin : seul refs/aid-ci/<tête> bouge.
+      sh(montage.origin, 'update-ref', 'refs/garde/vert', vert);
+      const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const enveloppe = join(montage.dossier, 'upload-pack.cjs');
+      writeFileSync(
+        enveloppe,
+        `#!${process.execPath}
+const { execFileSync, spawn } = require('node:child_process');
+const vrai = ${JSON.stringify(vrai)};
+const enfant = spawn(vrai, ['upload-pack', ...process.argv.slice(2)], {
+  stdio: ['pipe', 'inherit', 'inherit'],
+});
+let demandes = '';
+enfant.stdin.on('error', () => {});
+process.stdin.on('data', (morceau) => {
+  demandes += morceau.toString('latin1');
+  enfant.stdin.write(morceau);
+});
+process.stdin.on('end', () => enfant.stdin.end());
+enfant.on('exit', (code) => {
+  if (demandes.includes(${JSON.stringify(`want ${rouge}`)}))
+    execFileSync(vrai, ['--git-dir=' + ${JSON.stringify(montage.origin)}, 'update-ref', ${JSON.stringify(`refs/aid-ci/${tete}`)}, ${JSON.stringify(vert)}]);
+  process.exit(code ?? 1);
+});
+`,
+        { mode: 0o755 },
+      );
+      sh(montage.clone, 'config', 'remote.origin.uploadpack', enveloppe);
+      await bouclePrete(montage);
+      const service = creerService(montage, montage.modeVps(), horloge);
+
+      // Première lecture : le rouge est vérifié, puis la ref revient au vert : illisible.
+      await service.tic();
+      expect(sh(montage.origin, 'rev-parse', `refs/aid-ci/${tete}`)).toBe(vert);
+      expect(conditions(montage).ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { source: 'vps', lecture: 'illisible', verdict: null },
+      });
+      expect((conditions(montage).ci!.valeur as { raison: string }).raison).not.toBe(RAISON_REJEU);
+      expect(appelsMerge(montage.appels())).toEqual([]);
+
+      // Lecture suivante, ref stable sur le vert de 10:05 : refusée comme rejeu.
+      // L'enveloppe reste en place (la config du clone fait partie de ses métadonnées) : elle
+      // n'agit qu'au fetch qui demande le rouge.
+      remettreEnLivraison(montage);
+      horloge.heure += 5 * 60_000;
+      await service.tic();
+      expect(conditions(montage).ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { source: 'vps', lecture: 'illisible', verdict: null, raison: RAISON_REJEU },
+      });
+      horloge.heure += 2 * 60_000;
+      await service.tic();
+      expect(appelsMerge(montage.appels())).toEqual([]);
+    }, 60_000);
+  },
+);
+
+/** Une boucle mergée d'un autre sujet, son étape `merge` portant la preuve de `repo`. */
+function boucleMergee(
+  montage: Montage,
+  { id, repo, base, sha }: { id: string; repo: string; base: string; sha: string },
+) {
+  montage.db
+    .prepare(
+      "INSERT INTO topics VALUES (?,'ws_1',?,'T','feat',?,?,'/definitely/missing','merged',NULL,'disabled','t0','t0',NULL,NULL,NULL)",
+    )
+    .run(`tp_${id}`, id, `feat/${id}`, base);
+  creer(montage.db, {
+    id: `boucle-${id}`,
+    sujetId: `tp_${id}`,
+    etat: {
+      phase: 'mergee',
+      tete: sha,
+      livraison: 'preuves',
+      go: montage.go,
+      shaMerge: sha,
+      etapes: [
+        {
+          type: 'merge',
+          tentative: 1,
+          sousEtat: 'merger',
+          debut: 0,
+          echeance: null,
+          agentId: null,
+          issue: null,
+          tentativeMerge: true,
+          modeCi: montage.modeVps(garde2027),
+          preuve: construirePreuve(repo, sha, montage.go, sha, [], montage.go, 0, ['77.6'], 0, 0),
+        },
+      ],
+    } as unknown as EtatBoucle,
+  });
+}
+
+describe.skipIf(!sshKeygenDisponible)(
+  'horsAid : merges d’AID filtrés par dépôt et par base (D77.6-ar)',
+  () => {
+    test('deux dépôts partagent le même objet ; AID ne l’a mergé que dans l’autre : la boucle de ce dépôt le signale dans horsAid', async () => {
+      tenirHorsPerimetre();
+      const journal = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let s2 = '';
+      let s3 = '';
+      const { montage, conditions: parNom } = await unTic(
+        { garde: garde2027, regles: 'erreur', commitHorsAid: true },
+        (montage) => {
+          montage.publier('success');
+          // S2 puis S3 avancent main sur origin, au-dessus de S1 (= montage.base).
+          s2 = sh(
+            montage.origin,
+            'commit-tree',
+            `${montage.base}^{tree}`,
+            '-p',
+            montage.base,
+            '-m',
+            'S2',
+          );
+          s3 = sh(montage.origin, 'commit-tree', `${montage.base}^{tree}`, '-p', s2, '-m', 'S3');
+          sh(montage.origin, 'update-ref', 'refs/heads/main', s3);
+          // S1 : mergé par AID dans ce dépôt, sur cette base.
+          boucleMergee(montage, { id: 'meme', repo: REPO, base: 'main', sha: montage.base });
+          // S2 : le même objet, mergé par AID dans un autre dépôt seulement.
+          boucleMergee(montage, {
+            id: 'autre',
+            repo: 'exemple/autre-depot',
+            base: 'main',
+            sha: s2,
+          });
+          // S3 : mergé par AID dans ce dépôt, mais sur une autre base.
+          boucleMergee(montage, { id: 'base', repo: REPO, base: 'develop', sha: s3 });
+        },
+        midi('2027-01-05'),
+      );
+      expect(montage.base).not.toBe(montage.go);
+      expect(parNom.protection).toMatchObject({
+        vraie: true,
+        valeur: { garde: 'aid', horsAid: [s3, s2], alerte: ALERTE_HORS_AID },
+      });
+      expect(journal.mock.calls.flat().join('\n')).toContain(ALERTE_HORS_AID);
+    }, 30_000);
+  },
+);
+
+describe.skipIf(!sshKeygenDisponible)('pas de merge-base sur un clone altéré (D77.6-as)', () => {
+  test.each(['garde aid', 'garde ruleset'] as const)(
+    'shallow présent dès le GO, %s : base illisible, aucun appel merge-base',
+    async (cas) => {
+      tenirHorsPerimetre();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const garde = cas === 'garde aid' ? garde2027 : undefined;
+      const horloge = midi('2027-01-05');
+      const montage = await preparerMontage(garde ? { regles: 'erreur' } : {});
+      montage.publier('success');
+      const gitDir = sh(montage.clone, 'rev-parse', '--absolute-git-dir');
+      writeFileSync(join(gitDir, 'shallow'), `${montage.go}\n`);
+      await bouclePrete(montage);
+      const journalGit = join(montage.dossier, 'git-appels.log');
+      writeFileSync(journalGit, '');
+      poserFauxGit(montage.dossier, [`  *) printf '%s\\n' "$*" >> '${journalGit}' ;;`]);
+      const service = creerService(montage, montage.modeVps(garde), horloge);
+      await service.tic();
+
+      const appels = readFileSync(journalGit, 'utf8').split('\n').filter(Boolean);
+      // Témoin : le faux git voit bien les appels du service, dont le relevé de histoireAlteree.
+      expect(appels.some((ligne) => ligne.includes('rev-parse --path-format=absolute'))).toBe(true);
+      expect(conditions(montage).protection).toMatchObject({ vraie: false, raison: 'illisible' });
+      expect(appels.filter((ligne) => / merge-base /.test(` ${ligne} `))).toEqual([]);
+      expect(conditions(montage).base).toMatchObject({ vraie: false, raison: 'illisible' });
+    },
+    60_000,
+  );
+});

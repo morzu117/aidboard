@@ -2136,3 +2136,136 @@ describe('redémarrage réel du publieur (D77.5-au)', { timeout: delaiTest }, ()
     expect(await readFile(cheminTrace(idA, teteA), 'utf8')).toBe(trace);
   });
 });
+
+/*
+ * Dernier passage commun (tri-final-77-verdicts-signes.md, D77.5-av). Choix du testeur :
+ * - seul `realpath` de `node:fs/promises` échoue (EIO), par `vi.doMock` du module puis un import
+ *   neuf du publieur : le publieur de ce test a sa propre mémoire, gardée pour tous ses passages ;
+ *   les autres opérations de fichier restent les vraies, et la racine désignée par le lien reste
+ *   lisible (`readdir`, `readFile`, `stat` réussissent) ;
+ * - la panne vise le PREMIER appel à `realpath` du passage B, celui du premier dépôt inscrit :
+ *   la racine est résolue une fois par dépôt, et le second dépôt, sain, est résolu normalement ;
+ * - « aucune intention écrite » : la trace du premier dépôt garde, octet pour octet, le contenu
+ *   laissé par le passage 1 (publiée, clé A) ;
+ * - le message fixe est contenu dans une ligne du journal, sans la racine, sans le lien, sans le
+ *   texte de l'erreur système (une sentinelle y est placée) ;
+ * - au passage suivant, `realpath` rétabli, la ref du premier dépôt est republiée signée par la
+ *   clé courante (B) ; puis le retour à l'objet A la republie signée par A (garantie ar).
+ */
+
+const RACINE_ILLISIBLE = (id: string) =>
+  `Racine des résultats illisible pour le dépôt inscrit ${id} : verdict non publié`;
+
+describe(
+  'realpath en échec : pas de publication pour ce dépôt à ce passage (D77.5-av)',
+  { timeout: delaiTest },
+  () => {
+    it('objet A avec la clé A, puis objet B par un lien, realpath en échec pour le premier dépôt : ni requête ni intention, message fixe ; le second dépôt est publié ; au passage suivant, republié signé par la clé courante', async () => {
+      const SENTINELLE = 'SENTINELLE-77-5-av erreur systeme';
+      const panne = { restants: 0, appels: [] as string[] };
+      vi.doMock('node:fs/promises', async (importOriginal) => {
+        const reel = await importOriginal<typeof import('node:fs/promises')>();
+        const realpathPanne = (async (
+          chemin: Parameters<typeof reel.realpath>[0],
+          ...reste: unknown[]
+        ) => {
+          panne.appels.push(String(chemin));
+          if (panne.restants > 0) {
+            panne.restants--;
+            throw Object.assign(new Error(`EIO: ${SENTINELLE} ${String(chemin)}`), {
+              code: 'EIO',
+            });
+          }
+          return (reel.realpath as (...a: unknown[]) => Promise<string>)(chemin, ...reste);
+        }) as typeof reel.realpath;
+        return { ...reel, realpath: realpathPanne, default: { ...reel, realpath: realpathPanne } };
+      });
+      let publieur: PublieurDepots;
+      try {
+        vi.resetModules();
+        publieur = (await import(publieurModule)) as PublieurDepots;
+      } finally {
+        vi.doUnmock('node:fs/promises');
+      }
+
+      const cleA = cleSignature;
+      const cleB = join(racine, 'cle_b_ed25519');
+      genererCle(cleB);
+      const lien = join(racine, 'lien-resultats');
+      await symlink(config.resultats, lien);
+      const depots = [
+        { id: idA, nomDepot: nomDepotA },
+        { id: idB, nomDepot: nomDepotB },
+      ];
+      const objetA: Config = { ...config, depots, signature: cleA };
+      const objetB: Config = { ...config, depots, resultats: lien, signature: cleB };
+      await publierTeteValide({ id: idA, tete: teteA });
+      await publierTeteValide({ id: idB, tete: teteB });
+
+      // passage 1 : objet A, clé A, les deux dépôts sont publiés
+      expect(await publieur.publierDepots(objetA)).toBe(2);
+      const commitA = refPubliee(nomDepotA, teteA);
+      assert(commitA, 'ref absente');
+      const traceA = await readFile(cheminTrace(idA, teteA), 'utf8');
+      expect(JSON.parse(traceA)).toMatchObject({ publie: true, cle_signature: empreinteCle(cleA) });
+      // témoin : realpath est bien appelé par le publieur, une fois par dépôt
+      expect(panne.appels.length).toBeGreaterThan(0);
+
+      // passage 2 : objet B par le lien, clé B ; realpath échoue pour le premier dépôt seulement
+      requetes.length = 0;
+      avertissements.length = 0;
+      panne.appels.length = 0;
+      panne.restants = 1;
+      const publiesB = await publieur.publierDepots(objetB);
+      // la panne a bien eu lieu, sur la racine désignée par le lien
+      expect(panne.restants).toBe(0);
+      expect(panne.appels[0]).toBe(lien);
+
+      // premier dépôt : aucune requête réseau, aucune intention, la ref reste signée par A
+      expect(requetesDepot(nomDepotA)).toEqual([]);
+      expect(refPubliee(nomDepotA, teteA)).toBe(commitA);
+      expect(await readFile(cheminTrace(idA, teteA), 'utf8')).toBe(traceA);
+      const journal = avertissements.join('\n');
+      expect(avertissements.some((ligne) => ligne.includes(RACINE_ILLISIBLE(idA)))).toBe(true);
+      expect(journal).not.toContain(SENTINELLE);
+      expect(journal).not.toContain('EIO');
+      expect(journal).not.toContain(racine);
+
+      // second dépôt, sain : publié normalement au même passage, signé par la clé B
+      expect(publiesB).toBe(1);
+      const commitDepotB = refPubliee(nomDepotB, teteB);
+      assert(commitDepotB, 'ref du second dépôt absente');
+      expect(requetesDepot(nomDepotB).length).toBeGreaterThan(0);
+      expect((await prouverParGit(commitDepotB, cleB)).code).toBe(0);
+      expect(await lireTrace(idB, teteB)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteCle(cleB),
+      });
+
+      // passage 3 : realpath rétabli, même objet B : republié, signé par la clé courante (B)
+      requetes.length = 0;
+      expect(await publieur.publierDepots(objetB)).toBe(1);
+      const commitB = refPubliee(nomDepotA, teteA);
+      assert(commitB, 'ref absente');
+      expect(commitB).not.toBe(commitA);
+      expect((await prouverParGit(commitB, cleB)).code).toBe(0);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteCle(cleB),
+      });
+      expect(requetesDepot(nomDepotB)).toEqual([]);
+
+      // passage 4 : retour à l'objet A, clé A : republié, signé par A
+      requetes.length = 0;
+      expect(await publieur.publierDepots(objetA)).toBe(2);
+      const repare = refPubliee(nomDepotA, teteA);
+      assert(repare, 'ref absente');
+      expect(repare).toBe(commitA);
+      expect((await prouverParGit(repare, cleA)).code).toBe(0);
+      expect(await lireTrace(idA, teteA)).toMatchObject({
+        publie: true,
+        cle_signature: empreinteCle(cleA),
+      });
+    });
+  },
+);

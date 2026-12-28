@@ -608,3 +608,66 @@ describe.skipIf(!sshKeygenDisponible)(
     }, 60_000);
   },
 );
+
+/*
+ * Dernier passage commun 77.5.2 + 77.6.3a (tri-final-77-verdicts-signes.md, D77.6-at).
+ *
+ * Choix du testeur : la seconde tentative est posée comme la pose le service (étape `merge`
+ * suivante, `merger`, `tentativeMerge`, même preuve), sa garde étant une garde aid échue
+ * (2020-01-08) ; la première est refusée par un verdict signé d'une autre clé (raison fixe
+ * VERDICT_ILLISIBLE), la seconde, verdict bien signé cette fois, par la garde expirée. Les deux
+ * raisons sont lues dans `erreurMerge` de chaque étape, relue de la base.
+ */
+
+describe.skipIf(!sshKeygenDisponible)(
+  'erreurMerge cible la seule tentative exécutée (D77.6-at)',
+  () => {
+    test('tentative 1 refusée (signature invalide), tentative 2 refusée (garde expirée) : chaque raison reste sur sa tentative', async () => {
+      const montage = await preparerMontage();
+      montage.publier('success', '2026-12-18T10:05:00.000Z', { cle: montage.autre });
+      const premiere = await preparerMerge(montage, montage.modeVps());
+      await expect(executerMergeDaemon(montage.db, premiere)).rejects.toMatchObject({
+        status: 409,
+        message: VERDICT_ILLISIBLE,
+      });
+
+      // Tentative 2 sur la même tête, en garde aid échue ; le verdict est maintenant bien signé.
+      montage.publier('success', '2026-12-18T10:20:00.000Z');
+      const boucleId = `boucle-${montage.premier.id}`;
+      const boucle = lire(montage.db, boucleId)!;
+      const etape1 = boucle.etat.etapes.at(-1)!;
+      expect(etape1).toMatchObject({ type: 'merge', tentative: 1, erreurMerge: VERDICT_ILLISIBLE });
+      boucle.etat.etapes.push({
+        ...etape1,
+        tentative: 2,
+        debut: 1,
+        teteDepart: montage.premier.tete,
+        modeCi: montage.modeVps({ type: 'aid', jusqu_au: '2020-01-08' }),
+        erreurMerge: undefined,
+      } as (typeof boucle.etat.etapes)[number]);
+      enregistrer(montage.db, boucle);
+      const seconde = await preparerMergeDaemon(montage.db, montage.premier.id, {
+        type: 'daemon',
+        boucleId,
+        tete: montage.premier.tete,
+      });
+      await expect(executerMergeDaemon(montage.db, seconde)).rejects.toMatchObject({
+        status: 409,
+        message: GARDE_AID_EXPIREE,
+      });
+      expect(appelsMerge(montage.appels())).toEqual([]);
+
+      const erreurs = (
+        montage.db
+          .prepare(
+            "SELECT tentative, json_extract(donnees, '$.erreurMerge') AS erreur FROM boucle_etapes WHERE boucle_id = ? AND type = 'merge' ORDER BY tentative",
+          )
+          .all(boucleId) as { tentative: number; erreur: string | null }[]
+      ).map(({ tentative, erreur }) => [tentative, erreur]);
+      expect(erreurs).toEqual([
+        [1, VERDICT_ILLISIBLE],
+        [2, GARDE_AID_EXPIREE],
+      ]);
+    }, 30_000);
+  },
+);
