@@ -756,8 +756,9 @@ describe.skipIf(!sshKeygenDisponible)('commit distant inconnu du clone (D77.6-ac
       },
       midi('2027-01-05'),
     );
-    // Témoin : le commit est inconnu du clone du daemon.
-    expect(() => sh(montage.clone, 'cat-file', '-e', `${pousse}^{commit}`)).toThrow();
+    // Témoin (A1) : le fetch par SHA écrit l'objet, mais aucune ref locale du clone du daemon
+    // ne contient le commit poussé d'ailleurs, comme pour D77.6-b.
+    expect(sh(montage.clone, 'for-each-ref', '--contains', pousse)).toBe('');
     expect(parNom.protection).toMatchObject({
       vraie: true,
       valeur: { garde: 'aid', horsAid: [pousse], alerte: ALERTE_HORS_AID },

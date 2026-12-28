@@ -109,6 +109,8 @@ interface Options {
   rollup?: unknown[];
   /** Étape de merge déjà ouverte en ci, comme avant le 77.6.1 (sans mode figé). */
   dejaDemarre?: boolean;
+  /** A2 (D77.6-x) : upload-pack d'origin enveloppé par la config du clone, avant le GO. */
+  uploadPack?: boolean;
 }
 
 async function preparer(options: Options = {}) {
@@ -134,6 +136,8 @@ async function preparer(options: Options = {}) {
   // origin pointe sur GitHub ; git le réécrit vers le dépôt nu local.
   sh(depot, 'remote', 'set-url', 'origin', urlGitHub);
   sh(depot, 'config', `url.${origin}.insteadOf`, urlGitHub);
+  if (options.uploadPack)
+    sh(depot, 'config', 'remote.origin.uploadpack', join(dossier, 'upload-pack.cjs'));
   const empreinte = sh(depot, 'rev-parse', `${go}:.aid/ci.json`);
 
   const verdict =
@@ -500,6 +504,44 @@ exec '${vrai}' "$@"
   return async () => (await readFile(journal, 'utf8')).split('\n').filter(Boolean);
 }
 
+// A2 (D77.6-x) : le fetch du verdict passe par /usr/bin/git, hors PATH. Le commit de verdict est
+// détérioré sur origin, sa ref intacte : ls-remote le voit, le fetch échoue. L'upload-pack,
+// enveloppé par la config du clone (remote.origin.uploadpack, posée par preparer avant les
+// empreintes du GO), journalise le fetch refusé.
+async function fetchDefaillant(montage: Montage, commit: string) {
+  const objet = join(montage.origin, 'objects', commit.slice(0, 2), commit.slice(2));
+  await rm(objet);
+  await writeFile(objet, 'objet détérioré');
+  const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const journal = join(montage.dossier, 'git-refuse.log');
+  const enveloppe = join(montage.dossier, 'upload-pack.cjs');
+  await writeFile(journal, '');
+  await writeFile(
+    enveloppe,
+    `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const { appendFileSync } = require('node:fs');
+const enfant = spawn(${JSON.stringify(vrai)}, ['upload-pack', ...process.argv.slice(2)], {
+  stdio: ['pipe', 'inherit', 'inherit'],
+});
+let demandes = '';
+enfant.stdin.on('error', () => {});
+process.stdin.on('data', (morceau) => {
+  demandes += morceau.toString('latin1');
+  enfant.stdin.write(morceau);
+});
+process.stdin.on('end', () => enfant.stdin.end());
+enfant.on('exit', (code) => {
+  if (code !== 0 && demandes.includes(${JSON.stringify(`want ${commit}`)}))
+    appendFileSync(${JSON.stringify(journal)}, 'fetch\\n');
+  process.exit(code ?? 1);
+});
+`,
+    { mode: 0o755 },
+  );
+  return async () => (await readFile(journal, 'utf8')).split('\n').filter(Boolean);
+}
+
 const NOMS_CONDITIONS = [
   'livraison',
   'gate',
@@ -525,13 +567,16 @@ describe('lecture du verdict en échec : la relecture du merge aboutit (§9 b)',
   ] as const)(
     '%s : ci illisible, les autres conditions évaluées',
     async (_cas, commande, cible) => {
-      const montage = await preparer({ verdict: 'success', rollup: [] });
+      const montage = await preparer({
+        verdict: 'success',
+        rollup: [],
+        uploadPack: cible === 'commit',
+      });
       const commit = sh(montage.origin, 'rev-parse', `refs/aid-ci/${montage.tete}`);
-      const refus = await gitDefaillant(
-        montage,
-        commande,
-        cible === 'commit' ? commit : 'refs/aid-ci/',
-      );
+      const refus =
+        cible === 'commit'
+          ? await fetchDefaillant(montage, commit)
+          : await gitDefaillant(montage, commande, 'refs/aid-ci/');
       const service = creerService(montage, modeVps());
 
       await expect(service.tic()).resolves.toBeUndefined();

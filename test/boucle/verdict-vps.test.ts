@@ -419,25 +419,35 @@ describe('lireVerdictVps (D77.6-b)', () => {
         cas === 'supprimée'
           ? `update-ref -d refs/aid-ci/${tete}`
           : `update-ref refs/aid-ci/${tete} ${rouge}`;
-      // Un git qui déplace la ref d'origin au moment du fetch, puis passe au vrai git.
+      // A2 (D77.6-x) : le verdict est lu par /usr/bin/git, hors PATH. L'upload-pack d'origin est
+      // donc enveloppé par la config du clone (remote.origin.uploadpack) : au fetch qui demande
+      // le commit vert, il déplace la ref d'origin avant de rendre la main au fetch.
       const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-      const bin = join(montage.dossier, 'bin-git');
-      mkdirSync(bin);
+      const enveloppe = join(montage.dossier, 'upload-pack.cjs');
       writeFileSync(
-        join(bin, 'git'),
-        `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = fetch ]; then
-    '${vrai}' --git-dir='${origin}' ${geste}
-    break
-  fi
-done
-exec '${vrai}' "$@"
+        enveloppe,
+        `#!${process.execPath}
+const { execFileSync, spawn } = require('node:child_process');
+const vrai = ${JSON.stringify(vrai)};
+const enfant = spawn(vrai, ['upload-pack', ...process.argv.slice(2)], {
+  stdio: ['pipe', 'inherit', 'inherit'],
+});
+let demandes = '';
+enfant.stdin.on('error', () => {});
+process.stdin.on('data', (morceau) => {
+  demandes += morceau.toString('latin1');
+  enfant.stdin.write(morceau);
+});
+process.stdin.on('end', () => enfant.stdin.end());
+enfant.on('exit', (code) => {
+  if (demandes.includes(${JSON.stringify(`want ${vert}`)}))
+    execFileSync(vrai, ['--git-dir=' + ${JSON.stringify(origin)}, ...${JSON.stringify(geste.split(' '))}]);
+  process.exit(code ?? 1);
+});
 `,
         { mode: 0o755 },
       );
-      vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
-      nettoyages.push(() => vi.unstubAllEnvs());
+      sh(montage.clone, 'config', 'remote.origin.uploadpack', enveloppe);
 
       await lireIllisible(montage);
       // Le fetch a bien eu lieu, et la ref a bougé entre ls-remote et la relecture.
