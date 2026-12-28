@@ -1,3 +1,4 @@
+import { lstat, utimes } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -23,6 +24,7 @@ const temoins = {
 const messageConteneur = 'sortie du conteneur fictif';
 
 interface Config {
+  domicile?: string;
   depot: string;
   travail: string;
   installation: string;
@@ -323,6 +325,47 @@ describe('lanceur de CI locale (75.3b)', () => {
     }
     return code;
   }
+
+  it.each([true, false])(
+    'réserve TMPDIR à Podman quand un domicile est défini (domicile=%s)',
+    async (avecDomicile) => {
+      const dossier = join(racine, 'tmp-images');
+      if (avecDomicile) config.domicile = racine;
+      expect(await executer()).toBe(0);
+      if (avecDomicile) expect((await lstat(dossier)).mode & 0o777).toBe(0o700);
+      const appels = await historique();
+      expect(appels.map(({ outil }) => outil)).toEqual(expect.arrayContaining(['git', 'podman']));
+      for (const { outil, env, argv } of appels) {
+        expect(env.TMPDIR).toBe(avecDomicile && outil === 'podman' ? dossier : undefined);
+        expect(valeurs(argv, '--env')).not.toContainEqual(expect.stringMatching(/^TMPDIR=/));
+      }
+    },
+    delaiTest,
+  );
+
+  it('signale une panne de l’hôte si tmp-images est un fichier', async () => {
+    config.domicile = racine;
+    await writeFile(join(racine, 'tmp-images'), '');
+    expect(await executer()).toBe(CODE_PANNE_HOTE);
+    expect(await historique()).toEqual([]);
+  });
+
+  it(
+    'purge seulement les entrées de tmp-images de plus de 24 h',
+    async () => {
+      config.domicile = racine;
+      const dossier = join(racine, 'tmp-images');
+      const ancien = join(dossier, 'ancien');
+      await mkdir(ancien, { recursive: true });
+      await writeFile(join(ancien, 'reste'), '');
+      await writeFile(join(dossier, 'récent'), '');
+      const hier = new Date(Date.now() - 25 * 3600_000);
+      await utimes(ancien, hier, hier);
+      expect(await executer()).toBe(0);
+      expect(await readdir(dossier)).toEqual(['récent']);
+    },
+    delaiTest,
+  );
 
   function executerAvecSortie(cle: string, octetsLibres = seuilDisque) {
     // Un processus distinct capture autant console.log que le descripteur hérité par Podman.

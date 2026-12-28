@@ -54,6 +54,7 @@ const declarationTete = {
 };
 
 interface ConfigDepot {
+  domicile?: string;
   depot: string;
   travail: string;
   installation: string;
@@ -72,6 +73,7 @@ interface ConfigDepot {
 }
 
 interface Appel {
+  tmpdir?: string;
   argv: string[];
   dossier: string;
 }
@@ -195,7 +197,7 @@ if (argv[0] === 'run' && fs.existsSync(join(racine, 'inspection'))) {
     fuite, copie: fichiers.some(nom => nom.endsWith('/.git/config')), ssh: process.env.GIT_SSH_COMMAND
   }));
 }
-fs.appendFileSync(join(racine, 'appels.jsonl'), JSON.stringify({ argv, dossier }) + '\\n');
+fs.appendFileSync(join(racine, 'appels.jsonl'), JSON.stringify({ argv, dossier, tmpdir: process.env.TMPDIR }) + '\\n');
 const scenario = JSON.parse(fs.readFileSync(join(racine, 'scenario.json'), 'utf8') || '{}');
 
 function valeurs(args, option) {
@@ -357,6 +359,39 @@ describe('lanceur de CI locale, dépôt inscrit (77.4.2)', () => {
       job: jobNom,
     });
   }
+
+  it.each([true, false])(
+    'réserve TMPDIR à Podman pour un dépôt inscrit (domicile=%s)',
+    async (avecDomicile) => {
+      const dossier = join(racine, 'tmp-images');
+      if (avecDomicile) config.domicile = racine;
+      await writeFile(
+        join(racine, 'outils', 'git'),
+        `#!/bin/sh
+[ -z "\${TMPDIR+x}" ] || exit 1
+PATH=\${PATH#*:}
+exec git "$@"
+`,
+        { mode: 0o700 },
+      );
+      expect(await lancer(instanceHeureuse(), config)).toBe(0);
+      if (avecDomicile) expect((await stat(dossier)).mode & 0o777).toBe(0o700);
+      const appels = await historique();
+      expect(appels.length).toBeGreaterThan(0);
+      for (const { tmpdir, argv } of appels) {
+        expect(tmpdir).toBe(avecDomicile ? dossier : undefined);
+        expect(valeurs(argv, '--env')).not.toContainEqual(expect.stringMatching(/^TMPDIR=/));
+      }
+    },
+    delaiTest,
+  );
+
+  it('signale une panne de l’hôte si tmp-images est un fichier', async () => {
+    config.domicile = racine;
+    await writeFile(join(racine, 'tmp-images'), '');
+    expect(await lancer(instanceHeureuse(), config)).toBe(CODE_PANNE_HOTE);
+    expect(await historique()).toEqual([]);
+  });
 
   it.each([true, false])(
     'isole le transport du clone de la copie et de Podman (prive=%s)',

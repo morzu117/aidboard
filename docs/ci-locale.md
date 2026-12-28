@@ -204,6 +204,9 @@ Le noyau est la dernière barrière entre le code d'une PR et l'hôte (DM130). I
 
 ## Après un reboot
 
+Dans l’espace de montage du processus pause, `/var/tmp` est en lecture seule et les appels à Podman du lanceur utilisent `TMPDIR=<domicile>/tmp-images`.
+Une image de base absente est alors téléchargée au premier job qui la demande.
+
 `aid-ci-podman-pause.service` crée le processus pause de Podman au boot, avant tout
 job. Le lanceur ne le crée pas lui-même : il exige le processus enregistré par l'unité. Vérifier en root, avant de compter sur les jobs :
 

@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm, statfs } from 'node:fs/promises';
 import { lstat, stat } from 'node:fs/promises';
 // 77.4.5, review Codex (constat 3) : lecture bornée de pause.pid.
 import { constants } from 'node:fs';
+import { mkdir, readdir } from 'node:fs/promises';
 import { open } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -213,6 +214,27 @@ async function executerConteneur(
   }
 }
 
+async function preparerTemporairesPodman(env: NodeJS.ProcessEnv): Promise<void> {
+  if (env.HOME === undefined) return;
+  const dossier = join(env.HOME, 'tmp-images');
+  await mkdir(dossier, { recursive: true, mode: 0o700 });
+  if (!(await lstat(dossier)).isDirectory()) throw new Error();
+  env.TMPDIR = dossier;
+
+  // Seul le lanceur peut écrire ici. Comme pour les bundles, un jour dépasse la durée d'un job.
+  const limite = Date.now() - 24 * 60 * 60 * 1000;
+  try {
+    for (const nom of await readdir(dossier)) {
+      const chemin = join(dossier, nom);
+      if ((await lstat(chemin)).mtimeMs < limite) {
+        await rm(chemin, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    console.warn('Purge des fichiers temporaires de Podman en échec');
+  }
+}
+
 /**
  * Chemin d'un dépôt inscrit (77.4.2) : la déclaration est lue au SHA de main, dans le clone,
  * après contrôle que ce commit appartient bien à `origin/main` (DM157). Le chemin du 75
@@ -258,6 +280,9 @@ async function lancerDepot(
   try {
     const place = await (config.placeLibre ?? octetsLibres)(config.travail);
     if (!placeSuffisante(place, config.seuilDisque)) throw new Error();
+
+    phase = 'préparation du dossier temporaire de Podman';
+    await preparerTemporairesPodman(env);
 
     phase = 'création de la copie';
     copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
@@ -426,6 +451,9 @@ export async function lancer(instance: string, config: ConfigLanceur): Promise<n
   try {
     const place = await (config.placeLibre ?? octetsLibres)(config.travail);
     if (!placeSuffisante(place, config.seuilDisque)) throw new Error();
+
+    phase = 'préparation du dossier temporaire de Podman';
+    await preparerTemporairesPodman(env);
 
     phase = 'création de la copie';
     copie = await mkdtemp(join(resolve(config.travail), 'aid-ci-'));
