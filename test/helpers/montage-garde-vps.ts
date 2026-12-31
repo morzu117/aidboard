@@ -14,6 +14,7 @@ import { empreinteDepot, empreinteMetadonnees } from '../../src/daemon/boucle/co
 import { creer } from '../../src/daemon/boucle/depot.js';
 import type { EtatBoucle } from '../../src/daemon/boucle/etat.js';
 import { construirePreuve } from '../../src/daemon/boucle/mergeur.js';
+import { oublierMaximaEnMemoire } from '../../src/daemon/boucle/verdict-vps.js';
 import { openDb, type Db } from '../../src/daemon/db.js';
 import { seedTopic } from './daemon.js';
 import { commitFile, makeOriginAndClone, sh } from './git.js';
@@ -121,11 +122,15 @@ export type AppelGh = string[];
 
 const nettoyages: Array<() => void | Promise<void>> = [];
 
-/** À appeler dans le afterEach du fichier de test. */
+/**
+ * À appeler dans le afterEach du fichier de test. Le daemon du montage disparaît en entier : sa
+ * base, et la carte en mémoire de D77.6-av, qui vit sinon le temps du fichier de test.
+ */
 export async function nettoyerMontages() {
   try {
     for (const nettoyer of nettoyages.splice(0).reverse()) await nettoyer();
   } finally {
+    oublierMaximaEnMemoire();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   }

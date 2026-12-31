@@ -284,6 +284,15 @@ const TABLE_VERDICTS_LUS =
  */
 const maximaEnMemoire = new Map<string, string>();
 
+/**
+ * Réservé aux tests : vide la carte en mémoire, comme le redémarrage du daemon. Chaque montage
+ * de test est un daemon neuf (sa propre base) ; sans cela, la carte d'un cas passe au suivant
+ * dès que les deux produisent la même tête (mêmes contenus, auteurs et seconde de commit).
+ */
+export function oublierMaximaEnMemoire(): void {
+  maximaEnMemoire.clear();
+}
+
 function avancerEnMemoire(cle: string, jugeLe: string): void {
   const connu = maximaEnMemoire.get(cle);
   if (connu === undefined || Date.parse(jugeLe) > Date.parse(connu))
