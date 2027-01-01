@@ -1,4 +1,8 @@
-import { lireDeclarationAuCommit } from '../../../ci/lecture-declaration.js';
+import {
+  analyserDeclaration,
+  CHEMIN_DECLARATION,
+  TAILLE_MAX_DECLARATION,
+} from '../../../ci/declaration.js';
 import {
   JUGE_PAR,
   validerVerdictDepot,
@@ -36,6 +40,8 @@ export type LectureVerdictVps =
 
 /** Taille maximale de `verdict.json`, lue avant le contenu (§9 a). */
 const TAILLE_MAX_VERDICT = 1024 * 1024;
+/** D77.6-bi : la marge du tampon de lecture d'un blob borné, au-delà de sa taille maximale. */
+const MARGE_TAMPON = 4096;
 
 // L'arbre du verdict en octets : une seule entrée, `100644 verdict.json\0`, puis l'oid binaire.
 const ENTREE_ARBRE_VERDICT = Buffer.from('100644 verdict.json\0');
@@ -73,6 +79,8 @@ export const RAISON_ALTERE = 'Objet du verdict altéré.';
 export const RAISON_FUTUR = 'Verdict daté dans le futur.';
 /** D77.6-bd : la clé du fichier n'est plus celle lue au chargement de la configuration. */
 export const RAISON_CLE_CHANGEE = 'Clé de signature changée depuis le démarrage.';
+/** D77.6-bh : aucune empreinte de clé figée (mode vps persisté avant l'épinglage, ou vide). */
+export const RAISON_CLE_ABSENTE = 'Empreinte de la clé de signature absente.';
 
 const MARGE_FUTUR = 10 * 60_000;
 
@@ -97,11 +105,20 @@ function sha1Objet(type: string, octets: Buffer): string {
 /**
  * D77.6-ay : les octets de l'objet `oid`, lus par le git fixe et rattachés à leur oid avant
  * toute analyse : `cat-file` ne recalcule pas l'empreinte d'un objet libre réécrit.
+ * D77.6-bi : avec `borne`, le tampon de lecture est limité à sa taille plus une marge, et la
+ * taille des octets lus est revérifiée.
  */
-async function lireObjetVerifie(depot: string, type: string, oid: string, raison: string) {
+async function lireObjetVerifie(
+  depot: string,
+  type: string,
+  oid: string,
+  raison: string,
+  borne?: { taille: number; raison: string },
+) {
   const octets = await etape(raison, () =>
-    gitBoucleOctets(depot, ['cat-file', type, oid], GIT_FIXE),
+    gitBoucleOctets(depot, ['cat-file', type, oid], GIT_FIXE, borne && borne.taille + MARGE_TAMPON),
   );
+  exiger(!borne || octets.length <= borne.taille, borne?.raison ?? raison);
   exiger(sha1Objet(type, octets) === oid, RAISON_ALTERE);
   return octets;
 }
@@ -132,7 +149,7 @@ async function verifierSignature(
   depot: string,
   commit: string,
   signataires: unknown,
-  empreinteCle: string | undefined,
+  empreinteCle: string,
 ) {
   const attendue = await etape(RAISON_SIGNATAIRES, async () =>
     typeof signataires === 'string' && isAbsolute(signataires)
@@ -141,7 +158,7 @@ async function verifierSignature(
   );
   exiger(attendue, RAISON_SIGNATAIRES);
   // D77.6-bd : l'empreinte relue du fichier est celle figée au chargement de la configuration.
-  exiger(empreinteCle === undefined || attendue === empreinteCle, RAISON_CLE_CHANGEE);
+  exiger(attendue === empreinteCle, RAISON_CLE_CHANGEE);
   const sshKeygen = PATH_SIGNATURE.split(':')
     .map((dossier) => join(dossier, 'ssh-keygen'))
     .find((chemin) => existsSync(chemin));
@@ -198,16 +215,19 @@ async function formatSha1(depot: string): Promise<boolean> {
  * 77.6.3a : sa signature est vérifiée avant toute lecture de son arbre (D77.6-q). Toute la
  * lecture passe par le git fixe, vérifié avant tout autre appel (D77.6-ah). Chaque objet lu est
  * rattaché à son oid (D77.6-ay). `empreinteCle`, figée au chargement de la configuration, est
- * comparée à celle du fichier `signataires` à chaque lecture (D77.6-bd).
+ * comparée à celle du fichier `signataires` à chaque lecture (D77.6-bd) ; absente ou vide, toute
+ * lecture est illisible (D77.6-bh).
  * Ne lève jamais : toute erreur rend `illisible` (§9 b).
  */
 export async function lireVerdictVps(
   depot: string,
   tete: string,
-  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle?: string },
+  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle: string },
   memoriser?: (jugeLe: string) => void,
 ): Promise<LectureVerdictVps> {
   try {
+    // D77.6-bh : avant tout, y compris pour un appel direct ou un mode vps persisté sans elle.
+    exiger(typeof empreinteCle === 'string' && empreinteCle !== '', RAISON_CLE_ABSENTE);
     exiger(existsSync(GIT_FIXE), RAISON_GIT);
     exiger(shaValide(tete), 'Tête illisible.');
     exiger(
@@ -265,7 +285,11 @@ export async function lireVerdictVps(
       Number.isSafeInteger(taille) && taille >= 0 && taille <= TAILLE_MAX_VERDICT,
       'Verdict trop volumineux.',
     );
-    const octets = await lireObjetVerifie(depot, 'blob', blob, 'Verdict illisible.');
+    // D77.6-bi : la taille est revérifiée sur les octets lus, le tampon borné.
+    const octets = await lireObjetVerifie(depot, 'blob', blob, 'Verdict illisible.', {
+      taille: TAILLE_MAX_VERDICT,
+      raison: 'Verdict trop volumineux.',
+    });
 
     let entree: unknown;
     try {
@@ -440,8 +464,42 @@ export function maximumVerdictLu(db: Db, cle: string): string | null {
 }
 
 /**
+ * D77.6-bg : les entrées d'un arbre git au format binaire (`<mode> <nom>\0<20 octets>`), lues
+ * entrée par entrée. Une entrée malformée lève.
+ */
+function entreesArbre(octets: Buffer): { mode: string; nom: string; oid: string }[] {
+  const entrees: { mode: string; nom: string; oid: string }[] = [];
+  let position = 0;
+  while (position < octets.length) {
+    const espace = octets.indexOf(0x20, position);
+    exiger(espace > position, 'Arbre illisible.');
+    const zero = octets.indexOf(0, espace + 1);
+    exiger(zero > espace + 1 && zero + 1 + TAILLE_OID <= octets.length, 'Arbre illisible.');
+    const mode = octets.subarray(position, espace).toString('latin1');
+    exiger(/^[0-7]{5,6}$/.test(mode), 'Arbre illisible.');
+    entrees.push({
+      mode,
+      nom: octets.subarray(espace + 1, zero).toString('utf8'),
+      oid: octets.subarray(zero + 1, zero + 1 + TAILLE_OID).toString('hex'),
+    });
+    position = zero + 1 + TAILLE_OID;
+  }
+  return entrees;
+}
+
+/** D77.6-bg : l'entrée `nom` d'un arbre, au mode exigé ; `null` si absente, en double ou autre. */
+function entreeArbre(octets: Buffer, nom: string, mode: string): string | null {
+  const trouvees = entreesArbre(octets).filter((entree) => entree.nom === nom);
+  return trouvees.length === 1 && trouvees[0]!.mode === mode ? trouvees[0]!.oid : null;
+}
+
+/**
  * L'oid du blob `.aid/ci.json` au commit de main déjà lu par la boucle (D77.6-c), ou `null`
  * si la déclaration est absente, invalide ou illisible. Ne lève jamais.
+ * D77.6-bg : lue par une chaîne vérifiée, commit de main → arbre racine → entrée `.aid` (mode
+ * `40000`) → arbre `.aid` → entrée `ci.json` (mode `100644`) → blob, chaque objet rattaché à son
+ * oid avant d'être analysé ; mêmes règles que `lireDeclarationAuCommit` (`ci/`), dont le
+ * comportement côté VPS est inchangé.
  */
 export async function empreinteDeclarationMain(
   depot: string,
@@ -450,8 +508,30 @@ export async function empreinteDeclarationMain(
   try {
     // D77.6-ah : lue par le git fixe, comme le verdict auquel elle est comparée.
     if (!shaValide(shaMain) || !(await formatSha1(depot))) return null;
-    const lecture = await lireDeclarationAuCommit((args) => lireObjet(depot, args), shaMain);
-    return lecture.etat === 'valide' ? lecture.empreinte : null;
+    const illisible = 'Déclaration de main illisible.';
+    const commit = await lireObjetVerifie(depot, 'commit', shaMain, illisible);
+    const racine = /^tree ([0-9a-f]{40})\n/.exec(commit.toString('utf8'))?.[1];
+    exiger(racine, illisible);
+    const [dossier, fichier] = CHEMIN_DECLARATION.split('/') as [string, string];
+    const arbreAid = entreeArbre(
+      await lireObjetVerifie(depot, 'tree', racine, illisible),
+      dossier,
+      '40000',
+    );
+    if (!arbreAid) return null;
+    const blob = entreeArbre(
+      await lireObjetVerifie(depot, 'tree', arbreAid, illisible),
+      fichier,
+      '100644',
+    );
+    if (!blob) return null;
+    const taille = Number((await lireObjet(depot, ['cat-file', '-s', blob])).trim());
+    if (!Number.isInteger(taille) || taille > TAILLE_MAX_DECLARATION) return null;
+    const octets = await lireObjetVerifie(depot, 'blob', blob, illisible, {
+      taille: TAILLE_MAX_DECLARATION,
+      raison: illisible,
+    });
+    return 'raison' in analyserDeclaration(octets.toString('utf8')) ? null : blob;
   } catch {
     return null;
   }

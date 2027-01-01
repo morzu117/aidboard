@@ -121,7 +121,7 @@ function preparer() {
   fs.mkdirSync(cles);
   const vps = creerCle(cles, 'vps');
   const signataires = ecrireSignataires(join(cles, 'allowed_signers'), vps);
-  const lire = () => lireVerdictVps(clone, tete, { id, signataires });
+  const lire = () => lireVerdictVps(clone, tete, { id, signataires, empreinteCle: vps.empreinte });
   return { dossier, origin, clone, tete, vps, lire };
 }
 

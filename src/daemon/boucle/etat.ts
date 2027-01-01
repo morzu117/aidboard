@@ -89,7 +89,8 @@ export interface HandoffEtape {
  * La source de la condition `ci` d'un dépôt (D77.6-e) : le rollup de gh ou le verdict du VPS.
  * 77.6.3a : en vps, le fichier `allowedSigners` du verdict signé (D77.6-q), l'empreinte de sa clé
  * lue au chargement de la configuration et comparée à celle du fichier à chaque vérification
- * (D77.6-bd), et la garde de `main` (D77.6-p, D77.6-u ; absente : `ruleset`).
+ * (D77.6-bd, obligatoire : absente ou vide dans un état persisté, le verdict est illisible,
+ * D77.6-bh), et la garde de `main` (D77.6-p, D77.6-u ; absente : `ruleset`).
  */
 export type ModeCi =
   | { ci: 'gh' }
@@ -97,7 +98,7 @@ export type ModeCi =
       ci: 'vps';
       id: string;
       signataires: string;
-      empreinteCle?: string;
+      empreinteCle: string;
       garde?: 'ruleset' | { type: 'aid'; jusqu_au: string };
     };
 

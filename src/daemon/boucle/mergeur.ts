@@ -66,6 +66,28 @@ export async function gh(depot: string, ...args: string[]) {
 }
 
 /**
+ * D77.6-bj : l'analyse de la sortie de `gh api …/compare/<main>...<tête>` (après `--jq`) : vrai
+ * si et seulement si c'est un objet JSON avec `behind_by === 0` (le nombre) et
+ * `merge_base_commit.sha === main` (même casse). Faux pour tout le reste. Ne lève jamais.
+ */
+export function analyserCompare(sortie: string, main: string): boolean {
+  let reponse: unknown;
+  try {
+    reponse = JSON.parse(sortie);
+  } catch {
+    return false;
+  }
+  if (typeof reponse !== 'object' || reponse === null || Array.isArray(reponse)) return false;
+  const { behind_by, merge_base_commit } = reponse as Record<string, unknown>;
+  return (
+    behind_by === 0 &&
+    typeof merge_base_commit === 'object' &&
+    merge_base_commit !== null &&
+    (merge_base_commit as Record<string, unknown>).sha === main
+  );
+}
+
+/**
  * 77.6.3a (D77.6-az) : en mode vps, GitHub confirme que `tete` contient `main` :
  * `compare/<main>...<tête>` rend `behind_by === 0` et `merge_base_commit.sha === main`. Toute
  * réponse absente, illisible ou en erreur rend `false`. Ne lève jamais.
@@ -78,7 +100,7 @@ export async function ascendanceConfirmee(
 ): Promise<boolean> {
   if (!depotValide(repo) || !shaValide(main) || !shaValide(tete)) return false;
   try {
-    const reponse = JSON.parse(
+    return analyserCompare(
       await gh(
         depot,
         'api',
@@ -87,8 +109,8 @@ export async function ascendanceConfirmee(
         '--jq',
         '{behind_by: .behind_by, merge_base_commit: {sha: .merge_base_commit.sha}}',
       ),
-    ) as { behind_by?: unknown; merge_base_commit?: { sha?: unknown } } | null;
-    return reponse?.behind_by === 0 && reponse.merge_base_commit?.sha === main;
+      main,
+    );
   } catch {
     return false;
   }
@@ -454,7 +476,7 @@ async function refusVerdict(
   depot: string,
   tete: string,
   main: string,
-  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle?: string },
+  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle: string },
 ): Promise<{ refus: string } | { refus: null; jugeLe: string }> {
   // D77.6-w : le contrôle chronologique des conditions ; un verdict vérifié plus récent, même
   // rouge, est persisté avant la décision.

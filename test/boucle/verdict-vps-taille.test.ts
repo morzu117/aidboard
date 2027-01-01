@@ -93,7 +93,8 @@ describe.skipIf(!sshKeygenDisponible)(
         ecrireCommit(origin, avecSignature(texte, signerSsh(texte, cle))),
       );
       const blob = sh(origin, 'rev-parse', `${commit}:verdict.json`);
-      const lire = () => lireVerdictVps(clone, tete, { id, signataires });
+      const lire = () =>
+        lireVerdictVps(clone, tete, { id, signataires, empreinteCle: cle.empreinte });
 
       // Témoin : sans le mensonge, le contrôle de taille refuse déjà ce blob.
       await expect(lire()).resolves.toEqual({

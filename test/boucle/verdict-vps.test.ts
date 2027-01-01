@@ -97,7 +97,11 @@ function preparer() {
 type Montage = ReturnType<typeof preparer>;
 
 async function lireIllisible(montage: Montage, tete = montage.tete, depot = id) {
-  const lecture = await lireVerdictVps(montage.clone, tete, { id: depot, signataires });
+  const lecture = await lireVerdictVps(montage.clone, tete, {
+    id: depot,
+    signataires,
+    empreinteCle: cle.empreinte,
+  });
   expect(lecture).toMatchObject({ etat: 'illisible' });
   const { raison } = lecture as { etat: 'illisible'; raison: string };
   // Raison à texte fixe : ni chemin local ni sortie de git.
@@ -112,11 +116,11 @@ async function lireIllisible(montage: Montage, tete = montage.tete, depot = id) 
 describe('lireVerdictVps (D77.6-b)', () => {
   test('rend absent sans ref refs/aid-ci/<tête>', async () => {
     const montage = preparer();
-    await expect(lireVerdictVps(montage.clone, montage.tete, { id, signataires })).resolves.toEqual(
-      {
-        etat: 'absent',
-      },
-    );
+    await expect(
+      lireVerdictVps(montage.clone, montage.tete, { id, signataires, empreinteCle: cle.empreinte }),
+    ).resolves.toEqual({
+      etat: 'absent',
+    });
   });
 
   test('ne prend pas le verdict publié pour une autre tête', async () => {
@@ -127,17 +131,21 @@ describe('lireVerdictVps (D77.6-b)', () => {
       autre,
       JSON.stringify(verdictValide({ depot: id, tete: autre, main, empreinte })),
     );
-    await expect(lireVerdictVps(montage.clone, montage.tete, { id, signataires })).resolves.toEqual(
-      {
-        etat: 'absent',
-      },
-    );
+    await expect(
+      lireVerdictVps(montage.clone, montage.tete, { id, signataires, empreinteCle: cle.empreinte }),
+    ).resolves.toEqual({
+      etat: 'absent',
+    });
   });
 
   test('lit un verdict valide et rend le commit et le résumé', async () => {
     const montage = preparer();
     const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+      id,
+      signataires,
+      empreinteCle: cle.empreinte,
+    });
     expect(lecture).toEqual({ etat: 'lu', commit, verdict: resumeAttendu(montage.verdict) });
   });
 
@@ -149,7 +157,11 @@ describe('lireVerdictVps (D77.6-b)', () => {
       expect(validerVerdictDepot(verdict)).toEqual(verdict);
       const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
       await expect(
-        lireVerdictVps(montage.clone, montage.tete, { id, signataires }),
+        lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        }),
       ).resolves.toEqual({
         etat: 'lu',
         commit,
@@ -161,7 +173,11 @@ describe('lireVerdictVps (D77.6-b)', () => {
   test('le résumé ne porte aucun journal de job', async () => {
     const montage = preparer();
     publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+      id,
+      signataires,
+      empreinteCle: cle.empreinte,
+    });
     expect(lecture.etat).toBe('lu');
     const { verdict } = lecture as { etat: 'lu'; verdict: ResumeVerdict };
     expect(JSON.stringify(lecture)).not.toContain(JOURNAL_SECRET);
@@ -187,9 +203,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     const remotesAvant = remotes();
     expect(remotesAvant).toContain('refs/remotes/origin/main');
 
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).etat).toBe(
-      'lu',
-    );
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
 
     expect(sh(montage.clone, 'for-each-ref', 'refs/aid-ci')).toBe('');
     expect(montage.refsLocales()).toBe(avant);
@@ -211,9 +233,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     const remotes = () => sh(montage.clone, 'for-each-ref', 'refs/remotes');
     const avant = remotes();
 
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).etat).toBe(
-      'lu',
-    );
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
 
     expect(remotes()).toBe(avant);
     expect(sh(montage.clone, 'for-each-ref', 'refs/remotes/origin/aid-ci')).toBe('');
@@ -258,9 +286,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     const contenu = json + ' '.repeat(UN_MIO - Buffer.byteLength(json));
     expect(Buffer.byteLength(contenu)).toBe(UN_MIO);
     publierVerdict(montage.origin, montage.tete, contenu);
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).etat).toBe(
-      'lu',
-    );
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
   });
 
   test('refuse un blob de plus de 1 Mio, même s’il porte un verdict valide', async () => {
@@ -344,7 +378,11 @@ describe('lireVerdictVps (D77.6-b)', () => {
       publierVerdict(origin, tete, JSON.stringify(verdict));
       expect(sh(clone, 'ls-remote', 'origin', `refs/aid-ci/${tete}`)).not.toBe('');
 
-      const lecture = await lireVerdictVps(clone, tete, { id, signataires });
+      const lecture = await lireVerdictVps(clone, tete, {
+        id,
+        signataires,
+        empreinteCle: cle.empreinte,
+      });
       expect(lecture).toMatchObject({ etat: 'illisible' });
       const { raison } = lecture as { etat: 'illisible'; raison: string };
       expect(raison.trim()).not.toBe('');
@@ -373,9 +411,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     sh(montage.clone, 'config', '--add', 'remote.origin.fetch', '+*:refs/remotes/origin/*');
     const avant = montage.refsLocales();
 
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).etat).toBe(
-      'lu',
-    );
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
 
     expect(montage.refsLocales()).toBe(avant);
     expect(readFileSync(fetchHead, 'utf8')).toBe(fetchHeadAvant);

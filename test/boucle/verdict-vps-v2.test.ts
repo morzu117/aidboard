@@ -106,7 +106,11 @@ function faits(
 }
 
 async function conditionCi(montage: ReturnType<typeof preparer>) {
-  const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
+  const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+    id,
+    signataires,
+    empreinteCle: cle.empreinte,
+  });
   const verdict = lecture.etat === 'lu' ? lecture.verdict : null;
   return conditionsMerge(faits(montage.tete, verdict, lecture.etat)).find(
     ({ nom }) => nom === 'ci',
@@ -120,7 +124,11 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
     expect(validerVerdictDepot(verdict)).toEqual(verdict);
     const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
 
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+      id,
+      signataires,
+      empreinteCle: cle.empreinte,
+    });
     expect(lecture).toMatchObject({
       etat: 'lu',
       commit,
@@ -135,7 +143,11 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
     expect(validerVerdictDepot(verdict)).toEqual(verdict);
     publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
 
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id, signataires });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+      id,
+      signataires,
+      empreinteCle: cle.empreinte,
+    });
     expect(lecture).toMatchObject({
       etat: 'lu',
       verdict: {
@@ -160,9 +172,15 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
         montage.tete,
         JSON.stringify(verdictV2(montage.tete, 'action_required', revue)),
       );
-      expect((await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).etat).toBe(
-        'lu',
-      );
+      expect(
+        (
+          await lireVerdictVps(montage.clone, montage.tete, {
+            id,
+            signataires,
+            empreinteCle: cle.empreinte,
+          })
+        ).etat,
+      ).toBe('lu');
       expect((await conditionCi(montage))?.vraie).toBe(false);
     },
   );
@@ -171,7 +189,13 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
     const montage = preparer();
     const sansRevue = sans(verdictV2(montage.tete, 'success', VIDE), 'revue');
     publierVerdict(montage.origin, montage.tete, JSON.stringify(sansRevue));
-    expect(await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).toEqual({
+    expect(
+      await lireVerdictVps(montage.clone, montage.tete, {
+        id,
+        signataires,
+        empreinteCle: cle.empreinte,
+      }),
+    ).toEqual({
       etat: 'illisible',
       raison: RAISON_SCHEMA,
     });
@@ -185,7 +209,13 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
       montage.tete,
       JSON.stringify(verdictV2(montage.tete, 'success', TOUCHEE)),
     );
-    expect(await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).toEqual({
+    expect(
+      await lireVerdictVps(montage.clone, montage.tete, {
+        id,
+        signataires,
+        empreinteCle: cle.empreinte,
+      }),
+    ).toEqual({
       etat: 'illisible',
       raison: RAISON_SCHEMA,
     });
@@ -199,7 +229,13 @@ describe('lireVerdictVps lit un verdict aid-ci-verdict/2 (D77.5-c)', () => {
       montage.tete,
       JSON.stringify({ ...verdictV2(montage.tete, 'success', VIDE), signature: 'x' }),
     );
-    expect(await lireVerdictVps(montage.clone, montage.tete, { id, signataires })).toEqual({
+    expect(
+      await lireVerdictVps(montage.clone, montage.tete, {
+        id,
+        signataires,
+        empreinteCle: cle.empreinte,
+      }),
+    ).toEqual({
       etat: 'illisible',
       raison: RAISON_SCHEMA,
     });

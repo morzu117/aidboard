@@ -3005,7 +3005,8 @@ export class ServiceBoucle {
           // l'empreinte figée, D77.6-bd).
           ...(lecture.etat === 'lu' && {
             commit: lecture.commit,
-            ...(vps.empreinteCle !== undefined && { empreinteCle: vps.empreinteCle }),
+            // D77.6-bh : lu, l'empreinte figée est présente et non vide.
+            empreinteCle: vps.empreinteCle,
           }),
           empreinteMain: shaValide(shaBase) ? await empreinteDeclarationMain(depot, shaBase) : null,
           ...(lecture.etat === 'illisible' && { raison: lecture.raison }),

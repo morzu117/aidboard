@@ -64,6 +64,7 @@ function lancerGit(
   signal: AbortSignal | undefined,
   executable: string,
   octets: boolean,
+  tampon = 64 * 1024 * 1024,
 ): Promise<string | Buffer> {
   return new Promise((resoudre, rejeter) => {
     const enfant = execFile(
@@ -75,7 +76,7 @@ function lancerGit(
         timeout,
         signal,
         killSignal: 'SIGKILL',
-        maxBuffer: 64 * 1024 * 1024,
+        maxBuffer: tampon,
         // Sans encodage, stdout est rendu en octets (Buffer).
         encoding: octets ? null : 'utf8',
       },
@@ -128,12 +129,13 @@ export function gitBoucle(
 
 /**
  * 77.6.3a (D77.6-ay) : comme `gitBoucle`, mais rend les octets exacts de stdout, sans décodage
- * (lecture d'objets dont l'empreinte est recalculée).
+ * (lecture d'objets dont l'empreinte est recalculée). D77.6-bi : `tampon` borne la sortie lue.
  */
 export function gitBoucleOctets(
   depot: string,
   args: string[],
   executable = 'git',
+  tampon?: number,
 ): Promise<Buffer> {
   return lancerGit(
     depot,
@@ -144,6 +146,7 @@ export function gitBoucleOctets(
     undefined,
     executable,
     true,
+    tampon,
   ) as Promise<Buffer>;
 }
 

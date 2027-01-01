@@ -85,7 +85,11 @@ function preparer() {
   const verdict = verdictValide({ depot: id, tete, main, empreinte });
   expect(validerVerdictDepot(verdict)).toEqual(verdict);
   const lire = (options: { signataires?: string } = {}) =>
-    lireVerdictVps(clone, tete, { id, signataires: options.signataires ?? signataires });
+    lireVerdictVps(clone, tete, {
+      id,
+      signataires: options.signataires ?? signataires,
+      empreinteCle: vps.empreinte,
+    });
   return { dossier, origin, clone, tete, vps, autre, signataires, verdict, lire };
 }
 
@@ -794,7 +798,7 @@ describe.skipIf(!sshKeygenDisponible)('un verdict daté dans le futur (D77.6-ba)
     const montage = preparer();
     const dans = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
     const memoriser = vi.fn<(jugeLe: string) => void>();
-    const options = { id, signataires: montage.signataires };
+    const options = { id, signataires: montage.signataires, empreinteCle: montage.vps.empreinte };
 
     // Dans la marge : lu, et mémorisé.
     const proche = { ...montage.verdict, juge_le: dans(9) };
