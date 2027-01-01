@@ -661,8 +661,20 @@ function sshKeygenEnCours(chemin: string): string[] {
       });
   // Sans /proc (macOS) : `ps` joint les arguments par des espaces. Le programme est le premier
   // mot (`/usr/bin/ssh-keygen`, sans espace) ; le chemin, qui peut en contenir (TMPDIR), est
-  // cherché dans la ligne entière, sans découpage.
-  return execFileSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
+  // cherché dans la ligne entière, sans découpage. `ps` est borné : bloqué, il figerait la boucle
+  // d'événements, donc l'échéance du montage, le délai de git et celui de vitest.
+  let sortie: string;
+  try {
+    sortie = execFileSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], {
+      encoding: 'utf8',
+      timeout: DELAI_PS,
+      killSignal: 'SIGKILL',
+    });
+  } catch (erreur) {
+    if ((erreur as NodeJS.ErrnoException).code !== 'ETIMEDOUT') throw erreur;
+    throw new Error(`montage : ps sans réponse en ${DELAI_PS} ms`, { cause: erreur });
+  }
+  return sortie
     .split('\n')
     .map((ligne) => /^\s*(\d+)\s+(.*)$/.exec(ligne))
     .filter((trouve) => trouve !== null)
@@ -673,12 +685,18 @@ function sshKeygenEnCours(chemin: string): string[] {
 }
 
 /**
- * D77.6-ay : l'échéance de la détection du premier ssh-keygen, sous les 10 s que le daemon donne
- * à verify-commit (`src/daemon/boucle/verdict-vps.ts`) : passée, le montage sert lui-même les
- * ssh-keygen en attente, et git se termine avant d'être tué. La détection normale prend moins
- * d'une seconde, même sous charge.
+ * D77.6-ay : l'échéance unique de la détection des deux ssh-keygen de verify-commit
+ * (find-principals, puis verify), sous les 10 s que le daemon donne à verify-commit
+ * (`src/daemon/boucle/verdict-vps.ts`) : passée, le montage sert lui-même les ssh-keygen en
+ * attente, et git se termine avant d'être tué. Une échéance relancée à chaque lecteur ne
+ * bornerait pas mieux le second : git serait tué avant qu'elle tombe, sans diagnostic. La
+ * détection des deux prend moins d'une seconde, même sous charge.
  */
 const ECHEANCE_SSH_KEYGEN = 8_000;
+/** Les lecteurs ssh-keygen attendus : find-principals, puis verify. */
+const LECTEURS_SSH_KEYGEN = 2;
+/** Le délai maximal d'un appel de `ps` (détection sans /proc). */
+const DELAI_PS = 2_000;
 /** L'intervalle de la recherche du ssh-keygen suivant (attente d'une condition). */
 const INTERVALLE_SSH_KEYGEN = 5;
 
@@ -700,9 +718,9 @@ const INTERVALLE_SSH_KEYGEN = 5;
  * l'écriture est ouverte : sinon, le suivant l'ouvre encore ouverte, et lit un fichier vide.
  * Quand le premier ssh-keygen existe, git a déjà lu l'objet (et vérifié son empreinte) :
  * `pendant` est appelé une fois, avant de le servir.
- * Sortie bornée : sans ssh-keygen détecté à l'échéance, sur une erreur de détection ou de
- * `pendant`, l'échec est noté, chaque lecteur en attente ou à venir est servi (git se termine),
- * et `arreter` lève l'échec.
+ * Sortie bornée : sans les deux ssh-keygen détectés à l'échéance, sur une erreur de détection
+ * (`ps` compris, borné) ou de `pendant`, l'échec est noté, chaque lecteur en attente ou à venir
+ * est servi (git se termine), et `arreter` lève l'échec.
  */
 async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
   const chemin = join(montage.dossier, 'cles', 'allowed_signers_fifo');
@@ -710,7 +728,7 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
   const contenu = Buffer.from(readFileSync(montage.signataires, 'utf8').trimEnd());
   let arret = false;
   let fait = false;
-  let detecte = false;
+  let detectes = 0;
   let expire = false;
   let enAttente = false;
   let echec: { erreur: unknown } | undefined;
@@ -729,7 +747,7 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
     }
   };
   const minuterie = setTimeout(() => {
-    if (detecte) return;
+    if (detectes >= LECTEURS_SSH_KEYGEN) return;
     expire = true;
     debloquer();
   }, ECHEANCE_SSH_KEYGEN);
@@ -740,7 +758,9 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
       while (!arret && !echec) {
         if (expire)
           throw new Error(
-            `montage : aucun ssh-keygen détecté avant l'échéance (${ECHEANCE_SSH_KEYGEN} ms)`,
+            detectes === 0
+              ? `montage : aucun ssh-keygen détecté avant l'échéance (${ECHEANCE_SSH_KEYGEN} ms)`
+              : `montage : ${detectes} ssh-keygen détecté sur ${LECTEURS_SSH_KEYGEN} avant l'échéance (${ECHEANCE_SSH_KEYGEN} ms)`,
           );
         const lecteur = sshKeygenEnCours(chemin).find((pid) => !servis.has(pid));
         if (lecteur === undefined) {
@@ -748,7 +768,7 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
           await new Promise((resoudre) => setTimeout(resoudre, INTERVALLE_SSH_KEYGEN));
           continue;
         }
-        detecte = true;
+        detectes += 1;
         servis.add(lecteur);
         if (!fait) {
           try {
@@ -759,7 +779,7 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
             echec = { erreur };
           }
         }
-        await servir(() => !arret);
+        await servir(() => !arret && !expire);
       }
     } catch (erreur) {
       echec ??= { erreur };
@@ -880,7 +900,14 @@ describe.skipIf(!sshKeygenDisponible)('chaque objet lu est rattaché à son oid 
       reecrireObjetLibre(montage.clone, commitRouge, 'commit', ancien),
     );
 
-    const lecture = await montage.lire({ signataires: fenetre.chemin });
+    let lecture: LectureVerdictVps;
+    try {
+      lecture = await montage.lire({ signataires: fenetre.chemin });
+    } catch (erreur) {
+      // Le montage est arrêté quand même ; l'erreur de la lecture reste celle du test.
+      await fenetre.arreter().catch(() => {});
+      throw erreur;
+    }
     await fenetre.arreter();
 
     // Montage : l'objet a bien été réécrit pendant la vérification de signature.
