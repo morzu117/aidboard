@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { enregistrer, lire } from '../../src/daemon/boucle/depot.js';
 import { executerMergeDaemon, preparerMergeDaemon } from '../../src/daemon/boucle/mergeur.js';
 import { sh } from '../helpers/git.js';
+import { substituerDeclaration } from '../helpers/objets-git.js';
 import {
   appelsApi,
   appelsMerge,
@@ -698,5 +699,82 @@ describe.skipIf(!sshKeygenDisponible)(
       });
       expect(appelsMerge(montage.appels())).toEqual([]);
     }, 30_000);
+  },
+);
+
+/*
+ * 77.6.3a, re-dev 1 de la relecture du lab (tri-lab-254.md, D77.6-bg, bh), à la revérification
+ * finale de `executerMergeDaemon`.
+ *
+ * Choix du testeur :
+ * - D77.6-bg : entre la condition et l'exécution, le sous-arbre `.aid` de main est réécrit dans
+ *   le clone pour désigner une ancienne déclaration valide, et un vert signé jugé sur elle est
+ *   publié : VERDICT_ILLISIBLE, aucun merge ;
+ * - D77.6-bh : un mode vps figé sans `empreinteCle`, ou avec une empreinte vide :
+ *   VERDICT_ILLISIBLE, aucun merge.
+ */
+
+const ANCIENNE_DECLARATION = DECLARATION.replace('"delaiMinutes":15', '"delaiMinutes":20');
+
+describe.skipIf(!sshKeygenDisponible)(
+  'déclaration de main lue par une chaîne vérifiée, à l’exécution (D77.6-bg)',
+  () => {
+    test('D77.6-bg sous-arbre .aid de main réécrit vers l’ancienne déclaration d’un vert signé : 409, aucun merge', async () => {
+      const montage = await preparerMontage();
+      const params = await preparerMerge(montage, montage.modeVps());
+      expect(ANCIENNE_DECLARATION).not.toBe(DECLARATION);
+      const ancienne = substituerDeclaration(montage.clone, montage.base, ANCIENNE_DECLARATION);
+      expect(ancienne).not.toBe(montage.empreinte);
+      publierVerdictSigne(
+        montage.origin,
+        {
+          ...verdictValide({
+            depot: ID,
+            tete: montage.premier.tete,
+            main: montage.base,
+            empreinte: ancienne,
+            conclusion: 'success',
+          }),
+          juge_le: '2026-12-18T10:05:00.000Z',
+        },
+        montage.vps,
+      );
+
+      await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+        status: 409,
+        message: VERDICT_ILLISIBLE,
+      });
+      expect(appelsMerge(montage.appels())).toEqual([]);
+    }, 30_000);
+  },
+);
+
+describe.skipIf(!sshKeygenDisponible)(
+  'empreinte de clé obligatoire en mode vps, à l’exécution (D77.6-bh)',
+  () => {
+    test.each([
+      ['sans empreinteCle', undefined],
+      ['avec empreinteCle vide', ''],
+    ] as const)(
+      'D77.6-bh mode vps figé %s : 409, aucun merge',
+      async (_cas, empreinteCle) => {
+        const montage = await preparerMontage();
+        montage.publier('success');
+        const mode: ModeCiGarde = {
+          ci: 'vps',
+          id: ID,
+          signataires: montage.signataires,
+          ...(empreinteCle !== undefined && { empreinteCle }),
+        };
+        const params = await preparerMerge(montage, mode);
+
+        await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+          status: 409,
+          message: VERDICT_ILLISIBLE,
+        });
+        expect(appelsMerge(montage.appels())).toEqual([]);
+      },
+      30_000,
+    );
   },
 );

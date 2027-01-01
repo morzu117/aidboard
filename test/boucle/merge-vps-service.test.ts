@@ -45,13 +45,14 @@ vi.mock('../../src/daemon/boucle/service.js', async (importOriginal) => {
 });
 
 // La dépendance facultative fixée par le brief 77.6.1 (D77.6-g), étendue au 77.6.3a.
+// D77.6-bh : l'empreinte de la clé est obligatoire dans la variante vps.
 type ModeCi =
   | { ci: 'gh' }
   | {
       ci: 'vps';
       id: string;
       signataires: string;
-      empreinteCle?: string;
+      empreinteCle: string;
       garde?: 'ruleset' | { type: 'aid'; jusqu_au: string };
     };
 type DependancesService = ConstructorParameters<typeof ServiceBoucle>[0];
@@ -312,7 +313,12 @@ function persistance(montage: Montage) {
 }
 
 const modeVps = () =>
-  vi.fn<(depotGitHub: string | null) => ModeCi>(() => ({ ci: 'vps', id, signataires }));
+  vi.fn<(depotGitHub: string | null) => ModeCi>(() => ({
+    ci: 'vps',
+    id,
+    signataires,
+    empreinteCle: cle.empreinte,
+  }));
 const modeGh = () => vi.fn<(depotGitHub: string | null) => ModeCi>(() => ({ ci: 'gh' }));
 
 test('ServiceBoucle accepte une dépendance facultative modeCi(depotGitHub)', () => {
@@ -747,7 +753,9 @@ describe('identité du dépôt illisible au démarrage du merge (D77.6-m)', () =
     const journal = await gitJournalise(montage, true);
     // Comme main.ts : vps pour le dépôt configuré, gh sinon.
     const modeCi = vi.fn<(depotGitHub: string | null) => ModeCi>((depotGitHub) =>
-      depotGitHub === repo ? { ci: 'vps', id, signataires } : { ci: 'gh' },
+      depotGitHub === repo
+        ? { ci: 'vps', id, signataires, empreinteCle: cle.empreinte }
+        : { ci: 'gh' },
     );
     const service = creerService(montage, modeCi);
 
@@ -808,7 +816,9 @@ describe('config locale illisible au démarrage du merge, sortie 1 (D77.6-m)', (
     const montage = await preparer({ verdict: 'success', rollup: [] });
     const refusee = await gitConfigIllisibleUneFois(montage);
     const modeCi = vi.fn<(depotGitHub: string | null) => ModeCi>((depotGitHub) =>
-      depotGitHub === repo ? { ci: 'vps', id, signataires } : { ci: 'gh' },
+      depotGitHub === repo
+        ? { ci: 'vps', id, signataires, empreinteCle: cle.empreinte }
+        : { ci: 'gh' },
     );
     const service = creerService(montage, modeCi);
 

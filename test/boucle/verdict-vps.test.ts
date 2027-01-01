@@ -12,6 +12,7 @@ import {
   type ResumeVerdict,
 } from '../../src/daemon/boucle/verdict-vps.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
+import { exigerObjetLibre, octetsObjet, reecrireObjetLibre } from '../helpers/objets-git.js';
 import {
   commitVerdict as commitNonSigne,
   JOURNAL_SECRET,
@@ -591,4 +592,67 @@ exec '${vrai}' "$@"
     for (const url of urls) sh(clone, 'config', '--add', 'remote.origin.url', url);
     expect(await depotGitHubLocal(clone)).toBe(attendu);
   });
+});
+
+/*
+ * 77.6.3a, re-dev 1 de la relecture du lab (tri-lab-254.md, D77.6-bg) : côté daemon, la
+ * déclaration de main est lue par une chaîne vérifiée, commit de main → arbre racine → entrée
+ * `.aid` → arbre `.aid` → entrée `ci.json` → blob, chaque objet rattaché à son oid par sha1.
+ *
+ * Choix du testeur : main porte la déclaration courante ; une ancienne déclaration valide (celle
+ * d'un commit plus ancien) est présente dans le clone. Un objet libre de la chaîne de main est
+ * réécrit dans le clone (zlib valide, même chemin) pour que `<main>:.aid/ci.json` désigne
+ * l'ancienne : `empreinteDeclarationMain` rend `null`, jamais l'oid de l'ancienne.
+ */
+describe('empreinteDeclarationMain, chaîne rattachée à ses oid (D77.6-bg)', () => {
+  const courante = JSON.stringify({
+    schema: 'aid-ci-declaration/1',
+    jobs: [{ nom: 'gate-24', image: 'node22', etapes: ['npm ci'], delaiMinutes: 20 }],
+  });
+  const ancienne = JSON.stringify({
+    schema: 'aid-ci-declaration/1',
+    jobs: [{ nom: 'gate-24', image: 'node22', etapes: ['npm ci'], delaiMinutes: 15 }],
+  });
+
+  function commettre(clone: string, contenu: string) {
+    mkdirSync(join(clone, '.aid'), { recursive: true });
+    writeFileSync(join(clone, '.aid', 'ci.json'), contenu);
+    sh(clone, 'add', '.aid/ci.json');
+    sh(clone, 'commit', '-qm', 'déclaration');
+    return sh(clone, 'rev-parse', 'HEAD');
+  }
+
+  test.each([
+    ['le sous-arbre .aid', (commit: string) => `${commit}:.aid`, 'tree'],
+    ['l’arbre racine', (commit: string) => `${commit}^{tree}`, 'tree'],
+    ['le commit de main', (commit: string) => commit, 'commit'],
+  ] as const)(
+    'D77.6-bg %s de main réécrit pour désigner l’ancienne déclaration : null',
+    async (_cas, objet, type) => {
+      expect(analyserDeclaration(courante)).not.toHaveProperty('raison');
+      expect(analyserDeclaration(ancienne)).not.toHaveProperty('raison');
+      const { clone } = preparer();
+      const ancien = commettre(clone, ancienne);
+      const shaMain = commettre(clone, courante);
+      const blobAncien = sh(clone, 'rev-parse', `${ancien}:.aid/ci.json`);
+      const blobCourant = sh(clone, 'rev-parse', `${shaMain}:.aid/ci.json`);
+      expect(blobAncien).not.toBe(blobCourant);
+      // Témoin : avant la réécriture, l'empreinte est celle de la déclaration courante.
+      expect(await empreinteDeclarationMain(clone, shaMain)).toBe(blobCourant);
+
+      // L'objet de main prend le contenu de son homologue de l'ancien commit.
+      const cible = sh(clone, 'rev-parse', objet(shaMain));
+      exigerObjetLibre(clone, cible);
+      reecrireObjetLibre(
+        clone,
+        cible,
+        type,
+        octetsObjet(clone, type, sh(clone, 'rev-parse', objet(ancien))),
+      );
+      // Témoin : le git du test désigne maintenant l'ancienne déclaration pour main.
+      expect(sh(clone, 'rev-parse', `${shaMain}:.aid/ci.json`)).toBe(blobAncien);
+
+      await expect(empreinteDeclarationMain(clone, shaMain)).resolves.toBeNull();
+    },
+  );
 });

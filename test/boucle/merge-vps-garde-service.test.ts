@@ -25,6 +25,7 @@ import {
   appelsMerge,
   boucleAuMerge,
   bouclePrete,
+  DECLARATION,
   ID,
   nettoyerMontages,
   poserFauxGit,
@@ -37,7 +38,12 @@ import {
   type Regle,
   type Sujet,
 } from '../helpers/montage-garde-vps.js';
-import { ecrireSignataires, sshKeygenDisponible } from '../helpers/verdict-signe.js';
+import { substituerDeclaration } from '../helpers/objets-git.js';
+import {
+  ecrireSignataires,
+  publierVerdictSigne,
+  sshKeygenDisponible,
+} from '../helpers/verdict-signe.js';
 import { publierVerdict, verdictValide } from '../helpers/verdict-vps.js';
 
 /*
@@ -1747,4 +1753,123 @@ describe.skipIf(!sshKeygenDisponible)('la clé épinglée au démarrage (D77.6-b
       empreinteCle: montage.vps.empreinte,
     });
   }, 30_000);
+});
+
+/*
+ * 77.6.3a, re-dev 1 de la relecture du lab (tri-lab-254.md, D77.6-bg, bh), au niveau du service.
+ *
+ * Choix du testeur :
+ * - D77.6-bg : le sous-arbre `.aid` de main est réécrit dans le clone (objet libre, zlib valide,
+ *   même chemin) pour désigner une ancienne déclaration valide, présente dans le clone, sur
+ *   laquelle un verdict vert a été signé. `empreinteMain` vaut `null` dans la valeur de `ci`, la
+ *   condition est illisible et le merge refusé ;
+ * - D77.6-bh : reprise d'un état persisté dont le mode vps figé n'a pas `empreinteCle` (forme
+ *   d'avant cette PR), ou l'a vide : `ci` illisible (raison à texte fixe, au choix du dev),
+ *   merge refusé. Le premier passage, avec l'empreinte, est le témoin : ci vraie, en attente.
+ */
+
+const ANCIENNE_DECLARATION = DECLARATION.replace('"delaiMinutes":15', '"delaiMinutes":20');
+
+describe.skipIf(!sshKeygenDisponible)(
+  'déclaration de main lue par une chaîne vérifiée (D77.6-bg)',
+  () => {
+    test('D77.6-bg sous-arbre .aid de main réécrit vers l’ancienne déclaration d’un vert signé : ci illisible, merge refusé', async () => {
+      tenirHorsPerimetre();
+      const horloge = midi('2026-12-22');
+      const montage = await preparerMontage();
+      expect(ANCIENNE_DECLARATION).not.toBe(DECLARATION);
+      const ancienne = substituerDeclaration(montage.clone, montage.base, ANCIENNE_DECLARATION);
+      expect(ancienne).not.toBe(montage.empreinte);
+      // Un vert bien signé, jugé sur l'ancienne déclaration.
+      publierVerdictSigne(
+        montage.origin,
+        {
+          ...verdictValide({
+            depot: ID,
+            tete: montage.premier.tete,
+            main: montage.base,
+            empreinte: ancienne,
+            conclusion: 'success',
+          }),
+          juge_le: '2026-12-18T10:05:00.000Z',
+        },
+        montage.vps,
+      );
+      await bouclePrete(montage);
+      const service = creerService(montage, montage.modeVps(), horloge);
+      await service.tic();
+
+      expect(conditions(montage).ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { source: 'vps', lecture: 'lu', empreinteMain: null },
+      });
+      expect(service.lire(montage.premier.id)).toMatchObject({
+        phase: 'escalade',
+        escalade: {
+          raison: 'merge_refuse',
+          conditions: expect.arrayContaining([
+            expect.objectContaining({ nom: 'ci', vraie: false }),
+          ]),
+        },
+      });
+      horloge.heure += 2 * 60_000;
+      await service.tic();
+      expect(appelsMerge(montage.appels())).toEqual([]);
+    }, 60_000);
+  },
+);
+
+describe.skipIf(!sshKeygenDisponible)('empreinte de clé obligatoire en mode vps (D77.6-bh)', () => {
+  test.each([
+    ['sans empreinteCle', undefined],
+    ['avec empreinteCle vide', ''],
+  ] as const)(
+    'D77.6-bh reprise d’un état persisté dont le mode vps est %s : ci illisible, merge refusé',
+    async (_cas, empreinteCle) => {
+      tenirHorsPerimetre();
+      const horloge = midi('2026-12-22');
+      const montage = await preparerMontage();
+      montage.publier('success');
+      await bouclePrete(montage);
+      const premier = creerService(montage, montage.modeVps(), horloge);
+      await premier.tic();
+      // Témoin : avec l'empreinte figée, ci vraie et la boucle attend avant de merger.
+      expect(conditions(montage).ci).toMatchObject({ vraie: true, valeur: { lecture: 'lu' } });
+      expect(lireDerniere(montage.db, montage.premier.id)!.etat).toMatchObject({
+        phase: 'merge_en_cours',
+      });
+      await premier.fermer();
+
+      // L'état persisté, tel qu'avant cette PR : le mode figé sans empreinte (ou vide).
+      const boucle = lireDerniere(montage.db, montage.premier.id)!;
+      const etape = boucle.etat.etapes.at(-1)!;
+      const mode = { ...(etape.modeCi as Extract<ModeCiGarde, { ci: 'vps' }>) };
+      // Témoin : le mode figé au premier passage portait l'empreinte de la clé du VPS.
+      expect(mode.empreinteCle).toBe(montage.vps.empreinte);
+      delete mode.empreinteCle;
+      if (empreinteCle !== undefined) mode.empreinteCle = empreinteCle;
+      etape.modeCi = mode as never;
+      enregistrer(montage.db, boucle);
+      expect(lireDerniere(montage.db, montage.premier.id)!.etat.etapes.at(-1)!.modeCi).toEqual(
+        mode,
+      );
+
+      horloge.heure += 2 * 60_000;
+      const second = creerService(montage, montage.modeVps(), horloge);
+      await second.tic();
+
+      expect(conditions(montage).ci).toMatchObject({
+        vraie: false,
+        raison: 'illisible',
+        valeur: { source: 'vps', lecture: 'illisible', verdict: null, raison: expect.any(String) },
+      });
+      expect(appelsMerge(montage.appels())).toEqual([]);
+      expect(second.lire(montage.premier.id)).toMatchObject({
+        phase: 'escalade',
+        escalade: { raison: 'merge_refuse' },
+      });
+    },
+    60_000,
+  );
 });

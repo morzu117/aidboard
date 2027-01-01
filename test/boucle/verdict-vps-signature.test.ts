@@ -16,7 +16,6 @@ import {
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
-import { deflateSync } from 'node:zlib';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
 import {
@@ -25,6 +24,7 @@ import {
   type LectureVerdictVps,
 } from '../../src/daemon/boucle/verdict-vps.js';
 import { makeOriginAndClone, sh } from '../helpers/git.js';
+import { exigerObjetLibre, octetsObjet, reecrireObjetLibre } from '../helpers/objets-git.js';
 import { publierVerdict, resumeAttendu, verdictValide } from '../helpers/verdict-vps.js';
 import {
   avecSignature,
@@ -625,41 +625,6 @@ describe('une seule empreinte dans la sortie réunie (D77.6-an)', () => {
 const RAISON_ALTERE = 'Objet du verdict altéré.';
 const RAISON_FUTUR = 'Verdict daté dans le futur.';
 const RAISON_CLE_CHANGEE = 'Clé de signature changée depuis le démarrage.';
-
-/** Les octets exacts d'un objet, lus par le git du test (sans `trim`). */
-function octetsObjet(depot: string, type: string, oid: string): Buffer {
-  return execFileSync('git', ['cat-file', type, oid], { cwd: depot });
-}
-
-/**
- * Réécrit l'objet libre `oid` du clone avec `contenu` sous le type `type` : zlib valide, même
- * chemin, droits d'écriture rétablis le temps de l'écriture. L'empreinte ne correspond plus.
- */
-function reecrireObjetLibre(depot: string, oid: string, type: string, contenu: Buffer | string) {
-  const dossier = join(depot, '.git', 'objects', oid.slice(0, 2));
-  const chemin = join(dossier, oid.slice(2));
-  const octets = Buffer.isBuffer(contenu) ? contenu : Buffer.from(contenu);
-  mkdirSync(dossier, { recursive: true });
-  if (existsSync(chemin)) chmodSync(chemin, 0o644);
-  writeFileSync(
-    chemin,
-    deflateSync(Buffer.concat([Buffer.from(`${type} ${octets.length}\0`), octets])),
-  );
-  chmodSync(chemin, 0o444);
-  // Témoin : git rend le contenu réécrit sous l'oid d'origine, sans erreur.
-  expect(octetsObjet(depot, type, oid).equals(octets)).toBe(true);
-  expect(
-    execFileSync('git', ['hash-object', '-t', type, '--stdin'], { cwd: depot, input: octets })
-      .toString()
-      .trim(),
-  ).not.toBe(oid);
-}
-
-/** Le chemin de l'objet libre `oid` du clone, qui doit exister (sinon, erreur de montage). */
-function exigerObjetLibre(depot: string, oid: string) {
-  const chemin = join(depot, '.git', 'objects', oid.slice(0, 2), oid.slice(2));
-  expect(existsSync(chemin), `objet libre ${oid} attendu dans le clone`).toBe(true);
-}
 
 function verdictRouge(montage: Montage, juge_le = '2026-12-18T10:30:00.000Z') {
   const rouge = {
