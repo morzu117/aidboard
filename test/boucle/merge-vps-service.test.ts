@@ -51,6 +51,7 @@ type ModeCi =
       ci: 'vps';
       id: string;
       signataires: string;
+      empreinteCle?: string;
       garde?: 'ruleset' | { type: 'aid'; jusqu_au: string };
     };
 type DependancesService = ConstructorParameters<typeof ServiceBoucle>[0];
@@ -153,6 +154,8 @@ async function preparer(options: Options = {}) {
   const regles = `repos/${repo}/rules/branches/main`;
   const checks = `repos/${repo}/commits/${tete}/check-runs`;
   const statuts = `repos/${repo}/commits/${tete}/statuses`;
+  // D77.6-az : en mode vps, GitHub confirme l'ascendance ; la tête descend du main poussé (GO).
+  const compare = `repos/${repo}/compare/${go}...${tete}`;
   const reponses = {
     [protection]: {
       required_status_checks: { strict: true, checks: [{ context: classique, app_id: 3 }] },
@@ -166,6 +169,7 @@ async function preparer(options: Options = {}) {
     ],
     [checks]: { total_count: 2, check_runs: [check, { ...check, name: ruleset, app: { id: 5 } }] },
     [statuts]: [],
+    [compare]: { behind_by: 0, merge_base_commit: { sha: go } },
   };
   const journal = join(dossier, 'gh.jsonl');
   const gh = join(dossier, 'gh.cjs');
