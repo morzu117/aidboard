@@ -177,7 +177,7 @@ test('deux meshes : DM de même id, réponse confirmée sur perso et boards sép
     const dmPerso = mac.locator('.element').filter({
       has: mac.locator('[data-node$=".source"]', { hasText: 'perso' }),
     });
-    await dmPerso.getByRole('button', { name: 'Répondre (à blanc)' }).click();
+    await dmPerso.getByRole('button', { name: 'Répondre', exact: true }).click();
     const formulaire = mac.getByRole('dialog');
     await expect(formulaire.getByLabel('Pair', { exact: true })).toHaveValue('peer-b');
     await formulaire.getByLabel('Texte', { exact: true }).fill('Réponse sur perso seulement.');
