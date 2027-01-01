@@ -443,7 +443,7 @@ function ArticleMesh({ n, dm, state }: { n: number; dm: DmMesh; state: StateSnap
         </button>
         {objetMesh && (
           <button data-node={id('repondre')} onClick={() => setEcriture(true)}>
-            Répondre (à blanc)
+            Répondre
           </button>
         )}
         {objetMesh && ecriture && (

@@ -211,7 +211,7 @@ function FormulaireEcriture({
     : '';
   return (
     <Dialogue
-      titre={action === 'carte.creer' ? 'Créer la carte' : 'Écrire au mesh (à blanc)'}
+      titre={action === 'carte.creer' ? 'Créer la carte' : 'Écrire au mesh'}
       onClose={onClose}
     >
       <div
@@ -350,7 +350,7 @@ function FormulaireEcriture({
                 ))}
               {action !== 'carte.creer' && !resultat && !confirmation && (
                 <p>
-                  {proxyAbsent || lectureSeule || objetMesh?.state.proxyConfigure === false
+                  {proxyAbsent || lectureSeule
                     ? "À blanc : rien n'est parti."
                     : "Aperçu : rien n'est encore parti. « Envoyer » publie vraiment ce message sur le mesh."}
                 </p>
