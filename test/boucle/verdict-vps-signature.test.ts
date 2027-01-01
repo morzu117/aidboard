@@ -641,28 +641,46 @@ function verdictRouge(montage: Montage, juge_le = '2026-12-18T10:30:00.000Z') {
 
 /**
  * Les pid des processus ssh-keygen (le programme lui-même, pas le git qui le nomme dans ses
- * options) dont la ligne de commande nomme `chemin`.
+ * options) dont la ligne de commande nomme `chemin`. Une erreur de lecture de `/proc` ou de `ps`
+ * est levée ; seul un processus disparu pendant le parcours est ignoré.
  */
 function sshKeygenEnCours(chemin: string): string[] {
-  const processus: Array<{ pid: string; args: string[] }> = existsSync('/proc/self/cmdline')
-    ? readdirSync('/proc')
-        .filter((entree) => /^\d+$/.test(entree))
-        .map((pid) => {
-          try {
-            return { pid, args: readFileSync(join('/proc', pid, 'cmdline'), 'utf8').split('\0') };
-          } catch {
-            return { pid, args: [] };
-          }
-        })
-    : execFileSync('ps', ['-A', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
-        .split('\n')
-        .map((ligne) => /^\s*(\d+)\s+(.*)$/.exec(ligne))
-        .filter((trouve) => trouve !== null)
-        .map(([, pid, args]) => ({ pid: pid!, args: args!.split(' ') }));
-  return processus
-    .filter(({ args }) => basename(args[0] ?? '') === 'ssh-keygen' && args.includes(chemin))
-    .map(({ pid }) => pid);
+  if (existsSync('/proc/self/cmdline'))
+    return readdirSync('/proc')
+      .filter((entree) => /^\d+$/.test(entree))
+      .filter((pid) => {
+        let args: string[];
+        try {
+          args = readFileSync(join('/proc', pid, 'cmdline'), 'utf8').split('\0');
+        } catch (erreur) {
+          const code = (erreur as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ESRCH') return false;
+          throw erreur;
+        }
+        return basename(args[0] ?? '') === 'ssh-keygen' && args.includes(chemin);
+      });
+  // Sans /proc (macOS) : `ps` joint les arguments par des espaces. Le programme est le premier
+  // mot (`/usr/bin/ssh-keygen`, sans espace) ; le chemin, qui peut en contenir (TMPDIR), est
+  // cherché dans la ligne entière, sans découpage.
+  return execFileSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
+    .split('\n')
+    .map((ligne) => /^\s*(\d+)\s+(.*)$/.exec(ligne))
+    .filter((trouve) => trouve !== null)
+    .filter(
+      ([, , args]) => basename(args!.split(' ', 1)[0]!) === 'ssh-keygen' && args!.includes(chemin),
+    )
+    .map(([, pid]) => pid!);
 }
+
+/**
+ * D77.6-ay : l'échéance de la détection du premier ssh-keygen, sous les 10 s que le daemon donne
+ * à verify-commit (`src/daemon/boucle/verdict-vps.ts`) : passée, le montage sert lui-même les
+ * ssh-keygen en attente, et git se termine avant d'être tué. La détection normale prend moins
+ * d'une seconde, même sous charge.
+ */
+const ECHEANCE_SSH_KEYGEN = 8_000;
+/** L'intervalle de la recherche du ssh-keygen suivant (attente d'une condition). */
+const INTERVALLE_SSH_KEYGEN = 5;
 
 /**
  * D77.6-ay : la fenêtre entre `verify-commit` et la relecture du commit, sans toucher au git
@@ -681,7 +699,10 @@ function sshKeygenEnCours(chemin: string): string[] {
  * FIFO par le test. Il ne peut pas sortir, ni git lancer le ssh-keygen suivant, tant que
  * l'écriture est ouverte : sinon, le suivant l'ouvre encore ouverte, et lit un fichier vide.
  * Quand le premier ssh-keygen existe, git a déjà lu l'objet (et vérifié son empreinte) :
- * `pendant` est appelé une fois, avant de le servir. Son exception est levée par `arreter`.
+ * `pendant` est appelé une fois, avant de le servir.
+ * Sortie bornée : sans ssh-keygen détecté à l'échéance, sur une erreur de détection ou de
+ * `pendant`, l'échec est noté, chaque lecteur en attente ou à venir est servi (git se termine),
+ * et `arreter` lève l'échec.
  */
 async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
   const chemin = join(montage.dossier, 'cles', 'allowed_signers_fifo');
@@ -689,57 +710,92 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
   const contenu = Buffer.from(readFileSync(montage.signataires, 'utf8').trimEnd());
   let arret = false;
   let fait = false;
+  let detecte = false;
+  let expire = false;
+  let enAttente = false;
   let echec: { erreur: unknown } | undefined;
+  // Débloque l'ouverture en écriture en attente d'un lecteur ; `ecrire` dit alors de ne rien écrire.
+  const debloquer = () => {
+    if (enAttente) closeSync(openSync(chemin, constants.O_RDONLY | constants.O_NONBLOCK));
+  };
   // Une ouverture en écriture, bloquante jusqu'au lecteur, puis le contenu et la fin de fichier.
-  const servir = async () => {
-    const fichier = await open(chemin, 'w');
+  const servir = async (ecrire: () => boolean) => {
+    enAttente = true;
+    const fichier = await open(chemin, 'w').finally(() => (enAttente = false));
     try {
-      if (!arret) await fichier.writeFile(contenu);
+      if (ecrire()) await fichier.writeFile(contenu);
     } finally {
       await fichier.close();
     }
   };
+  const minuterie = setTimeout(() => {
+    if (detecte) return;
+    expire = true;
+    debloquer();
+  }, ECHEANCE_SSH_KEYGEN);
   const boucle = (async () => {
-    await servir();
-    const servis = new Set<string>();
-    while (!arret) {
-      const lecteur = sshKeygenEnCours(chemin).find((pid) => !servis.has(pid));
-      if (lecteur === undefined) {
-        // Attente de l'apparition du ssh-keygen suivant (condition, pas une durée).
-        await new Promise((resoudre) => setTimeout(resoudre, 1));
-        continue;
-      }
-      servis.add(lecteur);
-      if (!fait && !echec) {
-        try {
-          pendant();
-          fait = true;
-        } catch (erreur) {
-          // Levée par `arreter` ; ssh-keygen est servi quand même, pour que git se termine.
-          echec = { erreur };
+    try {
+      await servir(() => !arret && !expire);
+      const servis = new Set<string>();
+      while (!arret && !echec) {
+        if (expire)
+          throw new Error(
+            `montage : aucun ssh-keygen détecté avant l'échéance (${ECHEANCE_SSH_KEYGEN} ms)`,
+          );
+        const lecteur = sshKeygenEnCours(chemin).find((pid) => !servis.has(pid));
+        if (lecteur === undefined) {
+          // Attente de l'apparition du ssh-keygen suivant (condition, pas une durée).
+          await new Promise((resoudre) => setTimeout(resoudre, INTERVALLE_SSH_KEYGEN));
+          continue;
         }
+        detecte = true;
+        servis.add(lecteur);
+        if (!fait) {
+          try {
+            pendant();
+            fait = true;
+          } catch (erreur) {
+            // Levée par `arreter` ; ssh-keygen est servi quand même, pour que git se termine.
+            echec = { erreur };
+          }
+        }
+        await servir(() => !arret);
       }
-      await servir();
+    } catch (erreur) {
+      echec ??= { erreur };
+    }
+    // Après un échec : chaque lecteur en attente, ou à venir, est servi, pour que git se termine.
+    // Un lecteur parti (EPIPE) n'arrête pas ce service ; seule la première erreur est gardée.
+    while (!arret) {
+      try {
+        await servir(() => !arret);
+      } catch (erreur) {
+        echec ??= { erreur };
+      }
     }
   })();
-  // Rejet éventuel relevé par `arreter`, jamais laissé sans gestionnaire.
-  boucle.catch(() => {});
   return {
     chemin,
     reecrit: () => fait,
     async arreter() {
       arret = true;
-      // Débloque l'ouverture en écriture en attente d'un lecteur.
+      clearTimeout(minuterie);
       let fini = false;
       void boucle.then(
         () => (fini = true),
         () => (fini = true),
       );
       while (!fini) {
-        closeSync(openSync(chemin, constants.O_RDONLY | constants.O_NONBLOCK));
+        debloquer();
         await new Promise((resoudre) => setTimeout(resoudre, 10));
       }
       await boucle;
+      // Un ssh-keygen encore bloqué à l'ouverture (git tué) reçoit la fin de fichier et sort.
+      try {
+        closeSync(openSync(chemin, constants.O_WRONLY | constants.O_NONBLOCK));
+      } catch (erreur) {
+        if ((erreur as NodeJS.ErrnoException).code !== 'ENXIO') echec ??= { erreur };
+      }
       if (echec) throw echec.erreur;
     },
   };
@@ -834,7 +890,9 @@ describe.skipIf(!sshKeygenDisponible)('chaque objet lu est rattaché à son oid 
     // Témoin : réécrit avant elle, le commit est refusé par verify-commit lui-même ; la prise
     // est donc bien la fenêtre entre la vérification et la relecture.
     expect(verificationNaive(montage.clone, commitRouge, montage.signataires)).not.toBe(0);
-  });
+    // Délai : au pire, l'échéance du montage (8 s), puis git servi par le montage ou tué par le
+    // daemon (10 s), et les témoins ; les 5 s par défaut de vitest couperaient avant l'échéance.
+  }, 30_000);
 });
 
 describe.skipIf(!sshKeygenDisponible)('un verdict daté dans le futur (D77.6-ba)', () => {
