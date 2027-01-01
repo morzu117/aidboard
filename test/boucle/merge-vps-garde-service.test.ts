@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,7 +37,7 @@ import {
   type Regle,
   type Sujet,
 } from '../helpers/montage-garde-vps.js';
-import { sshKeygenDisponible } from '../helpers/verdict-signe.js';
+import { ecrireSignataires, sshKeygenDisponible } from '../helpers/verdict-signe.js';
 import { publierVerdict, verdictValide } from '../helpers/verdict-vps.js';
 
 /*
@@ -1552,3 +1552,195 @@ describe.skipIf(!sshKeygenDisponible)(
     }, 60_000);
   },
 );
+
+/*
+ * 77.6.3a, relecture du lab sur la #254 (tri-lab-254.md, D77.6-az, bb, bd), au niveau du service.
+ *
+ * Choix du testeur :
+ * - D77.6-az : en mode vps, `base.incluse` exige en plus la réponse de
+ *   `gh api repos/<owner>/<repo>/compare/<main relu>...<tête>` : `behind_by === 0` et
+ *   `merge_base_commit.sha === <main relu>`. Sinon (réponse en erreur, illisible, ou qui dit
+ *   non), la valeur persistée est `{ sha: <main relu>, incluse: false }` et le merge est refusé.
+ *   Le faux gh rend par défaut la réponse calculée dans `origin` (EtatGh.compare). En mode gh,
+ *   aucun appel compare ;
+ * - D77.6-bb : quand `lecture === 'lu'`, la valeur de `ci` porte aussi `commit` (le SHA du commit
+ *   de verdict) et `empreinteCle` (l'empreinte `SHA256:…` de la clé qui l'a signé). Elles sont
+ *   dans les conditions persistées avec l'étape de merge, et y restent après le merge ;
+ * - D77.6-bd : le mode figé porte `empreinteCle` (ModeCiGarde) ; main.ts la prend dans
+ *   `config.github.empreinteCle`, lue au chargement de la configuration. Une empreinte relue du
+ *   fichier différente : `ci` illisible, raison RAISON_CLE_CHANGEE.
+ */
+
+const RAISON_CLE_CHANGEE = 'Clé de signature changée depuis le démarrage.';
+
+describe.skipIf(!sshKeygenDisponible)(
+  'ascendance confirmée par GitHub en mode vps (D77.6-az)',
+  () => {
+    test.each([
+      [
+        'GitHub dit behind_by: 2',
+        (montage: Montage): unknown => ({
+          status: 'diverged',
+          ahead_by: 1,
+          behind_by: 2,
+          base_commit: { sha: montage.base },
+          merge_base_commit: { sha: montage.base },
+        }),
+      ],
+      ['GitHub en erreur', (): unknown => 'erreur'],
+      ['réponse illisible', (): unknown => ({ message: 'rien' })],
+      [
+        'behind_by: 0 mais une autre merge_base_commit',
+        (montage: Montage): unknown => ({
+          status: 'ahead',
+          ahead_by: 1,
+          behind_by: 0,
+          base_commit: { sha: montage.base },
+          merge_base_commit: { sha: 'e'.repeat(40) },
+        }),
+      ],
+    ])(
+      'D77.6-az merge-base dit oui, %s : base fausse, merge refusé',
+      async (_cas, reponse) => {
+        const {
+          montage,
+          service,
+          conditions: parNom,
+        } = await unTic({}, (montage) => {
+          montage.publier('success');
+          montage.configurer({ compare: reponse(montage) });
+        });
+        // Témoin : le git local dit oui.
+        expect(
+          spawnSync('git', ['merge-base', '--is-ancestor', montage.base, montage.premier.tete], {
+            cwd: montage.clone,
+          }).status,
+        ).toBe(0);
+        expect(parNom.base).toMatchObject({
+          vraie: false,
+          valeur: { sha: montage.base, incluse: false },
+        });
+        expect(appelsApi(montage.appels(), '/compare/').length).toBeGreaterThan(0);
+        expect(service.lire(montage.premier.id)).toMatchObject({
+          phase: 'escalade',
+          escalade: {
+            raison: 'merge_refuse',
+            conditions: expect.arrayContaining([
+              expect.objectContaining({ nom: 'base', vraie: false }),
+            ]),
+          },
+        });
+        expect(appelsMerge(montage.appels())).toEqual([]);
+      },
+      30_000,
+    );
+
+    test('D77.6-az GitHub confirme (behind_by 0, merge_base_commit = main relu) : base vraie', async () => {
+      const { montage, conditions: parNom } = await unTic({}, (montage) => {
+        montage.publier('success');
+      });
+      const route = `repos/${REPO}/compare/${montage.base}...${montage.premier.tete}`;
+      const compares = appelsApi(montage.appels(), '/compare/');
+      expect(compares.length).toBeGreaterThan(0);
+      for (const args of compares)
+        expect(args.some((arg) => arg.split('?')[0] === route)).toBe(true);
+      expect(parNom.base).toMatchObject({
+        vraie: true,
+        valeur: { sha: montage.base, incluse: true },
+      });
+    }, 30_000);
+
+    test('D77.6-az mode gh : aucun appel compare', async () => {
+      const montage = await preparerMontage();
+      await bouclePrete(montage);
+      const service = creerService(montage, { ci: 'gh' }, midi('2026-12-22'));
+      await service.tic();
+      expect(conditions(montage).base).toMatchObject({ vraie: true });
+      expect(appelsApi(montage.appels(), '/compare/')).toEqual([]);
+    }, 30_000);
+  },
+);
+
+describe.skipIf(!sshKeygenDisponible)(
+  'la preuve garde le commit de verdict et la clé (D77.6-bb)',
+  () => {
+    test('D77.6-bb ci lu : commit de verdict et empreinte de la clé, persistés avec l’étape de merge', async () => {
+      tenirHorsPerimetre();
+      const horloge = midi('2026-12-22');
+      const montage = await preparerMontage();
+      const { commit } = montage.publier('success');
+      await bouclePrete(montage);
+      const service = creerService(montage, montage.modeVps(), horloge);
+      await service.tic();
+      const attendu = {
+        source: 'vps',
+        lecture: 'lu',
+        commit,
+        empreinteCle: montage.vps.empreinte,
+      };
+      expect(conditions(montage).ci).toMatchObject({ vraie: true, valeur: attendu });
+
+      horloge.heure += 2 * 60_000;
+      await service.tic();
+      expect(appelsMerge(montage.appels())).toHaveLength(1);
+      const etat = lireDerniere(montage.db, montage.premier.id)!.etat;
+      expect(etat).toMatchObject({ phase: 'mergee' });
+      const etape = etat.etapes.findLast(({ type, conditionsMerge }) => {
+        return type === 'merge' && conditionsMerge !== undefined;
+      })!;
+      expect(etape.conditionsMerge!.find(({ nom }) => nom === 'ci')).toMatchObject({
+        vraie: true,
+        valeur: attendu,
+      });
+    }, 60_000);
+  },
+);
+
+describe.skipIf(!sshKeygenDisponible)('la clé épinglée au démarrage (D77.6-bd)', () => {
+  test('D77.6-bd fichier de signataires changé pour une autre clé : ci illisible, merge refusé', async () => {
+    const {
+      montage,
+      service,
+      conditions: parNom,
+    } = await unTic({}, (montage) => {
+      // Rotation sans redémarrage : le mode figé garde l'empreinte de la clé du VPS.
+      ecrireSignataires(montage.signataires, montage.autre);
+      montage.publier('success', undefined, { cle: montage.autre });
+    });
+    expect(parNom.ci).toMatchObject({
+      vraie: false,
+      raison: 'illisible',
+      valeur: { source: 'vps', lecture: 'illisible', verdict: null, raison: RAISON_CLE_CHANGEE },
+    });
+    expect(service.lire(montage.premier.id)).toMatchObject({
+      phase: 'escalade',
+      escalade: { raison: 'merge_refuse' },
+    });
+    expect(appelsMerge(montage.appels())).toEqual([]);
+  }, 30_000);
+
+  test('D77.6-bd main.ts : modeCi porte l’empreinte de la clé lue au chargement', async () => {
+    const montage = await preparerMontage();
+    const avant = depsConstruites.length;
+    const { d } = await startTestDaemon(undefined, {
+      config: {
+        github: {
+          bin: '',
+          signataires: montage.signataires,
+          empreinteCle: montage.vps.empreinte,
+          depots: { [REPO]: { ci: 'vps', id: ID } },
+        },
+      } as never,
+    });
+    await d.stop();
+    const deps = depsConstruites.slice(avant);
+    expect(deps).toHaveLength(1);
+    const modeCi = deps[0]!.modeCi as (depot: string | null) => unknown;
+    expect(modeCi(REPO)).toEqual({
+      ci: 'vps',
+      id: ID,
+      signataires: montage.signataires,
+      empreinteCle: montage.vps.empreinte,
+    });
+  }, 30_000);
+});

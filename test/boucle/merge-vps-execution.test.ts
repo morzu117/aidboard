@@ -17,7 +17,11 @@ import {
   type Montage,
   type Sujet,
 } from '../helpers/montage-garde-vps.js';
-import { publierVerdictSigne, sshKeygenDisponible } from '../helpers/verdict-signe.js';
+import {
+  ecrireSignataires,
+  publierVerdictSigne,
+  sshKeygenDisponible,
+} from '../helpers/verdict-signe.js';
 import { publierVerdict, verdictValide } from '../helpers/verdict-vps.js';
 
 /*
@@ -668,6 +672,31 @@ describe.skipIf(!sshKeygenDisponible)(
         [1, VERDICT_ILLISIBLE],
         [2, GARDE_AID_EXPIREE],
       ]);
+    }, 30_000);
+  },
+);
+
+/*
+ * 77.6.3a, relecture du lab sur la #254 (tri-lab-254.md, D77.6-bd) : l'empreinte de la clé figée
+ * dans `modeCi` (`empreinteCle`, choix du testeur) est comparée à celle relue du fichier à chaque
+ * vérification, y compris juste avant `gh pr merge`.
+ */
+describe.skipIf(!sshKeygenDisponible)(
+  'la clé épinglée au démarrage, à l’exécution (D77.6-bd)',
+  () => {
+    test('D77.6-bd clé du fichier changée entre la condition et l’exécution : 409, aucun merge', async () => {
+      const montage = await preparerMontage();
+      montage.publier('success', '2026-12-18T10:05:00.000Z');
+      const params = await preparerMerge(montage, montage.modeVps());
+      // Rotation sans redémarrage : l'autre clé dans le fichier, et un vert plus récent signé par elle.
+      ecrireSignataires(montage.signataires, montage.autre);
+      montage.publier('success', '2026-12-18T10:30:00.000Z', { cle: montage.autre });
+
+      await expect(executerMergeDaemon(montage.db, params)).rejects.toMatchObject({
+        status: 409,
+        message: VERDICT_ILLISIBLE,
+      });
+      expect(appelsMerge(montage.appels())).toEqual([]);
     }, 30_000);
   },
 );

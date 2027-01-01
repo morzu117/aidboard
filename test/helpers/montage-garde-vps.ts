@@ -39,9 +39,13 @@ export const DECLARATION = JSON.stringify({
 
 /** La garde d'un dépôt en mode vps (choix du testeur, D77.6-u). */
 export type Garde = 'ruleset' | { type: 'aid'; jusqu_au: string };
-/** Le mode figé à `merge_demarre` (D77.6-f), étendu par le 77.6.3a (choix du testeur). */
+/**
+ * Le mode figé à `merge_demarre` (D77.6-f), étendu par le 77.6.3a (choix du testeur).
+ * D77.6-bd : `empreinteCle`, l'empreinte de la clé lue au chargement de la configuration.
+ */
 export type ModeCiGarde =
-  { ci: 'gh' } | { ci: 'vps'; id: string; signataires: string; garde?: Garde };
+  | { ci: 'gh' }
+  | { ci: 'vps'; id: string; signataires: string; empreinteCle?: string; garde?: Garde };
 
 export interface Regle {
   type: string;
@@ -116,6 +120,12 @@ export interface EtatGh {
   stderrVue?: string;
   /** Posé par le faux gh à l'entrée de `gh pr merge` : la commande a été lancée. */
   mergeAppele?: boolean;
+  /**
+   * D77.6-az : la réponse de `repos/<owner>/<repo>/compare/<base>...<tête>`, rendue telle quelle,
+   * ou 'erreur' (gh sort en 1). Absente : calculée dans `origin` (`behind_by`, `ahead_by`,
+   * `merge_base_commit.sha`), comme GitHub la rendrait.
+   */
+  compare?: unknown;
 }
 
 export type AppelGh = string[];
@@ -174,6 +184,22 @@ if (commande === 'api') {
     reponse = { total_count: 1, check_runs: [{ name: 'gate-24', app: { id: 3 }, status: 'completed', conclusion: 'success' }] };
   } else if (/^repos\\/[^/]+\\/[^/]+\\/commits\\/[0-9a-f]{40}\\/statuses$/.test(route)) {
     reponse = [];
+  } else if (route.startsWith('repos/' + depot + '/compare/')) {
+    if (etat.compare === 'erreur') erreur('HTTP 502');
+    if ('compare' in etat) reponse = etat.compare;
+    else {
+      const [base, tete] = route.slice(('repos/' + depot + '/compare/').length).split('...');
+      try {
+        const ahead_by = Number(git('rev-list', '--count', base + '..' + tete));
+        const behind_by = Number(git('rev-list', '--count', tete + '..' + base));
+        reponse = {
+          status: ahead_by && behind_by ? 'diverged' : behind_by ? 'behind' : ahead_by ? 'ahead' : 'identical',
+          ahead_by, behind_by,
+          base_commit: { sha: git('rev-parse', '--verify', base + '^{commit}') },
+          merge_base_commit: { sha: git('merge-base', base, tete) },
+        };
+      } catch { erreur('HTTP 404'); }
+    }
   } else erreur('route API inattendue');
   json(args.includes('--slurp') ? [reponse] : reponse);
   process.exit(0);
@@ -391,10 +417,12 @@ export async function preparerMontage(options: OptionsMontage = {}) {
     return { verdict, commit };
   }
 
-  const modeVps = (garde?: Garde): ModeCiGarde => ({
+  // D77.6-bd : l'empreinte figée est celle de la clé du VPS, lue au démarrage.
+  const modeVps = (garde?: Garde, empreinteCle: string = vps.empreinte): ModeCiGarde => ({
     ci: 'vps',
     id: ID,
     signataires,
+    empreinteCle,
     ...(garde && { garde }),
   });
 

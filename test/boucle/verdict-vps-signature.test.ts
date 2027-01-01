@@ -2,15 +2,21 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
 import {
@@ -595,5 +601,328 @@ describe('une seule empreinte dans la sortie réunie (D77.6-an)', () => {
     ['une autre empreinte avant la ligne Good', `note ${autre}\n`, `${bonne(attendue)}\n`],
   ])('%s : null', (_cas, stdout, stderr) => {
     expect(empreinteSignatureSsh(stdout, stderr)).toBeNull();
+  });
+});
+
+/*
+ * 77.6.3a, relecture du lab sur la #254 (tri-lab-254.md, D77.6-ay, ba, bd, be), au niveau de
+ * `lireVerdictVps`.
+ *
+ * Choix du testeur :
+ * - D77.6-ay : un objet libre du clone réécrit (ou planté avant le fetch par SHA, que le fetch ne
+ *   remplace pas), zlib valide, au même chemin `.git/objects/xx/…`, rend `illisible` avec la
+ *   raison fixe RAISON_ALTERE, jamais `lu`. Les trois objets lus sont couverts : blob, arbre,
+ *   commit ;
+ * - D77.6-ba : un verdict dont `juge_le` dépasse maintenant + 10 minutes rend `illisible` avec la
+ *   raison fixe RAISON_FUTUR, sans appel de `memoriser` ; à maintenant + 9 minutes, il est lu ;
+ * - D77.6-bd : l'empreinte figée au chargement de la configuration est passée à la lecture dans
+ *   le troisième argument, `{ id, signataires, empreinteCle }`. Si l'empreinte relue du fichier
+ *   en diffère : `illisible`, RAISON_CLE_CHANGEE (texte du tri) ;
+ * - D77.6-be : un `gpg.openpgp.program` de la config locale du clone, qui imprime la bonne ligne
+ *   `Good` et la bonne empreinte, reste sans effet (comportement existant, figé ici).
+ */
+
+const RAISON_ALTERE = 'Objet du verdict altéré.';
+const RAISON_FUTUR = 'Verdict daté dans le futur.';
+const RAISON_CLE_CHANGEE = 'Clé de signature changée depuis le démarrage.';
+
+/** Les octets exacts d'un objet, lus par le git du test (sans `trim`). */
+function octetsObjet(depot: string, type: string, oid: string): Buffer {
+  return execFileSync('git', ['cat-file', type, oid], { cwd: depot });
+}
+
+/**
+ * Réécrit l'objet libre `oid` du clone avec `contenu` sous le type `type` : zlib valide, même
+ * chemin, droits d'écriture rétablis le temps de l'écriture. L'empreinte ne correspond plus.
+ */
+function reecrireObjetLibre(depot: string, oid: string, type: string, contenu: Buffer | string) {
+  const dossier = join(depot, '.git', 'objects', oid.slice(0, 2));
+  const chemin = join(dossier, oid.slice(2));
+  const octets = Buffer.isBuffer(contenu) ? contenu : Buffer.from(contenu);
+  mkdirSync(dossier, { recursive: true });
+  if (existsSync(chemin)) chmodSync(chemin, 0o644);
+  writeFileSync(
+    chemin,
+    deflateSync(Buffer.concat([Buffer.from(`${type} ${octets.length}\0`), octets])),
+  );
+  chmodSync(chemin, 0o444);
+  // Témoin : git rend le contenu réécrit sous l'oid d'origine, sans erreur.
+  expect(octetsObjet(depot, type, oid).equals(octets)).toBe(true);
+  expect(
+    execFileSync('git', ['hash-object', '-t', type, '--stdin'], { cwd: depot, input: octets })
+      .toString()
+      .trim(),
+  ).not.toBe(oid);
+}
+
+/** Le chemin de l'objet libre `oid` du clone, qui doit exister (sinon, erreur de montage). */
+function exigerObjetLibre(depot: string, oid: string) {
+  const chemin = join(depot, '.git', 'objects', oid.slice(0, 2), oid.slice(2));
+  expect(existsSync(chemin), `objet libre ${oid} attendu dans le clone`).toBe(true);
+}
+
+function verdictRouge(montage: Montage, juge_le = '2026-12-18T10:30:00.000Z') {
+  const rouge = {
+    ...verdictValide({ depot: id, tete: montage.tete, main, empreinte, conclusion: 'failure' }),
+    juge_le,
+  };
+  expect(validerVerdictDepot(rouge)).toEqual(rouge);
+  return rouge;
+}
+
+/** Un processus ssh-keygen dont la ligne de commande nomme `chemin` est en cours. */
+function sshKeygenLit(chemin: string) {
+  const lignes = existsSync('/proc/self/cmdline')
+    ? readdirSync('/proc')
+        .filter((entree) => /^\d+$/.test(entree))
+        .map((pid) => {
+          try {
+            return readFileSync(join('/proc', pid, 'cmdline'), 'utf8').replaceAll('\0', ' ');
+          } catch {
+            return '';
+          }
+        })
+    : execFileSync('ps', ['-A', '-o', 'args='], { encoding: 'utf8' }).split('\n');
+  return lignes.some((ligne) => ligne.includes('ssh-keygen') && ligne.includes(chemin));
+}
+
+/**
+ * D77.6-ay : la fenêtre entre `verify-commit` et la relecture du commit, sans toucher au git
+ * fixe. Le fichier de signataires devient une FIFO servie par le test, avec le contenu du vrai
+ * fichier. Quand son lecteur est le ssh-keygen lancé par verify-commit, git a déjà lu l'objet
+ * (et vérifié son empreinte) : `pendant` est appelé une fois, avant de servir le contenu.
+ */
+async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
+  const chemin = join(montage.dossier, 'cles', 'allowed_signers_fifo');
+  execFileSync('mkfifo', [chemin]);
+  const contenu = readFileSync(montage.signataires);
+  let arret = false;
+  let fait = false;
+  const boucle = (async () => {
+    while (!arret) {
+      const fichier = await open(chemin, 'w');
+      try {
+        if (arret) break;
+        if (!fait && sshKeygenLit(chemin)) {
+          pendant();
+          fait = true;
+        }
+        await fichier.writeFile(contenu);
+      } catch {
+        // Lecteur parti : ouverture suivante.
+      } finally {
+        await fichier.close();
+      }
+    }
+  })();
+  return {
+    chemin,
+    reecrit: () => fait,
+    async arreter() {
+      arret = true;
+      // Débloque l'ouverture en écriture en attente d'un lecteur.
+      let fini = false;
+      void boucle.finally(() => (fini = true));
+      while (!fini) {
+        closeSync(openSync(chemin, constants.O_RDONLY | constants.O_NONBLOCK));
+        await new Promise((resoudre) => setTimeout(resoudre, 10));
+      }
+      await boucle;
+    },
+  };
+}
+
+describe.skipIf(!sshKeygenDisponible)('chaque objet lu est rattaché à son oid (D77.6-ay)', () => {
+  test('D77.6-ay blob du verdict réécrit après le fetch (failure → success) : illisible, jamais lu', async () => {
+    const montage = preparer();
+    const rouge = verdictRouge(montage);
+    const commit = publierVerdictSigne(montage.origin, rouge, montage.vps);
+    // Première lecture : le rouge signé est lu, et ses objets sont récupérés dans le clone.
+    await expect(montage.lire()).resolves.toEqual({
+      etat: 'lu',
+      commit,
+      verdict: resumeAttendu(rouge),
+    });
+    const blob = sh(montage.clone, 'rev-parse', `${commit}:verdict.json`);
+    exigerObjetLibre(montage.clone, blob);
+    const vert = { ...montage.verdict, juge_le: rouge.juge_le };
+    reecrireObjetLibre(montage.clone, blob, 'blob', JSON.stringify(vert));
+
+    const lecture = await montage.lire();
+
+    expect(lecture.etat).not.toBe('lu');
+    attendreIllisible(montage, lecture, RAISON_ALTERE);
+  });
+
+  test('D77.6-ay arbre du verdict réécrit vers un blob vert : illisible, jamais lu', async () => {
+    const montage = preparer();
+    const rouge = verdictRouge(montage);
+    const commit = publierVerdictSigne(montage.origin, rouge, montage.vps);
+    await expect(montage.lire()).resolves.toMatchObject({ etat: 'lu', commit });
+    const arbre = sh(montage.clone, 'rev-parse', `${commit}^{tree}`);
+    exigerObjetLibre(montage.clone, arbre);
+    const vert = { ...montage.verdict, juge_le: rouge.juge_le };
+    const blobVert = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: montage.clone,
+      input: JSON.stringify(vert),
+    })
+      .toString()
+      .trim();
+    reecrireObjetLibre(
+      montage.clone,
+      arbre,
+      'tree',
+      Buffer.concat([Buffer.from('100644 verdict.json\0'), Buffer.from(blobVert, 'hex')]),
+    );
+
+    const lecture = await montage.lire();
+
+    expect(lecture.etat).not.toBe('lu');
+    attendreIllisible(montage, lecture, RAISON_ALTERE);
+  });
+
+  test('D77.6-ay blob du verdict planté avant le fetch par SHA (success sous l’oid du failure) : illisible', async () => {
+    const montage = preparer();
+    const rouge = verdictRouge(montage);
+    const commit = publierVerdictSigne(montage.origin, rouge, montage.vps);
+    const blob = sh(montage.origin, 'rev-parse', `${commit}:verdict.json`);
+    // Rien n'est encore dans le clone : le blob vert est planté sous l'oid du blob rouge.
+    expect(spawnSync('git', ['cat-file', '-e', blob], { cwd: montage.clone }).status).not.toBe(0);
+    const vert = { ...montage.verdict, juge_le: rouge.juge_le };
+    reecrireObjetLibre(montage.clone, blob, 'blob', JSON.stringify(vert));
+
+    const lecture = await montage.lire();
+
+    expect(lecture.etat).not.toBe('lu');
+    attendreIllisible(montage, lecture, RAISON_ALTERE);
+    // Le fetch par SHA n'a pas remplacé l'objet planté.
+    expect(octetsObjet(montage.clone, 'blob', blob).toString()).toBe(JSON.stringify(vert));
+  });
+
+  test('D77.6-ay commit réécrit entre verify-commit et sa relecture (contenu d’un ancien vert signé) : illisible, jamais lu', async () => {
+    const montage = preparer();
+    const vert = { ...montage.verdict, juge_le: '2026-12-18T10:05:00.000Z' };
+    const commitVert = rapatrier(montage, publierVerdictSigne(montage.origin, vert, montage.vps));
+    const rouge = verdictRouge(montage);
+    const commitRouge = rapatrier(montage, publierVerdictSigne(montage.origin, rouge, montage.vps));
+    exigerObjetLibre(montage.clone, commitRouge);
+    const ancien = octetsObjet(montage.clone, 'commit', commitVert);
+    const fenetre = await servirSignatairesEnFifo(montage, () =>
+      reecrireObjetLibre(montage.clone, commitRouge, 'commit', ancien),
+    );
+
+    const lecture = await montage.lire({ signataires: fenetre.chemin });
+    await fenetre.arreter();
+
+    // Montage : l'objet a bien été réécrit pendant la vérification de signature.
+    expect(fenetre.reecrit(), 'montage : réécriture pendant verify-commit').toBe(true);
+    expect(lecture).not.toMatchObject({ etat: 'lu' });
+    attendreIllisible(montage, lecture, RAISON_ALTERE);
+    // Témoin : réécrit avant elle, le commit est refusé par verify-commit lui-même ; la prise
+    // est donc bien la fenêtre entre la vérification et la relecture.
+    expect(verificationNaive(montage.clone, commitRouge, montage.signataires)).not.toBe(0);
+  });
+});
+
+describe.skipIf(!sshKeygenDisponible)('un verdict daté dans le futur (D77.6-ba)', () => {
+  test('D77.6-ba juge_le au-delà de maintenant + 10 minutes : illisible, jamais mémorisé', async () => {
+    const montage = preparer();
+    const dans = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+    const memoriser = vi.fn<(jugeLe: string) => void>();
+    const options = { id, signataires: montage.signataires };
+
+    // Dans la marge : lu, et mémorisé.
+    const proche = { ...montage.verdict, juge_le: dans(9) };
+    expect(validerVerdictDepot(proche)).toEqual(proche);
+    publierVerdictSigne(montage.origin, proche, montage.vps);
+    await expect(
+      lireVerdictVps(montage.clone, montage.tete, options, memoriser),
+    ).resolves.toMatchObject({ etat: 'lu', verdict: { juge_le: proche.juge_le } });
+    expect(memoriser).toHaveBeenCalledTimes(1);
+    expect(memoriser).toHaveBeenLastCalledWith(proche.juge_le);
+
+    // Au-delà : refusé avant la mémorisation.
+    memoriser.mockClear();
+    const futur = { ...montage.verdict, juge_le: dans(60) };
+    expect(validerVerdictDepot(futur)).toEqual(futur);
+    publierVerdictSigne(montage.origin, futur, montage.vps);
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, options, memoriser);
+
+    attendreIllisible(montage, lecture, RAISON_FUTUR);
+    expect(memoriser).not.toHaveBeenCalled();
+  });
+});
+
+describe.skipIf(!sshKeygenDisponible)('la clé épinglée au démarrage (D77.6-bd)', () => {
+  test('D77.6-bd fichier de signataires changé pour une autre clé depuis le démarrage : illisible', async () => {
+    const montage = preparer();
+    // L'empreinte figée au chargement de la configuration, passée avec le chemin du fichier.
+    const options = {
+      id,
+      signataires: montage.signataires,
+      empreinteCle: montage.vps.empreinte,
+    };
+    const commit = publierVerdictSigne(montage.origin, montage.verdict, montage.vps);
+    await expect(lireVerdictVps(montage.clone, montage.tete, options)).resolves.toEqual({
+      etat: 'lu',
+      commit,
+      verdict: resumeAttendu(montage.verdict),
+    });
+
+    // Rotation sans redémarrage : le fichier désigne l'autre clé, qui signe un verdict plus récent.
+    ecrireSignataires(montage.signataires, montage.autre);
+    const suivant = { ...montage.verdict, juge_le: '2026-12-18T10:30:00.000Z' };
+    const commitAutre = publierVerdictSigne(montage.origin, suivant, montage.autre);
+    // Témoin : la nouvelle clé du fichier vérifie bien le nouveau commit.
+    expect(
+      verificationNaive(montage.origin, commitAutre, montage.signataires),
+      'montage : la clé du fichier doit vérifier le commit',
+    ).toBe(0);
+
+    attendreIllisible(
+      montage,
+      await lireVerdictVps(montage.clone, montage.tete, options),
+      RAISON_CLE_CHANGEE,
+    );
+  });
+});
+
+describe.skipIf(!sshKeygenDisponible)('gpg.openpgp.program du clone (D77.6-be)', () => {
+  test('D77.6-be un faux programme openpgp qui imprime la bonne ligne Good et la bonne empreinte : illisible', async () => {
+    const montage = preparer();
+    const programme = scriptFaux(
+      join(montage.dossier, 'faux-openpgp'),
+      [
+        'cat > /dev/null',
+        'echo "[GNUPG:] NEWSIG"',
+        'echo "[GNUPG:] GOODSIG 0123456789ABCDEF aid-ci"',
+        'echo "[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-12-22 1766400000 0 4 0 22 10 00 0123456789ABCDEF0123456789ABCDEF01234567"',
+        'echo "[GNUPG:] TRUST_ULTIMATE 0 pgp"',
+        `echo 'Good "git" signature for aid-ci with ED25519 key ${montage.vps.empreinte}' >&2`,
+        'exit 0',
+      ].join('\n'),
+    );
+    const commit = publierVerdictSigne(montage.origin, montage.verdict, montage.vps, {
+      signature: signatureFauxPgp,
+    });
+    rapatrier(montage, commit);
+    sh(montage.clone, 'config', 'gpg.openpgp.program', programme);
+    // Témoin : sans la parade, git suit la config locale et accepte le commit.
+    expect(verificationNaive(montage.clone, commit, montage.signataires)).toBe(0);
+    const sortie = spawnSync(
+      'git',
+      [
+        '-c',
+        'gpg.format=ssh',
+        '-c',
+        `gpg.ssh.allowedSignersFile=${montage.signataires}`,
+        'verify-commit',
+        commit,
+      ],
+      { cwd: montage.clone, encoding: 'utf8' },
+    );
+    expect(`${sortie.stdout}${sortie.stderr}`).toContain(montage.vps.empreinte);
+
+    attendreIllisible(montage, await montage.lire());
   });
 });

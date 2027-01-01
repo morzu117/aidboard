@@ -170,3 +170,42 @@ describe('github.depots : le mode CI par dépôt (D77.6-e)', () => {
     expect(() => parseConfig('github:\n  depot: {}\n')).toThrow('github.depot');
   });
 });
+
+// Relecture du lab sur la #254 (tri-lab-254.md, D77.6-bc) : l'id désigne le dépôt inscrit au VPS
+// (la clé `<id>/<tête>` du maximum des verdicts lus) ; deux dépôts ne peuvent pas le partager.
+describe('github.depots : un id par dépôt (D77.6-bc)', () => {
+  test.each([
+    [
+      'deux dépôts en vps',
+      'exemple/a: { ci: vps, id: mon-depot }',
+      'exemple/b: { ci: vps, id: mon-depot }',
+    ],
+    [
+      'un en vps, un en gh',
+      'exemple/a: { ci: vps, id: mon-depot }',
+      'exemple/b: { ci: gh, id: mon-depot }',
+    ],
+  ])('D77.6-bc refuse le même id pour %s : ConfigError, une ligne', (_cas, un, autre) => {
+    // Témoin : les mêmes entrées avec des id distincts passent.
+    expect(
+      Object.keys(
+        depotsDe(
+          parseConfig(
+            `${GITHUB}  depots:\n    ${un}\n    ${autre.replace('mon-depot', 'autre')}\n`,
+          ),
+        ),
+      ),
+    ).toEqual(['exemple/a', 'exemple/b']);
+    const texte = `${GITHUB}  depots:\n    ${un}\n    ${autre}\n`;
+    let erreur: unknown;
+    try {
+      parseConfig(texte);
+    } catch (e) {
+      erreur = e;
+    }
+    expect(erreur).toBeInstanceOf(ConfigError);
+    const message = (erreur as Error).message;
+    expect(message).toMatch(/github\.depots/);
+    expect(message).not.toContain('\n');
+  });
+});

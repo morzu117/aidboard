@@ -255,3 +255,32 @@ describe.skipIf(!sshKeygenDisponible)('github.signataires (D77.6-q)', () => {
     ).toThrow(/github\.signataires/);
   });
 });
+
+// Relecture du lab sur la #254 (tri-lab-254.md, D77.6-bd). Choix du testeur : l'empreinte de la
+// clé est lue une fois au chargement et gardée dans `config.github.empreinteCle` (`SHA256:…`,
+// celle de `ssh-keygen -l`) ; le fichier changé ensuite ne la change pas.
+describe.skipIf(!sshKeygenDisponible)('github.signataires : l’empreinte figée (D77.6-bd)', () => {
+  test('D77.6-bd l’empreinte de la clé est lue au chargement et figée', () => {
+    const ici = dossier();
+    const vps = creerCle(ici, 'vps');
+    const autre = creerCle(ici, 'autre');
+    const signataires = ecrireSignataires(join(ici, 'allowed_signers'), vps);
+    const config = parseConfig(yaml('exemple/depot: { ci: vps, id: mon-depot }', signataires));
+    const github = config.github as Record<string, unknown>;
+    expect(github.signataires).toBe(signataires);
+    expect(github.empreinteCle).toBe(vps.empreinte);
+
+    ecrireSignataires(signataires, autre);
+    expect(github.empreinteCle).toBe(vps.empreinte);
+  });
+
+  test('D77.6-bd se lit aussi depuis ~/.aid/config.yaml', () => {
+    const paths = resolvePaths(dossier());
+    ensureHome(paths);
+    const ici = dossier();
+    const vps = creerCle(ici, 'vps');
+    const signataires = ecrireSignataires(join(ici, 'allowed_signers'), vps);
+    writeFileSync(paths.config, yaml('exemple/depot: { ci: vps, id: mon-depot }', signataires));
+    expect((loadConfig(paths).github as Record<string, unknown>).empreinteCle).toBe(vps.empreinte);
+  });
+});
