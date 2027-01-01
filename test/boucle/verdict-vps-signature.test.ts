@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
 import {
@@ -639,51 +639,91 @@ function verdictRouge(montage: Montage, juge_le = '2026-12-18T10:30:00.000Z') {
   return rouge;
 }
 
-/** Un processus ssh-keygen dont la ligne de commande nomme `chemin` est en cours. */
-function sshKeygenLit(chemin: string) {
-  const lignes = existsSync('/proc/self/cmdline')
+/**
+ * Les pid des processus ssh-keygen (le programme lui-même, pas le git qui le nomme dans ses
+ * options) dont la ligne de commande nomme `chemin`.
+ */
+function sshKeygenEnCours(chemin: string): string[] {
+  const processus: Array<{ pid: string; args: string[] }> = existsSync('/proc/self/cmdline')
     ? readdirSync('/proc')
         .filter((entree) => /^\d+$/.test(entree))
         .map((pid) => {
           try {
-            return readFileSync(join('/proc', pid, 'cmdline'), 'utf8').replaceAll('\0', ' ');
+            return { pid, args: readFileSync(join('/proc', pid, 'cmdline'), 'utf8').split('\0') };
           } catch {
-            return '';
+            return { pid, args: [] };
           }
         })
-    : execFileSync('ps', ['-A', '-o', 'args='], { encoding: 'utf8' }).split('\n');
-  return lignes.some((ligne) => ligne.includes('ssh-keygen') && ligne.includes(chemin));
+    : execFileSync('ps', ['-A', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
+        .split('\n')
+        .map((ligne) => /^\s*(\d+)\s+(.*)$/.exec(ligne))
+        .filter((trouve) => trouve !== null)
+        .map(([, pid, args]) => ({ pid: pid!, args: args!.split(' ') }));
+  return processus
+    .filter(({ args }) => basename(args[0] ?? '') === 'ssh-keygen' && args.includes(chemin))
+    .map(({ pid }) => pid);
 }
 
 /**
  * D77.6-ay : la fenêtre entre `verify-commit` et la relecture du commit, sans toucher au git
  * fixe. Le fichier de signataires devient une FIFO servie par le test, avec le contenu du vrai
- * fichier. Quand son lecteur est le ssh-keygen lancé par verify-commit, git a déjà lu l'objet
- * (et vérifié son empreinte) : `pendant` est appelé une fois, avant de servir le contenu.
+ * fichier, une fois par lecteur, dans l'ordre de la lecture :
+ * 1. le daemon lit le fichier pour l'empreinte (D77.6-bd), seul lecteur avant git ;
+ * 2. chaque ssh-keygen lancé par verify-commit (find-principals, puis verify) le lit à son tour.
+ * Chaque lecteur est servi une seule fois, et la FIFO n'est rouverte qu'à l'apparition du
+ * ssh-keygen suivant : le lecteur précédent a alors fermé la FIFO (le daemon lance git après sa
+ * lecture, git attend la fin de chaque ssh-keygen avant le suivant), et ne peut pas recevoir le
+ * contenu une seconde fois. Rouvrir aussitôt, comme une boucle d'ouvertures, peut servir le
+ * lecteur qui n'a pas encore vu la fin de fichier : le daemon lit alors deux entrées, rend
+ * RAISON_SIGNATAIRES, et git ne tourne jamais (gate node 24).
+ * Le contenu servi se termine sans saut de ligne : ssh-keygen, qui s'arrête à la première entrée
+ * reconnue, doit attendre la fin de fichier pour lire la dernière ligne, donc la fermeture de la
+ * FIFO par le test. Il ne peut pas sortir, ni git lancer le ssh-keygen suivant, tant que
+ * l'écriture est ouverte : sinon, le suivant l'ouvre encore ouverte, et lit un fichier vide.
+ * Quand le premier ssh-keygen existe, git a déjà lu l'objet (et vérifié son empreinte) :
+ * `pendant` est appelé une fois, avant de le servir. Son exception est levée par `arreter`.
  */
 async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
   const chemin = join(montage.dossier, 'cles', 'allowed_signers_fifo');
   execFileSync('mkfifo', [chemin]);
-  const contenu = readFileSync(montage.signataires);
+  const contenu = Buffer.from(readFileSync(montage.signataires, 'utf8').trimEnd());
   let arret = false;
   let fait = false;
+  let echec: { erreur: unknown } | undefined;
+  // Une ouverture en écriture, bloquante jusqu'au lecteur, puis le contenu et la fin de fichier.
+  const servir = async () => {
+    const fichier = await open(chemin, 'w');
+    try {
+      if (!arret) await fichier.writeFile(contenu);
+    } finally {
+      await fichier.close();
+    }
+  };
   const boucle = (async () => {
+    await servir();
+    const servis = new Set<string>();
     while (!arret) {
-      const fichier = await open(chemin, 'w');
-      try {
-        if (arret) break;
-        if (!fait && sshKeygenLit(chemin)) {
+      const lecteur = sshKeygenEnCours(chemin).find((pid) => !servis.has(pid));
+      if (lecteur === undefined) {
+        // Attente de l'apparition du ssh-keygen suivant (condition, pas une durée).
+        await new Promise((resoudre) => setTimeout(resoudre, 1));
+        continue;
+      }
+      servis.add(lecteur);
+      if (!fait && !echec) {
+        try {
           pendant();
           fait = true;
+        } catch (erreur) {
+          // Levée par `arreter` ; ssh-keygen est servi quand même, pour que git se termine.
+          echec = { erreur };
         }
-        await fichier.writeFile(contenu);
-      } catch {
-        // Lecteur parti : ouverture suivante.
-      } finally {
-        await fichier.close();
       }
+      await servir();
     }
   })();
+  // Rejet éventuel relevé par `arreter`, jamais laissé sans gestionnaire.
+  boucle.catch(() => {});
   return {
     chemin,
     reecrit: () => fait,
@@ -691,12 +731,16 @@ async function servirSignatairesEnFifo(montage: Montage, pendant: () => void) {
       arret = true;
       // Débloque l'ouverture en écriture en attente d'un lecteur.
       let fini = false;
-      void boucle.finally(() => (fini = true));
+      void boucle.then(
+        () => (fini = true),
+        () => (fini = true),
+      );
       while (!fini) {
         closeSync(openSync(chemin, constants.O_RDONLY | constants.O_NONBLOCK));
         await new Promise((resoudre) => setTimeout(resoudre, 10));
       }
       await boucle;
+      if (echec) throw echec.erreur;
     },
   };
 }
