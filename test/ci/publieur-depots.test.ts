@@ -876,8 +876,10 @@ describe('publieur des verdicts de dépôts inscrits', { timeout: delaiTest }, (
     await writeFile(cheminTrace, JSON.stringify({ ...trace, publie: false }), { mode: 0o600 });
 
     requetes.length = 0;
-    // une configuration neuve : rien en mémoire, comme après un redémarrage du service
-    expect(await api.publierDepots({ ...config })).toBe(1);
+    // un module neuf : rien en mémoire, comme après un redémarrage du service
+    vi.resetModules();
+    const neuf: PublieurDepots = await import(publieurModule);
+    expect(await neuf.publierDepots(config)).toBe(1);
     expect(JSON.parse(await readFile(cheminTrace, 'utf8'))).toEqual({ ...trace, publie: true });
   });
 

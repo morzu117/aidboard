@@ -104,7 +104,9 @@ export async function lireConfiguration() {
     !entree ||
     typeof entree !== 'object' ||
     Array.isArray(entree) ||
-    Object.keys(entree).some((champ) => champ !== 'essai' && !champs.includes(champ)) ||
+    Object.keys(entree).some(
+      (champ) => !['essai', 'signature'].includes(champ) && !champs.includes(champ),
+    ) ||
     !champs.filter((champ) => champ !== 'depots').every((champ) => Object.hasOwn(entree, champ))
   ) {
     throw new Error();
@@ -119,9 +121,21 @@ export async function lireConfiguration() {
     travail,
     resultats,
     essai,
+    signature,
     depots: brutDepots,
   } = entree as Record<string, unknown>;
   if (essai !== undefined && typeof essai !== 'boolean') throw new Error();
+  // D77.5-ae : la clé qui signe les verdicts, distincte de la clé de l'App.
+  const cheminSignature = signature === undefined ? undefined : cheminAbsolu(signature);
+  if (cheminSignature !== undefined && cheminSignature === cle) throw new Error();
+  // D77.5-ao : la règle de deploie.sh, pour qu'un chemin accepté ici ne fasse pas échouer le
+  // redéploiement.
+  if (
+    cheminSignature !== undefined &&
+    (!/^\/[A-Za-z0-9_./-]+$/.test(cheminSignature) || cheminSignature.includes('..'))
+  ) {
+    throw new Error();
+  }
   const urlDepot = adresse(depot);
   const nomDepot = nomDepotDe(urlDepot);
 
@@ -135,6 +149,7 @@ export async function lireConfiguration() {
     travail: cheminAbsolu(travail),
     resultats: cheminAbsolu(resultats),
     essai,
+    signature: cheminSignature,
     depots: depots(brutDepots, nomDepot),
   };
 }

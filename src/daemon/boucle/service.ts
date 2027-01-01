@@ -4,15 +4,18 @@ import type { Porte } from '../confirmations/porte.js';
 import { conditionsMerge, type FaitsMerge } from './conditions-merge.js';
 import { couvrirDiff } from './perimetre.js';
 import {
+  ascendanceConfirmee,
   construirePreuve,
   depotPr,
   lireProtection,
+  lireReglesBase,
   lireSourcesMerge,
   gh,
   lirePrMerge,
   lireRefDistante,
   ouvrirPr,
   pousserTete,
+  raisonFixe,
   shaValide,
 } from './mergeur.js';
 import { lireMesuresSujet } from './mesures-sujet.js';
@@ -82,6 +85,7 @@ import {
   contexteConfigGitGlobale,
   lireManifesteBase,
   environnementGate,
+  ENV_ASCENDANCE,
   gitBoucle,
   gitLivraison,
   lireBaseDistante,
@@ -99,7 +103,19 @@ import {
   type ChronologieBoucle,
   type MesuresEtape,
 } from './mesures.js';
-import { depotGitHubLocal, empreinteDeclarationMain, lireVerdictVps } from './verdict-vps.js';
+import {
+  controlerRejeu,
+  depotGitHubLocal,
+  empreinteDeclarationMain,
+  lireVerdictVps,
+  memoriserVerdictLu,
+} from './verdict-vps.js';
+
+// 77.6.3a : textes fixes de la garde du merge en mode vps.
+const ALERTE_HORS_AID = 'Commit de main non mergé par AID.';
+const ALERTE_COMMITS_ILLISIBLES = 'Commits de main illisibles.';
+const MERGE_HORS_BASE = 'merge-hors-base : cet arbre n’a jamais été testé.';
+const HISTOIRE_ALTEREE = 'Histoire du clone altérée : grafts ou clone superficiel.';
 
 type DependancesConducteur = Parameters<typeof executer>[2];
 type Agents = Pick<DependancesConducteur, 'ecrire' | 'arreter'> & {
@@ -153,6 +169,13 @@ interface EtatService extends EtatBoucle {
   chronologie?: ChronologieBoucle;
   ecart?: 'base_ecart';
   shaMerge?: string;
+  /**
+   * 77.6.3a (D77.6-ad, D77.6-al) : la tête et la tentative pour lesquelles AID a lancé
+   * `gh pr merge`, marquées avant l'appel.
+   */
+  mergeLance?: { tete: string; tentative: number };
+  /** 77.6.3a (D77.6-ad) : le commit d'une PR trouvée mergée sans la marque d'AID. */
+  mergeExterne?: string;
 }
 type Boucle = NonNullable<ReturnType<typeof depotBoucle.lire>> & { etat: EtatService };
 type EtatPreparation = {
@@ -2632,14 +2655,30 @@ export class ServiceBoucle {
       }
       const pr = sujet.pr_number;
       if (!pr) throw new Error('PR du sujet absente');
+      // D77.6-al : la marque d'AID pour la tentative courante.
+      const marqueCourante = () =>
+        boucle.etat.mergeLance?.tete === tete &&
+        boucle.etat.mergeLance.tentative === etape.tentative;
       const fermer = async () => {
-        const vue = JSON.parse(
-          await gh(depot, 'pr', 'view', String(pr), '--json', 'state,mergeCommit'),
-        ) as { state: string; mergeCommit?: { oid?: string } };
-        const sha = vue.mergeCommit?.oid;
+        const vps = etape.modeCi?.ci === 'vps';
+        const lecture = gh(depot, 'pr', 'view', String(pr), '--json', 'state,mergeCommit').then(
+          (sortie) => JSON.parse(sortie) as { state: string; mergeCommit?: { oid?: string } },
+        );
+        // D77.6-ak : en mode vps, quatre issues. MERGED avec un SHA valide ; OPEN ou CLOSED, qui
+        // effacent la marque (D77.6-al) ; sinon (échec, JSON incomplet, état nul, MERGED sans SHA
+        // valide), l'issue est inconnue (`null`) et la marque est gardée.
+        const vue = vps ? await lecture.catch(() => null) : await lecture;
+        if (vps && (vue?.state === 'OPEN' || vue?.state === 'CLOSED')) {
+          delete boucle.etat.mergeLance;
+          return false;
+        }
+        if (vps && (vue?.state !== 'MERGED' || !shaValide(vue.mergeCommit?.oid))) return null;
+        const sha = vue!.mergeCommit?.oid;
         const preuve = etape.preuve;
-        if (vue.state !== 'MERGED' || !preuve || !('base' in preuve)) return false;
-        if (shaValide(sha)) boucle.etat.shaMerge = sha;
+        if (vue!.state !== 'MERGED' || !preuve || !('base' in preuve)) return false;
+        // D77.6-ad : en mode vps, seul un merge que la marque d'AID prouve est le sien.
+        if (shaValide(sha) && vps && !marqueCourante()) boucle.etat.mergeExterne = sha;
+        else if (shaValide(sha)) boucle.etat.shaMerge = sha;
         const verifierCommit =
           shaValide(sha) &&
           (await lire(async () => {
@@ -2657,9 +2696,23 @@ export class ServiceBoucle {
             );
           }));
         if (!verifierCommit) boucle.etat.ecart = 'base_ecart';
+        // D77.6-t (b), en mode vps seulement : squash sur le main relu, ou merge du main relu
+        // et de la tête. Sinon, l'arbre mergé n'a jamais été jugé.
+        const horsBase =
+          etape.modeCi?.ci === 'vps' &&
+          (await lire(async () => {
+            const entetes = (await this.git(sujet, 'cat-file', 'commit', sha!)).split('\n\n')[0]!;
+            return entetes
+              .split('\n')
+              .filter((ligne) => ligne.startsWith('parent '))
+              .map((ligne) => ligne.slice('parent '.length))
+              .join(' ');
+          })) !==
+            (reglages.strategieMerge === 'merge' ? [preuve.base, tete] : [preuve.base]).join(' ');
         if (this.deps.evenements) publier('topic.state', { state: 'merged' });
         else this.deps.db.prepare("UPDATE topics SET state = 'merged' WHERE id = ?").run(sujet.id);
         await this.appliquer(boucle, sujet, { type: 'merge_termine' });
+        if (horsBase) await this.escalader(boucle, 'merge_hors_base', [MERGE_HORS_BASE]);
         return true;
       };
       if (etape.sousEtat === 'merger' && etape.tentativeMerge) {
@@ -2679,7 +2732,12 @@ export class ServiceBoucle {
             (demande.etat === 'confirmee' && maintenant < demande.echeance + 120_000))
         )
           return;
-        if (await fermer()) return;
+        // D77.6-ab, D77.6-ak : merge lancé par AID et issue inconnue, le passage suivant reprend.
+        const fermee = await fermer().catch((erreur: unknown) => {
+          if (etape.modeCi?.ci === 'vps' && marqueCourante()) return null;
+          throw erreur;
+        });
+        if (fermee || (fermee === null && marqueCourante())) return;
         throw new Error(etape.erreurMerge ?? 'Fusion non confirmée ou refusée');
       }
       if (etape.echeance != null && maintenant < etape.echeance && etape.sousEtat === 'attente')
@@ -2693,10 +2751,18 @@ export class ServiceBoucle {
       this.sauver(boucle);
       // D77.6-g, D77.6-i : en mode vps, le verdict est relu à chaque relecture, jamais gardé.
       const modeCi = etape.modeCi;
-      const lectureVerdict =
-        modeCi?.ci === 'vps' ? lireVerdictVps(depot, tete, { id: modeCi.id }) : null;
+      const vps = modeCi?.ci === 'vps' ? modeCi : null;
+      // D77.6-aq : un verdict authentifié fait avancer le maximum partagé, même refusé ensuite.
+      const lectureVerdict = vps
+        ? lireVerdictVps(
+            depot,
+            tete,
+            { id: vps.id, signataires: vps.signataires, empreinteCle: vps.empreinteCle },
+            (jugeLe) => memoriserVerdictLu(this.deps.db, `${vps.id}/${tete}`, jugeLe),
+          )
+        : null;
       const [vue, distante, shaBase, locale, statut, diff, rapport, controles] = await Promise.all([
-        lire(() => lirePrMerge(depot, pr)),
+        lire(() => lirePrMerge(depot, pr, vps !== null)),
         lire(() => lireRefDistante(depot, `refs/heads/${branch}`)),
         lire(() => lireRefDistante(depot, `refs/heads/${base}`)),
         lire(() => this.git(sujet, 'rev-parse', 'HEAD')),
@@ -2733,11 +2799,94 @@ export class ServiceBoucle {
         })),
       ]);
       const repo = depotPr(vue);
-      const protection = repo ? await lire(() => lireProtection(depot, repo, base)) : null;
+      // 77.6.3a (D77.6-n) : en mode vps, ni protection classique ni sources des checks.
+      const protection = repo && !vps ? await lire(() => lireProtection(depot, repo, base)) : null;
       const sources =
         repo && protection && vue?.headRefOid === tete
           ? await lire(() => lireSourcesMerge(depot, repo, base, tete, protection.checksRequis))
           : null;
+      const garde = typeof vps?.garde === 'object' ? vps.garde : null;
+      // D77.6-aj : en mode vps, des grafts ou un clone superficiel, vus avant tout contrôle
+      // d'ascendance, rendent la protection illisible.
+      const histoireAlteree =
+        vps !== null &&
+        (await lire(async () => {
+          const dossiers = (
+            await gitBoucle(depot, [
+              'rev-parse',
+              '--path-format=absolute',
+              '--git-dir',
+              '--git-common-dir',
+            ])
+          )
+            .split('\n')
+            .filter(Boolean);
+          return (
+            dossiers.length === 2 &&
+            !dossiers.some((dossier) =>
+              ['info/grafts', 'shallow'].some((fichier) => existsSync(join(dossier, fichier))),
+            )
+          );
+        })) !== true;
+      // D77.6-o : le ruleset de transition, sauf en garde aid (D77.6-p).
+      const reglesBase =
+        vps && !garde && repo ? await lire(() => lireReglesBase(depot, repo, base)) : null;
+      // D77.6-u : les commits de main depuis le GO qu'aucune boucle d'AID n'a mergés.
+      const horsAid =
+        garde && shaValide(shaBase) && !histoireAlteree
+          ? await lire(async () => {
+              // D77.6-ac : le main lu par ls-remote, récupéré par SHA, sans ref locale.
+              await gitLivraison(depot, [
+                'fetch',
+                '--no-tags',
+                '--no-write-fetch-head',
+                '--no-recurse-submodules',
+                '--refmap=',
+                '--no-prune',
+                'origin',
+                shaBase,
+              ]);
+              // D77.6-ar : seuls comptent les merges d'AID du même dépôt (`repo` persisté dans la
+              // preuve d'une étape `merge`) et de la même base ; sans identité persistée, une
+              // boucle ne compte pas.
+              const nosMerges = new Set(
+                repo
+                  ? (
+                      this.deps.db
+                        .prepare(
+                          `
+                  SELECT json_extract(b.donnees, '$.shaMerge') AS sha
+                  FROM boucles b JOIN topics t ON t.id = b.sujet_id
+                  WHERE json_extract(b.donnees, '$.shaMerge') IS NOT NULL AND t.base = ?
+                    AND EXISTS (
+                      SELECT 1 FROM boucle_etapes e
+                      WHERE e.boucle_id = b.id AND e.type = 'merge'
+                        AND lower(json_extract(e.donnees, '$.preuve.repo')) = lower(?)
+                    )
+                `,
+                        )
+                        .all(base, repo) as { sha: string }[]
+                    ).map(({ sha }) => sha)
+                  : [],
+              );
+              const commits = await gitBoucle(
+                depot,
+                ['rev-list', '--first-parent', `${go}..${shaBase}`],
+                undefined,
+                undefined,
+                undefined,
+                ENV_ASCENDANCE,
+              );
+              return commits.split('\n').filter((commit) => commit && !nosMerges.has(commit));
+            })
+          : null;
+      // Commits illisibles : une alerte, non bloquante, sans rendre la protection illisible.
+      const alerteAid =
+        horsAid === null ? ALERTE_COMMITS_ILLISIBLES : horsAid.length ? ALERTE_HORS_AID : null;
+      if (horsAid?.length)
+        console.error(`${ALERTE_HORS_AID} ${repo ?? depot} : ${horsAid.join(', ')}`);
+      else if (garde && shaValide(shaBase) && !horsAid)
+        console.error(`${ALERTE_COMMITS_ILLISIBLES} ${repo ?? depot}`);
       const triage = etat.etapes.findLast(({ type }) => type === 'triage');
       const verdicts = etat.etapes.findLast(({ type }) => type === 'revue')?.verdictsMerge;
       const horsPerimetre =
@@ -2773,14 +2922,25 @@ export class ServiceBoucle {
           locale && distante && vue && statut !== null
             ? { locale, poussee: distante, pr: vue.headRefOid, propre: statut === '' }
             : null,
-        base: shaValide(shaBase)
-          ? {
-              sha: shaBase,
-              incluse: (await gitSujet(depot, ['merge-base', '--is-ancestor', shaBase, tete])).ok,
-            }
-          : null,
+        // D77.6-as : en mode vps, aucun contrôle d'ascendance sur un clone altéré.
+        // D77.6-az : en mode vps, GitHub confirme en plus ce que dit le git local.
+        base:
+          shaValide(shaBase) && !histoireAlteree
+            ? {
+                sha: shaBase,
+                incluse:
+                  (
+                    await gitSujet(
+                      depot,
+                      ['merge-base', '--is-ancestor', shaBase, tete],
+                      vps ? ENV_ASCENDANCE : undefined,
+                    )
+                  ).ok &&
+                  (!vps || (await ascendanceConfirmee(depot, repo, shaBase, tete))),
+              }
+            : null,
         ci:
-          vue && Array.isArray(vue.statusCheckRollup)
+          !vps && vue && Array.isArray(vue.statusCheckRollup)
             ? {
                 headRefOid: vue.headRefOid,
                 mergeable: vue.mergeable,
@@ -2800,7 +2960,7 @@ export class ServiceBoucle {
                 })),
               }
             : null,
-        sources,
+        sources: vps ? { source: 'vps' } : sources,
         arret: { demande: this.chercher(sujet.id)?.etat.phase !== 'merge_en_cours' },
         pr:
           vue && vue.number === pr && vue.state === 'OPEN' && vue.headRefName === branch
@@ -2811,16 +2971,45 @@ export class ServiceBoucle {
                 fork: vue.isCrossRepository,
               }
             : null,
-        protection: protection && { strict: protection.strict },
+        protection: garde
+          ? shaValide(shaBase)
+            ? {
+                garde: 'aid',
+                jusqu_au: garde.jusqu_au,
+                horsAid: horsAid ?? [],
+                ...(alerteAid && { alerte: alerteAid }),
+              }
+            : null
+          : vps
+            ? reglesBase
+            : protection && { strict: protection.strict },
         isolation: { active: Boolean(this.deps.isolationGate?.(sujet.id, 'boucle')) },
+        maintenant,
       };
-      if (lectureVerdict) {
-        const lecture = await lectureVerdict;
+      if (histoireAlteree)
+        faits.protection = { garde: garde ? 'aid' : 'ruleset', raison: HISTOIRE_ALTEREE };
+      if (vps && lectureVerdict) {
+        // D77.6-v : un verdict vérifié plus ancien que le dernier lu pour cette tête est un rejeu.
+        const { lecture, verdictsLus } = controlerRejeu(
+          this.deps.db,
+          await lectureVerdict,
+          `${vps.id}/${tete}`,
+          boucle.etat.verdictsLus,
+        );
+        if (verdictsLus) boucle.etat.verdictsLus = verdictsLus;
         faits.ci = {
           source: 'vps',
           lecture: lecture.etat,
           verdict: lecture.etat === 'lu' ? lecture.verdict : null,
+          // D77.6-bb : la preuve garde le commit de verdict et la clé qui l'a signé (égale à
+          // l'empreinte figée, D77.6-bd).
+          ...(lecture.etat === 'lu' && {
+            commit: lecture.commit,
+            // D77.6-bh : lu, l'empreinte figée est présente et non vide.
+            empreinteCle: vps.empreinteCle,
+          }),
           empreinteMain: shaValide(shaBase) ? await empreinteDeclarationMain(depot, shaBase) : null,
+          ...(lecture.etat === 'illisible' && { raison: lecture.raison }),
         };
       }
       const conditions = conditionsMerge(faits, reglages.checksAttendus);
@@ -2879,18 +3068,61 @@ export class ServiceBoucle {
       etape.tentativeMerge = true;
       this.sauver(boucle);
       nomErreur = 'github';
-      const demande = await this.deps.porte.demander('merge', {
-        topicId: sujet.id,
-        acteur: { type: 'daemon', boucleId: boucle.id, tete },
-      });
-      if (!('confirmation' in demande) && !(await fermer())) {
+      // D77.6-w, D77.6-ad : executerMergeDaemon persiste verdictsLus et sa marque ; la boucle en
+      // mémoire les reprend avant toute sauvegarde.
+      // D77.6-aw : en mode vps, elle reprend aussi l'erreur écrite sur l'étape `merge` de la même
+      // tentative (D77.6-at), que `enregistrerEtapes` effacerait sinon.
+      const reprendre = () => {
+        const relue = depotBoucle.lire(this.deps.db, boucle.id)?.etat as EtatService | undefined;
+        if (relue?.verdictsLus) boucle.etat.verdictsLus = relue.verdictsLus;
+        if (relue?.mergeLance) boucle.etat.mergeLance = relue.mergeLance;
+        if (etape.modeCi?.ci === 'vps') {
+          const erreurMerge = relue?.etapes.find(
+            ({ type, tentative }) => type === 'merge' && tentative === etape.tentative,
+          )?.erreurMerge;
+          if (erreurMerge !== undefined) etape.erreurMerge = erreurMerge;
+        }
+      };
+      let demande;
+      try {
+        demande = await this.deps.porte.demander('merge', {
+          topicId: sujet.id,
+          acteur: { type: 'daemon', boucleId: boucle.id, tete },
+        });
+      } catch (erreur) {
+        reprendre();
+        // D77.6-ab : `gh pr merge` lancé puis en erreur ; AID relit la PR avant de conclure.
+        if (etape.modeCi?.ci !== 'vps' || !marqueCourante()) throw erreur;
+        const fermee = await fermer().catch(() => null);
+        if (fermee === null) {
+          // Issue inconnue : la boucle reste en merge_en_cours, le passage suivant réconcilie.
+          this.sauver(boucle);
+          return;
+        }
+        if (fermee) return;
+        throw erreur;
+      }
+      reprendre();
+      // D77.6-ak : merge réussi mais issue inconnue (mode vps), le passage suivant réconcilie.
+      const fermee = 'confirmation' in demande || (await fermer());
+      if (fermee === null) {
+        this.sauver(boucle);
+        return;
+      }
+      if (!fermee) {
         throw new Error('Commit produit par le merge illisible');
       }
     } catch (erreur) {
       if (erreur instanceof ErreurPassage) throw erreur;
       if (erreur instanceof AidHttpError && erreur.extra.condition === 'sources')
         nomErreur = 'sources';
-      const message = erreur instanceof Error ? erreur.message : 'Merge impossible';
+      // D77.6-am : en mode vps, aucune sortie de gh ni de git n'est persistée.
+      const message =
+        boucle.etat.etapes.at(-1)?.modeCi?.ci === 'vps'
+          ? raisonFixe(erreur)
+          : erreur instanceof Error
+            ? erreur.message
+            : 'Merge impossible';
       const preuve = boucle.etat.etapes.at(-1)?.preuve;
       if (preuve && 'base' in preuve) {
         const distante = await lire(() => lireRefDistante(depot, `refs/heads/${base}`));

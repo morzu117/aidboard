@@ -874,3 +874,19 @@ it('vérifie le superviseur activé avant la migration et actif après installer
   expect(actif).toBeGreaterThan(six.indexOf('installer.sh'));
   expect(six.slice(actif)).toMatch(/ne pas passer à l'étape 7/);
 });
+
+// 77.6.3a, relecture du lab sur la #254 (tri-lab-254.md, D77.6-bf, lab 6 et 7) : dans la partie
+// « Côté AID », L1 nomme le gh du PATH ou d'AID_GH_BIN, et la rotation de la clé de signature est
+// décrite : verdicts illisibles pendant le changement, puis redémarrage du daemon.
+it('D77.6-bf documente AID_GH_BIN et la rotation de la clé de signature côté AID', async () => {
+  const section = await sectionDuGuide(/Côté AID : le mode `vps` sans Actions/);
+  expect(section).toContain('AID_GH_BIN');
+  const debut = section.search(/rotation/i);
+  expect(debut, 'Rotation de la clé attendue dans la partie « Côté AID »').toBeGreaterThanOrEqual(
+    0,
+  );
+  const rotation = section.slice(debut, debut + 800);
+  expect(rotation).toMatch(/illisible/);
+  expect(rotation).toMatch(/redémarr/i);
+  verifierNeutralite(section);
+});

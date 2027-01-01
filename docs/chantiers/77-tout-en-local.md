@@ -132,6 +132,8 @@ Ouvrir, merger (avec `sha` et le contrôle du `main` courant) et fermer, sur dem
 
 Le client git du VPS dans AID, les conditions de merge, `aid doctor`, et le réglage par dépôt.
 
+Suite au 77.6.4, reportée du 77.6.3a (limites L1 et L2 de `docs/ci-locale.md`) : faire passer par le git fixe toute lecture de la base en mode `vps` (SHA de `main`, contrôles d'ascendance, parents après le merge), et rendre la reprise PDA consciente d'une exécution de `gh pr merge` encore en vol.
+
 ### 77.7 La migration
 
 Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test, des check runs et de la permission `checks`.
@@ -164,6 +166,7 @@ Dépôt par dépôt, selon DM156, puis `aidboard`. Retrait des workflows de test
 - **Ne jamais merger une tête qui n'est pas exactement celle qui a été jugée**, ni une tête qui ne contient pas le `main` courant.
 - **Ne jamais donner la clé de l'App à un agent**, ni la mettre dans un dépôt, sur le Mac ou dans le mesh.
 - **Ne jamais retirer les workflows de test d'un dépôt avant que son ruleset n'exige l'App.** Sinon, son `main` resterait un temps sans filet.
+  - **Exception écrite, décision de Julien du 22 décembre 2026 (77.6.3a).** Pendant la transition, un dépôt en mode `vps` peut retirer ses workflows de test dès que son ruleset de transition est posé (`deletion`, `non_fast_forward` et `pull_request` sur `main`) et que les verdicts signés sont vérifiés par AID. L'exception prend fin au premier des deux termes : le merge du 77.5.4, ou le vendredi 8 janvier 2027.
 - **Ne jamais exposer `aid-ci-statut` sur le réseau.** Tout passe par git (DM150).
 - **Ne jamais mettre un secret dans un job.**
 

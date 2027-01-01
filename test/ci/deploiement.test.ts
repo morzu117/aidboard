@@ -1318,6 +1318,110 @@ exec ${vraiPython.stdout.trim()} "$@"`,
     expect(instantane()).toEqual(avant);
     expect(lire('trace-setpriv').split('\n').filter(Boolean)).toHaveLength(1);
   });
+
+  // 77.5.2 (D77.5-ae, N5) : la clé de signature des verdicts, champ `signature` de la
+  // configuration, masquée comme la clé de l'App. Choix du testeur : la ligne
+  // `InaccessiblePaths=-<signature>` figure une seule fois dans le drop-in hôte du job (et donc
+  // dans celui de la pause, qui en reprend les lignes), sa position est libre ; la construction
+  // la masque comme `cle` ; la sonde reçoit son chemin en argument, après celui de `cle`, pour
+  // vérifier qu'aid-ci ne peut pas la lire.
+  const signature = '/etc/aid-ci/verdict_ed25519';
+  const masqueSignature = `InaccessiblePaths=-${signature}`;
+  const configAvecSignature = JSON.stringify({
+    depot: 'https://example.com/ci/depot.git',
+    cle: '/etc/aid-ci/cle.pem',
+    signature,
+  });
+  const sansMasque = (texte: string) =>
+    texte
+      .split('\n')
+      .filter((ligne) => ligne !== masqueSignature)
+      .join('\n');
+
+  it('masque la clé de signature dans les unités de job, la pause, la construction et la sonde (D77.5-ae, N5)', () => {
+    ecrire('etc/aid-ci/config.json', configAvecSignature);
+
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    const job = lire(`${dropIns}/60-hote.conf`);
+    expect(job.split('\n').filter((ligne) => ligne === masqueSignature)).toHaveLength(1);
+    expect(sansMasque(job)).toBe(hoteJob);
+    const pause = lire(`${dropInsPause}/60-hote.conf`);
+    expect(pause.split('\n').filter((ligne) => ligne === masqueSignature)).toHaveLength(1);
+    expect(sansMasque(pause)).toBe(hotePause);
+
+    const trace = lire('trace');
+    const sonde = trace
+      .split('\n')
+      .find((ligne) => ligne.startsWith('systemd-run ') && ligne.includes(' User=aid-ci '));
+    expect(sonde).toMatch(/-p InaccessiblePaths=[^\n]* -\/etc\/aid-ci\/verdict_ed25519(?: |$)/);
+    expect(trace).toMatch(
+      / sonde \/run\/user\/1234 \/etc\/aid-ci\/cle\.pem \/etc\/aid-ci\/verdict_ed25519\n/,
+    );
+    const construction = trace
+      .split('\n')
+      .find((ligne) => ligne.includes('--unit=aid-ci-deploie-construction.service'));
+    expect(construction).toContain('-p InaccessiblePaths="-/etc/aid-ci/cle.pem" ');
+    expect(construction).toContain(`-p InaccessiblePaths="-${signature}" `);
+  });
+
+  it('sans signature, aucune ligne de plus dans les drop-ins, la construction ni la sonde', () => {
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(lire(`${dropIns}/60-hote.conf`)).toBe(hoteJob);
+    expect(lire(`${dropInsPause}/60-hote.conf`)).toBe(hotePause);
+    const trace = lire('trace');
+    expect(trace).not.toContain('verdict_ed25519');
+    expect(trace).toMatch(/ sonde \/run\/user\/1234 \/etc\/aid-ci\/cle\.pem\n/);
+  });
+
+  it('annule le passage sur une signature relative, comme pour la clé de l’App', () => {
+    ecrire(
+      'etc/aid-ci/config.json',
+      JSON.stringify({
+        depot: 'https://example.com/ci/depot.git',
+        cle: '/etc/aid-ci/cle.pem',
+        signature: 'aid-ci/verdict_ed25519',
+      }),
+    );
+
+    const execution = passage();
+
+    expect(execution.status).not.toBe(0);
+    expect(execution.stdout).toContain('annulé:configuration');
+    expect(lire('trace')).not.toMatch(/systemd-run/);
+  });
+
+  it('redéploie une tête déjà installée quand signature est ajoutée sans être masquée (N5)', () => {
+    // l'état exact du court-circuit : tête installée, drop-ins appliqués sans la signature
+    ecrire(`${dropIns}/60-hote.conf`, hoteJob);
+    unlinkSync(chemin(`${dropIns}/40-banc.conf`));
+    unlinkSync(chemin(`${dropInsPause}/40-banc.conf`));
+    ecrire(`${dropInsPause}/60-hote.conf`, hotePause);
+    ecrire(marqueurPause, lire(unitePause) + hotePause);
+    ecrire(`${installation}/VERSION-main`, `${tete}\n`);
+    const temoin = passage();
+    expect(temoin.stdout).toContain(`${tete} installé`);
+    expect(lire('trace')).not.toMatch(/systemd-run/);
+
+    // l'administrateur ajoute la signature, puis redéploie : le masque est appliqué
+    ecrire('etc/aid-ci/config.json', configAvecSignature);
+    const execution = passage();
+
+    expect(execution.status, execution.stderr + execution.stdout).toBe(0);
+    expect(execution.stdout).toContain(`${tete} installé`);
+    expect(lire('trace')).toMatch(/systemd-run/);
+    expect(lire(`${dropIns}/60-hote.conf`).split('\n')).toContain(masqueSignature);
+    expect(lire(`${dropInsPause}/60-hote.conf`).split('\n')).toContain(masqueSignature);
+
+    // le passage suivant est de nouveau court-circuité
+    ecrire('trace', '');
+    const suivant = passage();
+    expect(suivant.status, suivant.stderr + suivant.stdout).toBe(0);
+    expect(lire('trace')).not.toMatch(/systemd-run/);
+  });
 });
 
 // D77.4-aq : la forme de la délégation dans deploie.sh, vérifiable sans Linux.
@@ -1334,3 +1438,86 @@ it('deploie.sh lit pause.pid par setpriv --reuid --regid --clear-groups, sous la
   // Une seule lecture de pause.pid par python3.
   expect(texte.match(/O_NOFOLLOW/g)).toHaveLength(1);
 });
+
+// 77.5.2, D77.5-ak (tri de la passe 1 de Codex, constat 1) : la sonde de deploie.sh refuse
+// explicitement une clé lisible par aid-ci. Le corps RÉEL de la sonde et ses arguments réels sont
+// extraits de deploie.sh, puis exécutés sous bash avec les options du script (dont `-e`), sur les
+// combinaisons de lisibilité de `cle` et de `signature`. Choix du testeur :
+// - seul `unshare` est remplacé, par un faux du PATH qui répond `0` (l'espace de noms
+//   utilisateur n'est pas l'objet du test) ; `test` est la primitive de bash ;
+// - les arguments sont évalués tels qu'écrits dans deploie.sh, avec `runtime`, `cle` et
+//   `signature` posés (vide quand la configuration n'a pas de `signature`) ;
+// - un fichier lisible a le mode 0600, un fichier illisible le mode 0000 ; sous root, `test -r`
+//   réussit toujours, d'où le saut ;
+// - la sonde réussit si et seulement si `cle` est illisible et `signature` absente ou illisible.
+it.skipIf(process.getuid?.() === 0)(
+  'la sonde, exécutée réellement, échoue dès que la clé de l’App ou la clé de signature est lisible (D77.5-ak)',
+  () => {
+    const texte = readFileSync(script, 'utf8');
+    const trouve = texte.match(
+      /-p User=aid-ci "\$\{arguments\[@\]\}" \\\n\s*\/bin\/bash ([^\n']*?)\s*-c '([^']*)' sonde ([^<\n]*?)\s*<\/dev\/null/,
+    );
+    expect(trouve, 'appel de la sonde introuvable dans deploie.sh').not.toBeNull();
+    const [, options, corps, argumentsSonde] = trouve!;
+    expect(options).toMatch(/(?:^|\s)-[a-z]*e/);
+
+    const banc = mkdtempSync(join(tmpdir(), 'aid-sonde-'));
+    try {
+      const outils = join(banc, 'outils');
+      const runtime = join(banc, 'runtime');
+      mkdirSync(outils);
+      mkdirSync(runtime, { mode: 0o700 });
+      writeFileSync(join(outils, 'unshare'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
+
+      const executer = (cleLisible: boolean, signature: 'absente' | 'lisible' | 'illisible') => {
+        const cle = join(banc, 'cle.pem');
+        const cheminSignature = join(banc, 'verdict_ed25519');
+        rmSync(cle, { force: true });
+        rmSync(cheminSignature, { force: true });
+        writeFileSync(cle, 'clé de test\n');
+        chmodSync(cle, cleLisible ? 0o600 : 0o000);
+        if (signature !== 'absente') {
+          writeFileSync(cheminSignature, 'clé de test\n');
+          chmodSync(cheminSignature, signature === 'lisible' ? 0o600 : 0o000);
+        }
+        const execution = spawnSync(
+          '/bin/bash',
+          [
+            '-c',
+            `corps=$1; runtime=$2; cle=$3; signature=$4\nexec /bin/bash ${options} -c "$corps" sonde ${argumentsSonde}`,
+            'banc',
+            corps!,
+            runtime,
+            cle,
+            signature === 'absente' ? '' : cheminSignature,
+          ],
+          {
+            encoding: 'utf8',
+            env: { PATH: `${outils}:/usr/bin:/bin`, HOME: banc },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 10_000,
+          },
+        );
+        expect(execution.error).toBeUndefined();
+        return execution.status;
+      };
+
+      const obtenus: Record<string, number | null> = {};
+      const attendus: Record<string, string> = {};
+      for (const cleLisible of [true, false]) {
+        for (const signature of ['absente', 'lisible', 'illisible'] as const) {
+          const cas = `cle ${cleLisible ? 'lisible' : 'illisible'}, signature ${signature}`;
+          obtenus[cas] = executer(cleLisible, signature);
+          attendus[cas] = !cleLisible && signature !== 'lisible' ? 'réussite' : 'échec';
+        }
+      }
+      expect(
+        Object.fromEntries(
+          Object.entries(obtenus).map(([cas, code]) => [cas, code === 0 ? 'réussite' : 'échec']),
+        ),
+      ).toEqual(attendus);
+    } finally {
+      rmSync(banc, { recursive: true, force: true });
+    }
+  },
+);

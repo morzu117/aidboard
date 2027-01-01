@@ -44,6 +44,7 @@ async function principal(): Promise<void> {
                 cle,
                 installationId,
                 resultats,
+                signature: config.signature,
                 depots: config.depots.map(({ id, nomDepot, prive }) => ({ id, nomDepot, prive })),
               },
               controleur.signal,

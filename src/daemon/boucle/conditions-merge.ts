@@ -22,12 +22,38 @@ interface GroupesMerge {
         checks: readonly { status: string; conclusion: string | null }[];
       }
     | CiVps;
-  sources: SourcesMerge;
+  sources: SourcesMerge | { source: 'vps' };
   arret: { demande: boolean };
   pr: { brouillon: boolean; base: string; baseAttendue: string; fork: boolean };
-  protection: { strict: boolean };
+  protection: { strict: boolean } | ProtectionRuleset | ProtectionAid | ProtectionIllisible;
   isolation: { active: boolean };
 }
+
+/** 77.6.3a (D77.6-o) : les types des règles actives de `rules/branches/<base>`. */
+export interface ProtectionRuleset {
+  garde: 'ruleset';
+  regles: readonly string[];
+  /** Celui de la règle `pull_request`, persisté sans être exigé ; `null` sans elle. */
+  required_approving_review_count: number | null;
+}
+
+/** 77.6.3a (D77.6-p, D77.6-u) : la seule discipline d'AID, jusqu'au jour dit (UTC) inclus. */
+export interface ProtectionAid {
+  garde: 'aid';
+  jusqu_au: string;
+  /** Les commits de main depuis le GO qu'aucune boucle d'AID n'a mergés. */
+  horsAid: readonly string[];
+  alerte?: string;
+}
+
+/** 77.6.3a (D77.6-aj) : une ascendance falsifiable (grafts, clone superficiel), à texte fixe. */
+export interface ProtectionIllisible {
+  garde: 'ruleset' | 'aid';
+  raison: string;
+}
+
+/** D77.6-o : les trois règles du ruleset de transition. */
+export const REGLES_TRANSITION = ['deletion', 'non_fast_forward', 'pull_request'] as const;
 
 /** La condition `ci` lue dans le verdict du VPS (D77.6-d) ; sans `source`, c'est le rollup de gh. */
 export interface CiVps {
@@ -35,6 +61,11 @@ export interface CiVps {
   lecture: 'absent' | 'illisible' | 'lu';
   verdict: ResumeVerdict | null;
   empreinteMain: string | null;
+  /** 77.6.3a : la raison à texte fixe d'une lecture illisible. */
+  raison?: string;
+  /** D77.6-bb : lu, le SHA du commit de verdict et l'empreinte de la clé qui l'a signé. */
+  commit?: string;
+  empreinteCle?: string;
 }
 
 export interface SourcesMerge {
@@ -52,7 +83,8 @@ type ValeursMerge = {
   [Nom in keyof GroupesMerge]: GroupesMerge[Nom] | null;
 };
 
-export type FaitsMerge = { tete: string } & ValeursMerge;
+/** `maintenant` (ms) : l'heure du service, qui borne la garde aid (D77.6-u). */
+export type FaitsMerge = { tete: string; maintenant?: number } & ValeursMerge;
 
 type Raison = 'illisible' | 'attendre' | 'non requis';
 type Evaluation = boolean | Raison;
@@ -123,6 +155,42 @@ function evaluerCi(ci: GroupesMerge['ci'], tete: string): Evaluation {
     }
   }
   return attendre ? 'attendre' : true;
+}
+
+/**
+ * D77.6-u, D77.6-y : la garde aid vaut jusqu'au jour dit compris, en UTC. Partagée par la
+ * condition `protection` et la relecture sous verrou de `executerMergeDaemon`.
+ */
+export function gardeAidEnVigueur(jusqu_au: unknown, maintenant: number | undefined): boolean {
+  return (
+    Number.isFinite(maintenant) &&
+    typeof jusqu_au === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(jusqu_au) &&
+    new Date(maintenant!).toISOString().slice(0, 10) <= jusqu_au
+  );
+}
+
+function evaluerProtection(
+  protection: GroupesMerge['protection'],
+  maintenant: number | undefined,
+): Evaluation {
+  if ('strict' in protection)
+    return typeof protection.strict === 'boolean' ? protection.strict : 'illisible';
+  if ('raison' in protection) return 'illisible';
+  if (protection.garde === 'ruleset')
+    return listeLisible(protection.regles)
+      ? REGLES_TRANSITION.every((type) => protection.regles.includes(type))
+      : 'illisible';
+  if (
+    protection.garde !== 'aid' ||
+    !Number.isFinite(maintenant) ||
+    typeof protection.jusqu_au !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(protection.jusqu_au) ||
+    !listeLisible(protection.horsAid)
+  )
+    return 'illisible';
+  // Le dernier jour compris, en UTC ; après, la garde aid ne vaut plus.
+  return gardeAidEnVigueur(protection.jusqu_au, maintenant);
 }
 
 function idAppLisible(id: number) {
@@ -201,7 +269,11 @@ export function conditionsMerge(
   checksAttendus: readonly string[] = [],
 ): ConditionMerge[] {
   const valeurs: ValeursMerge = faits;
-  const sources = evaluerSources(faits.sources, checksAttendus);
+  // D77.6-n : en mode vps, la condition ci, lue dans le verdict signé, remplace les sources.
+  const sources: ReturnType<typeof evaluerSources> =
+    faits.sources && 'source' in faits.sources
+      ? { issue: faits.sources.source === 'vps' || 'illisible' }
+      : evaluerSources(faits.sources, checksAttendus);
 
   function condition<Nom extends keyof GroupesMerge>(
     nom: Nom,
@@ -276,7 +348,7 @@ export function conditionsMerge(
         ? !brouillon && base === baseAttendue && !fork
         : 'illisible',
     ),
-    condition('protection', ({ strict }) => (typeof strict === 'boolean' ? strict : 'illisible')),
+    condition('protection', (protection) => evaluerProtection(protection, faits.maintenant)),
     condition('isolation', ({ active }) => (typeof active === 'boolean' ? active : 'illisible')),
   ];
 }

@@ -180,12 +180,24 @@ if not re.fullmatch(r"https://[A-Za-z0-9.:-]+/[A-Za-z0-9_./-]+", depot):
     sys.exit(1)
 if not cle.startswith("/") or any(ord(c) < 32 for c in cle):
     sys.exit(1)
+# 77.5.2 (D77.5-ae) : la clé de signature des verdicts, facultative, masquée comme la clé de l'App.
+signature = config.get("signature", "")
+if "signature" in config and (
+    not isinstance(signature, str)
+    or not re.fullmatch(r"/[A-Za-z0-9_./-]+", signature)
+    or ".." in signature
+):
+    sys.exit(1)
 print(depot)
 print(cle)
+print(signature)
 PY
 )
 url=${configuration%%$'\n'*}
-cle=${configuration#*$'\n'}
+reste=${configuration#*$'\n'}
+cle=${reste%%$'\n'*}
+signature=
+if [[ $reste == *$'\n'* ]]; then signature=${reste#*$'\n'}; fi
 resultat=annulé:lecture-de-main
 tete=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     git -c protocol.allow=never -c protocol.https.allow=always \
@@ -233,7 +245,11 @@ if [[ -f $drop_ins/60-hote.conf && -f $version && $(<"$version") == "$sha" ]] &&
     cmp -s -- - "$etat/unite-pause-appliquee" &&
     grep -Fxq 'ReadOnlyPaths=-/var/lib/aid-ci-remise' "$drop_ins/60-hote.conf" &&
     grep -Fxq 'ReadOnlyPaths=-/var/lib/aid-ci-remise' "$drop_ins_pause/60-hote.conf" &&
-    grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf"; then
+    grep -Fxq 'ProtectSystem=strict' "$drop_ins/60-hote.conf" &&
+    # 77.5.2 (N5) : une signature ajoutée après l'installation fait redéployer, pour la masquer.
+    { [[ -z $signature ]] ||
+        { grep -Fxq "InaccessiblePaths=-$signature" "$drop_ins/60-hote.conf" &&
+            grep -Fxq "InaccessiblePaths=-$signature" "$drop_ins_pause/60-hote.conf"; }; }; then
     resultat=installé
     sans_changement=1
     exit 0
@@ -247,11 +263,13 @@ fi
 resultat=annulé:construction
 cle_systemd=${cle//\\/\\\\}
 cle_systemd=${cle_systemd//\"/\\\"}
+masque_signature=()
+if [[ -n $signature ]]; then masque_signature=(-p "InaccessiblePaths=\"-$signature\""); fi
 systemd-run --quiet --wait --pipe --collect --unit=aid-ci-deploie-construction.service \
     -p User=aid-ci-deploie -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
     -p ReadWritePaths="$etat" -p NoNewPrivileges=yes \
     -p 'InaccessiblePaths=/etc/aid-ci /var/lib/aid-ci-statut' \
-    -p "InaccessiblePaths=\"-$cle_systemd\"" \
+    -p "InaccessiblePaths=\"-$cle_systemd\"" ${masque_signature[@]+"${masque_signature[@]}"} \
     -p MemoryMax=4G -p RuntimeMaxSec=20min \
     --setenv=PATH=/opt/aid-ci/node/bin:/usr/bin:/bin --setenv=GIT_TERMINAL_PROMPT=0 \
     /bin/bash -euo pipefail -c '
@@ -306,6 +324,7 @@ hote=$nouveaux_drop_ins/60-hote.conf
         chemin_sur "$fichier" || annuler chemin-setuid-non-représentable
         printf 'InaccessiblePaths=-%s\n' "$fichier"
     done <"$travail/setuid"
+    if [[ -n $signature ]]; then printf 'InaccessiblePaths=-%s\n' "$signature"; fi
 } >"$hote"
 
 # 77.4.5 (D77.4-ae) : le drop-in de la pause reprend les lignes du job sans PrivateTmp. Les
@@ -403,13 +422,16 @@ arguments=()
 for option in "${!proprietes[@]}"; do
     arguments+=(-p "$option=${proprietes[$option]}")
 done
+# 77.5.2 (D77.5-ak) : chaque refus de lisibilité est explicite. Sous `set -e`, une commande
+# précédée de `!` n'arrête jamais le script : seul le statut de la dernière compterait.
 systemd-run --quiet --wait --pipe --collect -p User=aid-ci "${arguments[@]}" \
     /bin/bash -euo pipefail -c '
         identite=$(unshare --user --map-auto --map-root-user id -u)
         [[ $identite == 0 ]]
         test -w "$1"
-        ! test -r "$2"
-    ' sonde "$runtime" "$cle" </dev/null >/dev/null 2>&1
+        if test -r "$2"; then exit 1; fi
+        if [[ -n ${3:-} ]] && test -r "$3"; then exit 1; fi
+    ' sonde "$runtime" "$cle" ${signature:+"$signature"} </dev/null >/dev/null 2>&1
 
 # 77.4.5 (D77.4-ak) : le processus pause est celui que son unité a enregistré dans un fichier
 # de root : même pid, même starttime (champ 22 de stat), uid réel d'aid-ci, et son /tmp. Égalité

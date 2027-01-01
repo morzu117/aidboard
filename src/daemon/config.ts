@@ -27,6 +27,7 @@ import {
   DEFAULT_DUPLICATE_DISTANCE,
 } from '../shared/memory.js';
 import type { AidPaths } from './paths.js';
+import { empreinteSignataires } from './signataires.js';
 
 export interface AidConfig {
   avatars: SurchargesAvatars;
@@ -40,7 +41,13 @@ export interface AidConfig {
   structural: StructuralConfig;
   mesh: MeshConfig;
   meshes: Record<string, ConfigMeshNomme>;
-  github: { bin: string; depots: Record<string, ModeDepotCi> };
+  github: {
+    bin: string;
+    depots: Record<string, ModeDepotCi>;
+    signataires?: string;
+    /** D77.6-bd : l'empreinte `SHA256:…` de la clé de `signataires`, lue au chargement. */
+    empreinteCle?: string;
+  };
   agents: AgentsConfig;
   artefacts: ArtefactsConfig;
   modeHost: ModeHostConfig;
@@ -54,7 +61,15 @@ export interface AidConfig {
 export interface ModeDepotCi {
   ci: 'gh' | 'vps';
   id?: string;
+  /** 77.6.3a (D77.6-p, D77.6-u) : la garde de `main` en mode vps. Absente : `ruleset`. */
+  garde?: GardeDepot;
 }
+
+/** Le ruleset de transition, ou la seule discipline d'AID jusqu'au jour dit, inclus. */
+export type GardeDepot = 'ruleset' | { type: 'aid'; jusqu_au: string };
+
+/** Fin de l'exception au piège du plan 77 (§7 du brief 77.6.3a) : `jusqu_au` ne la dépasse pas. */
+const FIN_GARDE_AID = '2027-01-08';
 
 /** Bascule progressive D63 : `stream` passe `claude`/`codex` par pilote structuré plutôt que PTY. */
 export interface AgentsConfig {
@@ -211,8 +226,8 @@ function lireDepotsCi(raw: unknown): Record<string, ModeDepotCi> {
     if (Object.keys(depots).some((autre) => autre.toLowerCase() === cle.toLowerCase()))
       throw new ConfigError(`config.yaml : github.depots : dépôt en double (casse) : ${cle}`);
     if (!isRecord(entree)) throw new ConfigError(`config.yaml : ${nom} doit être un objet`);
-    rejectUnknown(entree, ['ci', 'id'], `${nom}.`);
-    const { ci, id } = entree;
+    rejectUnknown(entree, ['ci', 'id', 'garde'], `${nom}.`);
+    const { ci, id, garde } = entree;
     if (ci !== 'gh' && ci !== 'vps')
       throw new ConfigError(`config.yaml : ${nom}.ci vaut 'gh' ou 'vps'`);
     if (
@@ -225,9 +240,55 @@ function lireDepotsCi(raw: unknown): Record<string, ModeDepotCi> {
     // D77.6-h : aidboard est jugé par les check runs, sans refs/aid-ci/ ; en vps il attendrait sans fin.
     if (ci === 'vps' && cle.split('/')[1]!.toLowerCase() === 'aidboard')
       throw new ConfigError(`config.yaml : ${nom} : aidboard reste en mode gh`);
+    // D77.6-bc : l'id désigne le dépôt inscrit au VPS ; deux dépôts ne le partagent pas.
+    if (id !== undefined && Object.values(depots).some((autre) => autre.id === id))
+      throw new ConfigError(`config.yaml : github.depots : id en double : ${id as string}`);
     depots[cle] = id === undefined ? { ci } : { ci, id: id as string };
+    if (garde !== undefined) depots[cle] = { ...depots[cle]!, garde: lireGarde(garde, ci, nom) };
   }
   return depots;
+}
+
+function lireGarde(garde: unknown, ci: 'gh' | 'vps', nom: string): GardeDepot {
+  const erreur = new ConfigError(
+    `config.yaml : ${nom}.garde vaut ruleset, ou { type: aid, jusqu_au: 'AAAA-MM-JJ' } au plus tard le ${FIN_GARDE_AID}, en mode vps seulement`,
+  );
+  if (ci !== 'vps') throw erreur;
+  if (garde === 'ruleset') return garde;
+  if (!isRecord(garde)) throw erreur;
+  rejectUnknown(garde, ['type', 'jusqu_au'], `${nom}.garde.`);
+  const { type, jusqu_au } = garde;
+  const jour = typeof jusqu_au === 'string' ? Date.parse(`${jusqu_au}T00:00:00Z`) : NaN;
+  if (
+    type !== 'aid' ||
+    typeof jusqu_au !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(jusqu_au) ||
+    Number.isNaN(jour) ||
+    new Date(jour).toISOString().slice(0, 10) !== jusqu_au ||
+    jusqu_au > FIN_GARDE_AID
+  )
+    throw erreur;
+  return { type, jusqu_au };
+}
+
+/**
+ * D77.6-q : le fichier `allowedSigners` est lu au chargement ; une seule clé ed25519.
+ * D77.6-bd : son empreinte est rendue avec le chemin, et figée jusqu'au redémarrage.
+ */
+function lireSignataires(raw: unknown): { signataires: string; empreinteCle: string } {
+  const erreur = new ConfigError(
+    'config.yaml : github.signataires est le chemin absolu d\'un fichier allowedSigners à une seule entrée `<principal> namespaces="git" ssh-ed25519 <clé>`',
+  );
+  if (typeof raw !== 'string' || !isAbsolute(raw)) throw erreur;
+  let texte: string;
+  try {
+    texte = readFileSync(raw, 'utf8');
+  } catch {
+    throw erreur;
+  }
+  const empreinteCle = empreinteSignataires(texte);
+  if (!empreinteCle) throw erreur;
+  return { signataires: raw, empreinteCle };
 }
 
 function positiveInt(v: unknown, name: string, max = Number.MAX_SAFE_INTEGER): number {
@@ -306,9 +367,19 @@ export function parseConfig(text: string, avertir?: (message: string) => void): 
   lireMeshes(doc, cfg);
   if (doc.github !== undefined) {
     if (!isRecord(doc.github)) throw new ConfigError('config.yaml : github doit être un objet');
-    rejectUnknown(doc.github, ['bin', 'depots'], 'github.');
+    rejectUnknown(doc.github, ['bin', 'depots', 'signataires'], 'github.');
     if (doc.github.bin !== undefined) cfg.github.bin = strOrEmpty(doc.github.bin, 'github.bin');
     if (doc.github.depots !== undefined) cfg.github.depots = lireDepotsCi(doc.github.depots);
+    // Après github.depots : une erreur de dépôt reste nommée comme telle.
+    if (doc.github.signataires !== undefined)
+      Object.assign(cfg.github, lireSignataires(doc.github.signataires));
+    if (
+      cfg.github.signataires === undefined &&
+      Object.values(cfg.github.depots).some(({ ci }) => ci === 'vps')
+    )
+      throw new ConfigError(
+        "config.yaml : github.signataires est exigé dès qu'un dépôt de github.depots est en mode vps",
+      );
   }
   if (Object.hasOwn(doc, 'swairm')) avertir?.('Section swairm ignorée dans config.yaml');
   if (doc.agents !== undefined) parseAgents(doc.agents, cfg.agents);
