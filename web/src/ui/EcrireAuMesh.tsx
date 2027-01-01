@@ -350,7 +350,9 @@ function FormulaireEcriture({
                 ))}
               {action !== 'carte.creer' && !resultat && !confirmation && (
                 <p>
-                  À blanc : rien n&apos;est parti. L&apos;envoi viendra avec le proxy local (#20).
+                  {proxyAbsent || lectureSeule || objetMesh?.state.proxyConfigure === false
+                    ? "À blanc : rien n'est parti."
+                    : "Aperçu : rien n'est encore parti. « Envoyer » publie vraiment ce message sur le mesh."}
                 </p>
               )}
               <button
