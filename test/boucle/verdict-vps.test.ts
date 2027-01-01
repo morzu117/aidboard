@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
 import { analyserDeclaration } from '../../ci/declaration.js';
 import { validerVerdictDepot } from '../../ci/verdict-depot.js';
 import {
@@ -12,13 +12,52 @@ import {
   type ResumeVerdict,
 } from '../../src/daemon/boucle/verdict-vps.js';
 import { commitFile, makeOriginAndClone, sh } from '../helpers/git.js';
+import { exigerObjetLibre, octetsObjet, reecrireObjetLibre } from '../helpers/objets-git.js';
 import {
-  commitVerdict,
+  commitVerdict as commitNonSigne,
   JOURNAL_SECRET,
-  publierVerdict,
   resumeAttendu,
   verdictValide,
+  type OptionsPublication,
 } from '../helpers/verdict-vps.js';
+import {
+  avecSignature,
+  creerCle,
+  ecrireCommit,
+  ecrireSignataires,
+  poserRefVerdict,
+  signerSsh,
+} from '../helpers/verdict-signe.js';
+
+// 77.6.3a (D77.6-q) : les verdicts sont signés par la clé du VPS ; chaque refus ci-dessous
+// porte donc sur un commit bien signé, et garde sa raison d'origine.
+const RAISON_SIGNATURE = 'Signature du verdict invalide.';
+const dossierCles = mkdtempSync(join(tmpdir(), 'aid-verdict-vps-cles-'));
+afterAll(() => rmSync(dossierCles, { recursive: true, force: true }));
+const cle = creerCle(dossierCles, 'vps');
+const signataires = ecrireSignataires(join(dossierCles, 'allowed_signers'), cle);
+
+/** Le commit de verdict du helper, re-signé par la clé du VPS. */
+function commitVerdict(depotNu: string, contenu: string | Buffer, options?: OptionsPublication) {
+  const texte = execFileSync(
+    'git',
+    ['cat-file', 'commit', commitNonSigne(depotNu, contenu, options)],
+    {
+      cwd: depotNu,
+      encoding: 'utf8',
+    },
+  );
+  return ecrireCommit(depotNu, avecSignature(texte, signerSsh(texte, cle)));
+}
+
+function publierVerdict(
+  depotNu: string,
+  tete: string,
+  contenu: string | Buffer,
+  options?: OptionsPublication,
+) {
+  return poserRefVerdict(depotNu, tete, commitVerdict(depotNu, contenu, options));
+}
 
 const id = 'mon-depot';
 const main = 'b'.repeat(40);
@@ -58,20 +97,28 @@ function preparer() {
 type Montage = ReturnType<typeof preparer>;
 
 async function lireIllisible(montage: Montage, tete = montage.tete, depot = id) {
-  const lecture = await lireVerdictVps(montage.clone, tete, { id: depot });
+  const lecture = await lireVerdictVps(montage.clone, tete, {
+    id: depot,
+    signataires,
+    empreinteCle: cle.empreinte,
+  });
   expect(lecture).toMatchObject({ etat: 'illisible' });
   const { raison } = lecture as { etat: 'illisible'; raison: string };
   // Raison à texte fixe : ni chemin local ni sortie de git.
   expect(raison).toBeTypeOf('string');
   expect(raison.trim()).not.toBe('');
   expect(raison).not.toContain(montage.dossier);
+  // Le commit est bien signé : le refus garde sa raison d'origine.
+  expect(raison).not.toBe(RAISON_SIGNATURE);
   return lecture;
 }
 
 describe('lireVerdictVps (D77.6-b)', () => {
   test('rend absent sans ref refs/aid-ci/<tête>', async () => {
     const montage = preparer();
-    await expect(lireVerdictVps(montage.clone, montage.tete, { id })).resolves.toEqual({
+    await expect(
+      lireVerdictVps(montage.clone, montage.tete, { id, signataires, empreinteCle: cle.empreinte }),
+    ).resolves.toEqual({
       etat: 'absent',
     });
   });
@@ -84,7 +131,9 @@ describe('lireVerdictVps (D77.6-b)', () => {
       autre,
       JSON.stringify(verdictValide({ depot: id, tete: autre, main, empreinte })),
     );
-    await expect(lireVerdictVps(montage.clone, montage.tete, { id })).resolves.toEqual({
+    await expect(
+      lireVerdictVps(montage.clone, montage.tete, { id, signataires, empreinteCle: cle.empreinte }),
+    ).resolves.toEqual({
       etat: 'absent',
     });
   });
@@ -92,7 +141,11 @@ describe('lireVerdictVps (D77.6-b)', () => {
   test('lit un verdict valide et rend le commit et le résumé', async () => {
     const montage = preparer();
     const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+      id,
+      signataires,
+      empreinteCle: cle.empreinte,
+    });
     expect(lecture).toEqual({ etat: 'lu', commit, verdict: resumeAttendu(montage.verdict) });
   });
 
@@ -103,7 +156,13 @@ describe('lireVerdictVps (D77.6-b)', () => {
       const verdict = verdictValide({ depot: id, tete: montage.tete, main, empreinte, conclusion });
       expect(validerVerdictDepot(verdict)).toEqual(verdict);
       const commit = publierVerdict(montage.origin, montage.tete, JSON.stringify(verdict));
-      await expect(lireVerdictVps(montage.clone, montage.tete, { id })).resolves.toEqual({
+      await expect(
+        lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        }),
+      ).resolves.toEqual({
         etat: 'lu',
         commit,
         verdict: resumeAttendu(verdict),
@@ -114,7 +173,11 @@ describe('lireVerdictVps (D77.6-b)', () => {
   test('le résumé ne porte aucun journal de job', async () => {
     const montage = preparer();
     publierVerdict(montage.origin, montage.tete, JSON.stringify(montage.verdict));
-    const lecture = await lireVerdictVps(montage.clone, montage.tete, { id });
+    const lecture = await lireVerdictVps(montage.clone, montage.tete, {
+      id,
+      signataires,
+      empreinteCle: cle.empreinte,
+    });
     expect(lecture.etat).toBe('lu');
     const { verdict } = lecture as { etat: 'lu'; verdict: ResumeVerdict };
     expect(JSON.stringify(lecture)).not.toContain(JOURNAL_SECRET);
@@ -140,7 +203,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     const remotesAvant = remotes();
     expect(remotesAvant).toContain('refs/remotes/origin/main');
 
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
 
     expect(sh(montage.clone, 'for-each-ref', 'refs/aid-ci')).toBe('');
     expect(montage.refsLocales()).toBe(avant);
@@ -162,7 +233,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     const remotes = () => sh(montage.clone, 'for-each-ref', 'refs/remotes');
     const avant = remotes();
 
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
 
     expect(remotes()).toBe(avant);
     expect(sh(montage.clone, 'for-each-ref', 'refs/remotes/origin/aid-ci')).toBe('');
@@ -207,7 +286,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     const contenu = json + ' '.repeat(UN_MIO - Buffer.byteLength(json));
     expect(Buffer.byteLength(contenu)).toBe(UN_MIO);
     publierVerdict(montage.origin, montage.tete, contenu);
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
   });
 
   test('refuse un blob de plus de 1 Mio, même s’il porte un verdict valide', async () => {
@@ -291,7 +378,11 @@ describe('lireVerdictVps (D77.6-b)', () => {
       publierVerdict(origin, tete, JSON.stringify(verdict));
       expect(sh(clone, 'ls-remote', 'origin', `refs/aid-ci/${tete}`)).not.toBe('');
 
-      const lecture = await lireVerdictVps(clone, tete, { id });
+      const lecture = await lireVerdictVps(clone, tete, {
+        id,
+        signataires,
+        empreinteCle: cle.empreinte,
+      });
       expect(lecture).toMatchObject({ etat: 'illisible' });
       const { raison } = lecture as { etat: 'illisible'; raison: string };
       expect(raison.trim()).not.toBe('');
@@ -320,7 +411,15 @@ describe('lireVerdictVps (D77.6-b)', () => {
     sh(montage.clone, 'config', '--add', 'remote.origin.fetch', '+*:refs/remotes/origin/*');
     const avant = montage.refsLocales();
 
-    expect((await lireVerdictVps(montage.clone, montage.tete, { id })).etat).toBe('lu');
+    expect(
+      (
+        await lireVerdictVps(montage.clone, montage.tete, {
+          id,
+          signataires,
+          empreinteCle: cle.empreinte,
+        })
+      ).etat,
+    ).toBe('lu');
 
     expect(montage.refsLocales()).toBe(avant);
     expect(readFileSync(fetchHead, 'utf8')).toBe(fetchHeadAvant);
@@ -365,25 +464,35 @@ describe('lireVerdictVps (D77.6-b)', () => {
         cas === 'supprimée'
           ? `update-ref -d refs/aid-ci/${tete}`
           : `update-ref refs/aid-ci/${tete} ${rouge}`;
-      // Un git qui déplace la ref d'origin au moment du fetch, puis passe au vrai git.
+      // A2 (D77.6-x) : le verdict est lu par /usr/bin/git, hors PATH. L'upload-pack d'origin est
+      // donc enveloppé par la config du clone (remote.origin.uploadpack) : au fetch qui demande
+      // le commit vert, il déplace la ref d'origin avant de rendre la main au fetch.
       const vrai = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-      const bin = join(montage.dossier, 'bin-git');
-      mkdirSync(bin);
+      const enveloppe = join(montage.dossier, 'upload-pack.cjs');
       writeFileSync(
-        join(bin, 'git'),
-        `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = fetch ]; then
-    '${vrai}' --git-dir='${origin}' ${geste}
-    break
-  fi
-done
-exec '${vrai}' "$@"
+        enveloppe,
+        `#!${process.execPath}
+const { execFileSync, spawn } = require('node:child_process');
+const vrai = ${JSON.stringify(vrai)};
+const enfant = spawn(vrai, ['upload-pack', ...process.argv.slice(2)], {
+  stdio: ['pipe', 'inherit', 'inherit'],
+});
+let demandes = '';
+enfant.stdin.on('error', () => {});
+process.stdin.on('data', (morceau) => {
+  demandes += morceau.toString('latin1');
+  enfant.stdin.write(morceau);
+});
+process.stdin.on('end', () => enfant.stdin.end());
+enfant.on('exit', (code) => {
+  if (demandes.includes(${JSON.stringify(`want ${vert}`)}))
+    execFileSync(vrai, ['--git-dir=' + ${JSON.stringify(origin)}, ...${JSON.stringify(geste.split(' '))}]);
+  process.exit(code ?? 1);
+});
 `,
         { mode: 0o755 },
       );
-      vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
-      nettoyages.push(() => vi.unstubAllEnvs());
+      sh(montage.clone, 'config', 'remote.origin.uploadpack', enveloppe);
 
       await lireIllisible(montage);
       // Le fetch a bien eu lieu, et la ref a bougé entre ls-remote et la relecture.
@@ -527,4 +636,67 @@ exec '${vrai}' "$@"
     for (const url of urls) sh(clone, 'config', '--add', 'remote.origin.url', url);
     expect(await depotGitHubLocal(clone)).toBe(attendu);
   });
+});
+
+/*
+ * 77.6.3a, re-dev 1 de la relecture du lab (tri-lab-254.md, D77.6-bg) : côté daemon, la
+ * déclaration de main est lue par une chaîne vérifiée, commit de main → arbre racine → entrée
+ * `.aid` → arbre `.aid` → entrée `ci.json` → blob, chaque objet rattaché à son oid par sha1.
+ *
+ * Choix du testeur : main porte la déclaration courante ; une ancienne déclaration valide (celle
+ * d'un commit plus ancien) est présente dans le clone. Un objet libre de la chaîne de main est
+ * réécrit dans le clone (zlib valide, même chemin) pour que `<main>:.aid/ci.json` désigne
+ * l'ancienne : `empreinteDeclarationMain` rend `null`, jamais l'oid de l'ancienne.
+ */
+describe('empreinteDeclarationMain, chaîne rattachée à ses oid (D77.6-bg)', () => {
+  const courante = JSON.stringify({
+    schema: 'aid-ci-declaration/1',
+    jobs: [{ nom: 'gate-24', image: 'node22', etapes: ['npm ci'], delaiMinutes: 20 }],
+  });
+  const ancienne = JSON.stringify({
+    schema: 'aid-ci-declaration/1',
+    jobs: [{ nom: 'gate-24', image: 'node22', etapes: ['npm ci'], delaiMinutes: 15 }],
+  });
+
+  function commettre(clone: string, contenu: string) {
+    mkdirSync(join(clone, '.aid'), { recursive: true });
+    writeFileSync(join(clone, '.aid', 'ci.json'), contenu);
+    sh(clone, 'add', '.aid/ci.json');
+    sh(clone, 'commit', '-qm', 'déclaration');
+    return sh(clone, 'rev-parse', 'HEAD');
+  }
+
+  test.each([
+    ['le sous-arbre .aid', (commit: string) => `${commit}:.aid`, 'tree'],
+    ['l’arbre racine', (commit: string) => `${commit}^{tree}`, 'tree'],
+    ['le commit de main', (commit: string) => commit, 'commit'],
+  ] as const)(
+    'D77.6-bg %s de main réécrit pour désigner l’ancienne déclaration : null',
+    async (_cas, objet, type) => {
+      expect(analyserDeclaration(courante)).not.toHaveProperty('raison');
+      expect(analyserDeclaration(ancienne)).not.toHaveProperty('raison');
+      const { clone } = preparer();
+      const ancien = commettre(clone, ancienne);
+      const shaMain = commettre(clone, courante);
+      const blobAncien = sh(clone, 'rev-parse', `${ancien}:.aid/ci.json`);
+      const blobCourant = sh(clone, 'rev-parse', `${shaMain}:.aid/ci.json`);
+      expect(blobAncien).not.toBe(blobCourant);
+      // Témoin : avant la réécriture, l'empreinte est celle de la déclaration courante.
+      expect(await empreinteDeclarationMain(clone, shaMain)).toBe(blobCourant);
+
+      // L'objet de main prend le contenu de son homologue de l'ancien commit.
+      const cible = sh(clone, 'rev-parse', objet(shaMain));
+      exigerObjetLibre(clone, cible);
+      reecrireObjetLibre(
+        clone,
+        cible,
+        type,
+        octetsObjet(clone, type, sh(clone, 'rev-parse', objet(ancien))),
+      );
+      // Témoin : le git du test désigne maintenant l'ancienne déclaration pour main.
+      expect(sh(clone, 'rev-parse', `${shaMain}:.aid/ci.json`)).toBe(blobAncien);
+
+      await expect(empreinteDeclarationMain(clone, shaMain)).resolves.toBeNull();
+    },
+  );
 });

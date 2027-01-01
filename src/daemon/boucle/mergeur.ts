@@ -9,7 +9,21 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { AidHttpError } from '../errors.js';
 import { gitLivraison } from './git.js';
-import { evaluerSources, type ConditionMerge, type SourcesMerge } from './conditions-merge.js';
+import {
+  evaluerSources,
+  gardeAidEnVigueur,
+  REGLES_TRANSITION,
+  type ConditionMerge,
+  type ProtectionRuleset,
+  type SourcesMerge,
+} from './conditions-merge.js';
+import {
+  controlerRejeu,
+  empreinteDeclarationMain,
+  lireVerdictVps,
+  maximumVerdictLu,
+  memoriserVerdictLu,
+} from './verdict-vps.js';
 
 const executer = promisify(execFile);
 
@@ -18,6 +32,23 @@ export const shaValide = (sha: unknown): sha is string =>
 
 export const depotValide = (depot: unknown): depot is string =>
   typeof depot === 'string' && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(depot);
+
+/** 77.6.3a (D77.6-am) : l'erreur d'une commande gh, dont le message est le stderr de gh. */
+export class ErreurGh extends AidHttpError {}
+
+/**
+ * D77.6-am : en mode vps, la raison persistée ou journalisée d'une erreur. Les textes fixes
+ * d'AID passent ; une sortie de gh ou de git, ou toute autre erreur, devient un texte fixe.
+ */
+export function raisonFixe(erreur: unknown): string {
+  if (erreur instanceof ErreurGh) return 'Commande GitHub en échec.';
+  if (erreur instanceof AidHttpError) return erreur.message;
+  return erreur instanceof Error &&
+    Object.getPrototypeOf(erreur) === Error.prototype &&
+    !['code', 'cmd', 'stderr'].some((cle) => cle in erreur)
+    ? erreur.message
+    : 'Commande externe en échec.';
+}
 
 export async function gh(depot: string, ...args: string[]) {
   try {
@@ -30,7 +61,58 @@ export async function gh(depot: string, ...args: string[]) {
     ).stdout.trim();
   } catch (erreur) {
     const detail = (erreur as { stderr?: string }).stderr?.trim();
-    throw new AidHttpError(409, detail || 'Lecture ou commande GitHub impossible');
+    throw new ErreurGh(409, detail || 'Lecture ou commande GitHub impossible');
+  }
+}
+
+/**
+ * D77.6-bj : l'analyse de la sortie de `gh api …/compare/<main>...<tête>` (après `--jq`) : vrai
+ * si et seulement si c'est un objet JSON avec `behind_by === 0` (le nombre) et
+ * `merge_base_commit.sha === main` (même casse). Faux pour tout le reste. Ne lève jamais.
+ */
+export function analyserCompare(sortie: string, main: string): boolean {
+  let reponse: unknown;
+  try {
+    reponse = JSON.parse(sortie);
+  } catch {
+    return false;
+  }
+  if (typeof reponse !== 'object' || reponse === null || Array.isArray(reponse)) return false;
+  const { behind_by, merge_base_commit } = reponse as Record<string, unknown>;
+  return (
+    behind_by === 0 &&
+    typeof merge_base_commit === 'object' &&
+    merge_base_commit !== null &&
+    (merge_base_commit as Record<string, unknown>).sha === main
+  );
+}
+
+/**
+ * 77.6.3a (D77.6-az) : en mode vps, GitHub confirme que `tete` contient `main` :
+ * `compare/<main>...<tête>` rend `behind_by === 0` et `merge_base_commit.sha === main`. Toute
+ * réponse absente, illisible ou en erreur rend `false`. Ne lève jamais.
+ */
+export async function ascendanceConfirmee(
+  depot: string,
+  repo: string | undefined,
+  main: string,
+  tete: string,
+): Promise<boolean> {
+  if (!depotValide(repo) || !shaValide(main) || !shaValide(tete)) return false;
+  try {
+    return analyserCompare(
+      await gh(
+        depot,
+        'api',
+        `repos/${repo}/compare/${main}...${tete}?per_page=1`,
+        // Seuls ces deux champs servent : la liste des fichiers peut dépasser le tampon de sortie.
+        '--jq',
+        '{behind_by: .behind_by, merge_base_commit: {sha: .merge_base_commit.sha}}',
+      ),
+      main,
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -49,7 +131,8 @@ export interface PrMerge {
   mergeCommit?: { oid?: string };
 }
 
-export async function lirePrMerge(depot: string, pr: number) {
+/** 77.6.3a (D77.6-ae) : en mode vps, sans `statusCheckRollup` ; en gh, les champs d'aujourd'hui. */
+export async function lirePrMerge(depot: string, pr: number, vps = false) {
   const champs = [
     'number',
     'headRefOid',
@@ -63,7 +146,7 @@ export async function lirePrMerge(depot: string, pr: number) {
     'statusCheckRollup',
     'state',
     'mergeCommit',
-  ];
+  ].filter((champ) => !vps || champ !== 'statusCheckRollup');
   return JSON.parse(
     await gh(depot, 'pr', 'view', String(pr), '--json', champs.join(',')),
   ) as PrMerge;
@@ -99,6 +182,39 @@ async function lirePages<T>(depot: string, route: string): Promise<T[]> {
   const pages = JSON.parse(await gh(depot, 'api', route, '--paginate', '--slurp')) as T[];
   if (!Array.isArray(pages) || pages.length === 0) throw new Error('Pages GitHub illisibles');
   return pages;
+}
+
+/**
+ * 77.6.3a (D77.6-o) : les règles actives de la base, lisibles sans droit d'admin. Le nombre
+ * d'approbations de `pull_request` est rendu pour être persisté, jamais exigé.
+ */
+export async function lireReglesBase(
+  depot: string,
+  repo: string,
+  base: string,
+): Promise<ProtectionRuleset> {
+  if (!depotValide(repo)) throw new Error('Dépôt illisible');
+  const pages = await lirePages<
+    Array<{ type: string; parameters?: { required_approving_review_count?: unknown } }>
+  >(depot, `repos/${repo}/rules/branches/${encodeURIComponent(base)}`);
+  if (!pages.every((page) => Array.isArray(page))) throw new Error('Règles de branche illisibles');
+  const regles = pages.flat();
+  let approbations: number | null = null;
+  for (const regle of regles) {
+    if (typeof regle?.type !== 'string' || !regle.type.trim())
+      throw new Error('Règle de branche illisible');
+    const nombre = regle.parameters?.required_approving_review_count;
+    if (regle.type !== 'pull_request' || nombre === undefined) continue;
+    // D77.6-ag : absente, `null` ; présente, un entier naturel, ou la réponse est illisible.
+    if (!Number.isSafeInteger(nombre) || (nombre as number) < 0)
+      throw new Error('Approbations de la règle illisibles');
+    approbations = Math.max(approbations ?? 0, nombre as number);
+  }
+  return {
+    garde: 'ruleset',
+    regles: regles.map(({ type }) => type),
+    required_approving_review_count: approbations,
+  };
 }
 
 export async function lireSourcesMerge(
@@ -166,8 +282,8 @@ export async function lireSourcesMerge(
   };
 }
 
-export async function lireRefDistante(depot: string, ref: string) {
-  const sortie = (await gitLivraison(depot, ['ls-remote', 'origin', ref])).trim();
+export async function lireRefDistante(depot: string, ref: string, executable?: string) {
+  const sortie = (await gitLivraison(depot, ['ls-remote', 'origin', ref], executable)).trim();
   if (!sortie) return '';
   const [sha, nom] = sortie.split('\t');
   if (!shaValide(sha) || nom !== ref) throw new Error('Référence distante illisible');
@@ -319,6 +435,73 @@ export async function preparerMergeDaemon(
   };
 }
 
+// 77.6.3a (D77.6-r) : textes fixes des refus de la relecture en mode vps.
+const VERDICT_NON_VERT = 'Verdict de la tête non vert';
+const VERDICT_ILLISIBLE = 'Verdict de la tête illisible';
+const RULESET_INCOMPLET = 'Ruleset de la base incomplet';
+const RULESET_ILLISIBLE = 'Ruleset de la base illisible';
+// D77.6-ap : le maximum partagé, relu juste avant le merge, est plus récent que le verdict retenu.
+const VERDICT_PLUS_RECENT = 'Verdict plus récent connu : merge refusé.';
+const GARDE_AID_EXPIREE = 'Garde aid expirée';
+const BASE_PR_MODIFIEE = 'Base de la PR modifiée';
+const BASE_PR_ILLISIBLE = 'Base de la PR illisible';
+
+/**
+ * D77.6-t (a) : un merge à la fois par dépôt et par base, de la relecture de main à la réponse
+ * de `gh pr merge`. Le verrou est en mémoire : un seul processus daemon. En mode vps seulement
+ * (D77.6-ao).
+ */
+const verrousMerge = new Map<string, Promise<void>>();
+async function avecVerrouMerge<T>(cle: string, travail: () => Promise<T>): Promise<T> {
+  const precedent = verrousMerge.get(cle) ?? Promise.resolve();
+  let liberer!: () => void;
+  const tenu = precedent.then(() => new Promise<void>((resoudre) => (liberer = resoudre)));
+  verrousMerge.set(cle, tenu);
+  await precedent;
+  try {
+    return await travail();
+  } finally {
+    liberer();
+    if (verrousMerge.get(cle) === tenu) verrousMerge.delete(cle);
+  }
+}
+
+/**
+ * D77.6-r : le verdict signé de la tête, vert, jugé sur la déclaration du main relu. Rend la
+ * raison du refus, ou, sans refus, le `juge_le` du verdict retenu (D77.6-ap).
+ */
+async function refusVerdict(
+  db: Db,
+  boucleId: string,
+  depot: string,
+  tete: string,
+  main: string,
+  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle: string },
+): Promise<{ refus: string } | { refus: null; jugeLe: string }> {
+  // D77.6-w : le contrôle chronologique des conditions ; un verdict vérifié plus récent, même
+  // rouge, est persisté avant la décision.
+  const cle = `${id}/${tete}`;
+  const { lecture, verdictsLus } = controlerRejeu(
+    db,
+    await lireVerdictVps(depot, tete, { id, signataires, empreinteCle }, (jugeLe) =>
+      memoriserVerdictLu(db, cle, jugeLe),
+    ),
+    cle,
+    lire(db, boucleId)?.etat.verdictsLus,
+  );
+  if (lecture.etat === 'lu')
+    db.prepare(
+      "UPDATE boucles SET donnees = json_set(donnees, '$.verdictsLus', json(?)) WHERE id = ?",
+    ).run(JSON.stringify(verdictsLus), boucleId);
+  if (lecture.etat !== 'lu' || lecture.verdict.tete !== tete) return { refus: VERDICT_ILLISIBLE };
+  const empreinteMain = await empreinteDeclarationMain(depot, main);
+  if (!shaValide(empreinteMain) || empreinteMain !== lecture.verdict.empreinte)
+    return { refus: VERDICT_ILLISIBLE };
+  return lecture.verdict.conclusion === 'success'
+    ? { refus: null, jugeLe: lecture.verdict.juge_le }
+    : { refus: VERDICT_NON_VERT };
+}
+
 export async function executerMergeDaemon(db: Db, params: ParametresActions['merge']) {
   if (params.strategie !== 'merge' && params.strategie !== 'squash')
     throw new AidHttpError(409, 'Stratégie de merge invalide');
@@ -337,57 +520,127 @@ export async function executerMergeDaemon(db: Db, params: ParametresActions['mer
   const preuve = etat.etapes.at(-1)!.preuve as PreuveMerge;
   if (!('go' in etat) || !shaValide(etat.go)) throw new AidHttpError(409, 'GO invalide');
   const { checksAttendus } = await lireReglagesBoucle(sujet.worktree, etat.go);
-  const protection = await lireProtection(sujet.worktree, preuve.repo, sujet.base);
-  if (!protection.strict) throw new AidHttpError(409, 'Protection stricte absente');
-  if ((await lireRefDistante(sujet.worktree, `refs/heads/${sujet.base}`)) !== preuve.base)
-    throw new AidHttpError(409, 'La base a changé');
-  const sources = await lireSourcesMerge(
-    sujet.worktree,
-    preuve.repo,
-    sujet.base,
-    params.tete,
-    protection.checksRequis,
-  ).catch(() => null);
-  const { issue, check, raison: raisonSources } = evaluerSources(sources, checksAttendus);
-  const actuelle = lire(db, daemon.boucleId)?.etat;
-  if (actuelle?.phase !== 'merge_en_cours' || actuelle.tete !== params.tete)
-    throw new AidHttpError(409, 'Boucle arrêtée ou tête modifiée');
-  if (params.strategie !== 'merge' && params.strategie !== 'squash')
-    throw new AidHttpError(409, 'Stratégie de merge invalide');
-  try {
-    if (issue !== true) {
-      const raison =
-        raisonSources ??
-        (issue === 'illisible'
-          ? 'illisible'
-          : issue === 'attendre'
-            ? 'en attente'
-            : 'non conforme');
-      throw new AidHttpError(
-        409,
-        check ? `Check ${check} : source ou résultat ${raison}` : 'Sources des checks illisibles',
-        { condition: 'sources' },
+  // 77.6.3a (D77.6-r) : en mode vps, ni strict ni sources, mais le ruleset et le verdict signé.
+  const modeCi = etat.etapes.at(-1)!.modeCi;
+  const vps = modeCi?.ci === 'vps' ? modeCi : null;
+  const garde = typeof vps?.garde === 'object' && vps.garde?.type === 'aid' ? vps.garde : null;
+  let protection: Awaited<ReturnType<typeof lireProtection>> | null = null;
+  if (!vps) {
+    protection = await lireProtection(sujet.worktree, preuve.repo, sujet.base);
+    if (!protection.strict) throw new AidHttpError(409, 'Protection stricte absente');
+  }
+  const corps = async () => {
+    // D77.6-aa : en mode vps, les règles sont relues sous le verrou, avant main.
+    if (vps && !garde) {
+      const regles = await lireReglesBase(sujet.worktree, preuve.repo, sujet.base).catch(
+        () => null,
       );
+      if (!regles) throw new AidHttpError(409, RULESET_ILLISIBLE);
+      if (!REGLES_TRANSITION.every((type) => regles.regles.includes(type)))
+        throw new AidHttpError(409, RULESET_INCOMPLET);
     }
-    await gh(
-      sujet.worktree,
-      'pr',
-      'merge',
-      String(params.pr),
-      `--${params.strategie}`,
-      '--match-head-commit',
-      params.tete,
-      '--body',
-      '```aid-preuve/1\n' + JSON.stringify(preuve) + '\n```',
-    );
-  } catch (erreur) {
-    if (erreur instanceof Error)
-      db.prepare(
-        `
+    // D77.6-z : la base effective de la PR, celle que `gh pr merge` vise.
+    if (vps) {
+      const vue = await gh(sujet.worktree, 'pr', 'view', String(params.pr), '--json', 'baseRefName')
+        .then((sortie) => JSON.parse(sortie) as PrMerge)
+        .catch(() => null);
+      if (!vue) throw new AidHttpError(409, BASE_PR_ILLISIBLE);
+      if (vue.baseRefName !== sujet.base) throw new AidHttpError(409, BASE_PR_MODIFIEE);
+    }
+    if ((await lireRefDistante(sujet.worktree, `refs/heads/${sujet.base}`)) !== preuve.base)
+      throw new AidHttpError(409, 'La base a changé');
+    const sources = vps
+      ? null
+      : await lireSourcesMerge(
+          sujet.worktree,
+          preuve.repo,
+          sujet.base,
+          params.tete,
+          protection!.checksRequis,
+        ).catch(() => null);
+    const {
+      issue,
+      check,
+      raison: raisonSources,
+    } = vps ? { issue: true } : evaluerSources(sources, checksAttendus);
+    const verdict = vps
+      ? await refusVerdict(db, daemon.boucleId, sujet.worktree, params.tete, preuve.base, vps)
+      : null;
+    const actuelle = lire(db, daemon.boucleId)?.etat;
+    if (actuelle?.phase !== 'merge_en_cours' || actuelle.tete !== params.tete)
+      throw new AidHttpError(409, 'Boucle arrêtée ou tête modifiée');
+    if (params.strategie !== 'merge' && params.strategie !== 'squash')
+      throw new AidHttpError(409, 'Stratégie de merge invalide');
+    try {
+      if (verdict?.refus) throw new AidHttpError(409, verdict.refus);
+      if (issue !== true) {
+        const raison =
+          raisonSources ??
+          (issue === 'illisible'
+            ? 'illisible'
+            : issue === 'attendre'
+              ? 'en attente'
+              : 'non conforme');
+        throw new AidHttpError(
+          409,
+          check ? `Check ${check} : source ou résultat ${raison}` : 'Sources des checks illisibles',
+          { condition: 'sources' },
+        );
+      }
+      // D77.6-y : la date de la garde aid, réévaluée juste avant le merge.
+      if (garde && !gardeAidEnVigueur(garde.jusqu_au, Date.now()))
+        throw new AidHttpError(409, GARDE_AID_EXPIREE);
+      // D77.6-ap : après toutes les lectures asynchrones, le maximum partagé du couple (dépôt,
+      // tête) est relu ; une autre boucle a pu y mémoriser un verdict plus récent entre-temps.
+      // D77.6-av : le maximum en mémoire compte aussi ; une lecture de la base en erreur refuse.
+      if (vps && verdict && verdict.refus === null) {
+        let dernier: string | null;
+        try {
+          dernier = maximumVerdictLu(db, `${vps.id}/${params.tete}`);
+        } catch {
+          throw new AidHttpError(409, VERDICT_PLUS_RECENT);
+        }
+        if (dernier !== null && !(Date.parse(dernier) <= Date.parse(verdict.jugeLe)))
+          throw new AidHttpError(409, VERDICT_PLUS_RECENT);
+      }
+      // D77.6-ad : la marque d'AID, persistée avant l'appel ; seule elle lui attribue le merge.
+      // D77.6-al : elle porte la tentative courante et remplace la précédente.
+      if (vps)
+        db.prepare(
+          "UPDATE boucles SET donnees = json_set(donnees, '$.mergeLance', json(?)) WHERE id = ?",
+        ).run(
+          JSON.stringify({ tete: params.tete, tentative: etat.etapes.at(-1)!.tentative }),
+          daemon.boucleId,
+        );
+      await gh(
+        sujet.worktree,
+        'pr',
+        'merge',
+        String(params.pr),
+        `--${params.strategie}`,
+        '--match-head-commit',
+        params.tete,
+        '--body',
+        '```aid-preuve/1\n' + JSON.stringify(preuve) + '\n```',
+      );
+    } catch (erreur) {
+      // D77.6-at : en mode vps, seule la tentative exécutée reçoit son erreur.
+      if (erreur instanceof Error && vps)
+        db.prepare(
+          `
+        UPDATE boucle_etapes SET donnees = json_set(donnees, '$.erreurMerge', ?)
+        WHERE boucle_id = ? AND type = 'merge' AND tentative = ?
+      `,
+        ).run(raisonFixe(erreur), daemon.boucleId, etat.etapes.at(-1)!.tentative);
+      else if (erreur instanceof Error)
+        db.prepare(
+          `
         UPDATE boucle_etapes SET donnees = json_set(donnees, '$.erreurMerge', ?)
         WHERE boucle_id = ? AND type = 'merge'
       `,
-      ).run(erreur.message, daemon.boucleId);
-    throw erreur;
-  }
+        ).run(erreur.message, daemon.boucleId);
+      throw erreur;
+    }
+  };
+  return vps ? avecVerrouMerge(`${preuve.repo.toLowerCase()}\0${sujet.base}`, corps) : corps();
 }

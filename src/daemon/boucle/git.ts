@@ -44,7 +44,7 @@ export function environnementGate(temporaire?: string): NodeJS.ProcessEnv {
   };
 }
 
-const protectionsGit = [
+export const protectionsGit = [
   '-c',
   'core.useReplaceRefs=false',
   '-c',
@@ -55,17 +55,20 @@ const protectionsGit = [
   'protocol.ext.allow=never',
 ];
 
-function executerGit(
+function lancerGit(
   depot: string,
   args: string[],
   env: NodeJS.ProcessEnv,
   timeout: number,
-  entree?: string,
-  signal?: AbortSignal,
-): Promise<string> {
+  entree: string | undefined,
+  signal: AbortSignal | undefined,
+  executable: string,
+  octets: boolean,
+  tampon = 64 * 1024 * 1024,
+): Promise<string | Buffer> {
   return new Promise((resoudre, rejeter) => {
     const enfant = execFile(
-      'git',
+      executable,
       [...protectionsGit, ...args],
       {
         cwd: depot,
@@ -73,7 +76,9 @@ function executerGit(
         timeout,
         signal,
         killSignal: 'SIGKILL',
-        maxBuffer: 64 * 1024 * 1024,
+        maxBuffer: tampon,
+        // Sans encodage, stdout est rendu en octets (Buffer).
+        encoding: octets ? null : 'utf8',
       },
       (erreur, stdout) => (erreur ? rejeter(erreur) : resoudre(stdout)),
     );
@@ -82,11 +87,31 @@ function executerGit(
   });
 }
 
+function executerGit(
+  depot: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeout: number,
+  entree?: string,
+  signal?: AbortSignal,
+  executable = 'git',
+): Promise<string> {
+  return lancerGit(depot, args, env, timeout, entree, signal, executable, false) as Promise<string>;
+}
+
+/**
+ * 77.6.3a (D77.6-aj) : l'environnement des parcours d'ascendance du mode vps, sans grafts ni
+ * objets de remplacement.
+ */
+export const ENV_ASCENDANCE = { GIT_GRAFT_FILE: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' };
+
 export function gitBoucle(
   depot: string,
   args: string[],
   entree?: string,
   signal?: AbortSignal,
+  executable?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   const lectureLongue =
     (args[0] === 'worktree' && args[1] === 'add') ||
@@ -94,11 +119,35 @@ export function gitBoucle(
   return executerGit(
     depot,
     ['-c', 'credential.helper=', '-c', 'core.sshCommand=false', ...args],
-    { ...environnementGate(), ...configGitGlobale() },
+    { ...environnementGate(), ...configGitGlobale(), ...env },
     lectureLongue ? 60_000 : 10_000,
     entree,
     signal,
+    executable,
   );
+}
+
+/**
+ * 77.6.3a (D77.6-ay) : comme `gitBoucle`, mais rend les octets exacts de stdout, sans décodage
+ * (lecture d'objets dont l'empreinte est recalculée). D77.6-bi : `tampon` borne la sortie lue.
+ */
+export function gitBoucleOctets(
+  depot: string,
+  args: string[],
+  executable = 'git',
+  tampon?: number,
+): Promise<Buffer> {
+  return lancerGit(
+    depot,
+    ['-c', 'credential.helper=', '-c', 'core.sshCommand=false', ...args],
+    { ...environnementGate(), ...configGitGlobale() },
+    10_000,
+    undefined,
+    undefined,
+    executable,
+    true,
+    tampon,
+  ) as Promise<Buffer>;
 }
 
 export function lireManifesteBase(depot: string, base: string): string | undefined {
@@ -129,7 +178,7 @@ const adressesDistantes = [
 ];
 
 // La livraison est un acte du daemon et utilise ses identifiants Git.
-export function gitLivraison(depot: string, args: string[]): Promise<string> {
+export function gitLivraison(depot: string, args: string[], executable?: string): Promise<string> {
   const env: NodeJS.ProcessEnv = { ...process.env, ...configGitGlobale() };
   for (const nom of Object.keys(env)) {
     if (
@@ -139,7 +188,7 @@ export function gitLivraison(depot: string, args: string[]): Promise<string> {
     )
       delete env[nom];
   }
-  return executerGit(depot, args, env, 120_000);
+  return executerGit(depot, args, env, 120_000, undefined, undefined, executable);
 }
 
 export async function lireBaseDistante(depot: string, base: string): Promise<string> {
