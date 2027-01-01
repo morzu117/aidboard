@@ -160,7 +160,7 @@ test('boîte : pastilles, filtre replié, vu/décidé et réponse sur le mesh du
   await waitFor(() =>
     expect(posts(h).some((c) => c.url === '/api/mesh/perso/dm/1/seen')).toBe(true),
   );
-  fireEvent.click(within(article).getByText('Répondre (à blanc)'));
+  fireEvent.click(within(article).getByRole('button', { name: 'Répondre' }));
   fireEvent.change(screen.getByLabelText('Texte'), { target: { value: 'Réponse' } });
   fireEvent.click(screen.getByText("Voir l'aperçu"));
   const section = await screen.findByRole('region', { name: 'Aperçu' });
@@ -540,7 +540,7 @@ test('board perso : la carte conserve son mesh et sa note vise perso ; le sélec
   const lien = await screen.findByRole('link', { name: /Carte perso/ });
   expect(lien.getAttribute('href')).toBe('/board/cartes/12?mesh=perso');
   fireEvent.click(lien);
-  fireEvent.click(await screen.findByText('Écrire une note (à blanc)'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Écrire une note' }));
   fireEvent.change(screen.getByLabelText('Texte'), { target: { value: 'Note perso' } });
   fireEvent.click(screen.getByText("Voir l'aperçu"));
   await screen.findByText('Résumé exact');
@@ -553,7 +553,7 @@ test('board perso : la carte conserve son mesh et sa note vise perso ; le sélec
   );
   fireEvent.click(screen.getByText('Fermer'));
   fireEvent.change(screen.getByLabelText('Mesh'), { target: { value: 'principal' } });
-  await waitFor(() => expect(screen.queryByText('Écrire une note (à blanc)')).toBeNull());
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Écrire une note' })).toBeNull());
   expect(h.calls.some((c) => c.url === '/api/board/cards/12')).toBe(false);
 });
 

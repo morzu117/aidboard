@@ -205,10 +205,11 @@ test.each(['Texte', 'Kind', 'Pair'])('modifier %s efface l’aperçu', async (ch
 test('Swarph : absent sans mesh, choix DM ou canal avec champs vides', async () => {
   setup(<Swarph />, snapshot());
   await screen.findByText('Connecter cet A-I-D à swarph');
-  expect(screen.queryByRole('button', { name: 'Écrire au mesh (à blanc)' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Écrire au mesh' })).toBeNull();
   cleanup();
   setup(<Swarph />, snapshot({ mesh }));
-  await userEvent.click(await screen.findByRole('button', { name: 'Écrire au mesh (à blanc)' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Écrire au mesh' }));
+  expect(screen.getByRole('dialog', { name: 'Écrire au mesh' })).toBeTruthy();
   expect(screen.getByLabelText('Pair')).toHaveProperty('value', '');
   expect(screen.getByLabelText('Texte')).toHaveProperty('value', '');
   await userEvent.selectOptions(screen.getByLabelText('Destination'), 'canal.poster');
@@ -250,7 +251,8 @@ test.each([null, 'fil-inexploitable', '12345678-1234-1234-1234-123456789abc'])(
         }),
       },
     );
-    await userEvent.click(await screen.findByRole('button', { name: 'Répondre (à blanc)' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Répondre' }));
+    expect(screen.getByRole('dialog', { name: 'Écrire au mesh' })).toBeTruthy();
     expect(screen.getByLabelText('Pair')).toHaveProperty('value', 'pair-test');
     expect(screen.getByLabelText('Kind')).toHaveProperty('value', 'answer');
     await voir();
@@ -612,19 +614,23 @@ test('56.6 : une note confirmée conserve un seul statut métier', async () => {
   expect(screen.queryByText('Exécutée')).toBeNull();
 });
 
+const meshActif = snapshot({
+  mesh: { ...mesh, state: { ...mesh.state, proxyConfigure: true, ecritures: true } },
+});
+// L'envoi est réel : aucune trace de « à blanc », quelle que soit la casse, ni dans le texte
+// affiché (titre compris) ni dans le nom accessible du dialogue.
+function sansABlanc() {
+  expect(screen.queryAllByText(/à blanc/i).map((e) => e.textContent)).toEqual([]);
+  expect(screen.queryByRole('dialog', { name: /à blanc/i })).toBeNull();
+}
+
 test.each(['dm.envoyer', 'carte.note', 'canal.poster'] as const)(
   'D-AB-1 : proxy configuré et écritures permises, %s : l’aperçu prévient que l’envoi est réel',
   async (action) => {
-    ouvrir(
-      action,
-      undefined,
-      snapshot({
-        mesh: { ...mesh, state: { ...mesh.state, proxyConfigure: true, ecritures: true } },
-      }),
-    );
+    ouvrir(action, undefined, meshActif);
     await voir();
     expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
-    expect(screen.queryByText(/À blanc/)).toBeNull();
+    sansABlanc();
     expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', false);
   },
 );
@@ -633,14 +639,28 @@ test('D-AB-1 bis : état du mesh inconnu, l’aperçu prévient que l’envoi es
   ouvrir('dm.envoyer', undefined, snapshot());
   await voir();
   expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
-  expect(screen.queryByText(/À blanc/)).toBeNull();
+  sansABlanc();
+  expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', false);
 });
 
-test('D-AB-2 : proxy non configuré, « À blanc » exact sans promesse', async () => {
-  ouvrir('dm.envoyer', undefined, snapshot({ mesh }));
+test('D-AB-2 : proxy non configuré selon l’état local, Envoyer actif et texte de D-AB-1, « À blanc » après un 409 proxy_absent', async () => {
+  // proxyConfigure: false peut être périmé (daemon redémarré avec un proxy) : le bouton reste
+  // actif, donc l'encart ne dit pas « À blanc » tant que le serveur n'a pas répondu proxy_absent.
+  const h = ouvrir('dm.envoyer', undefined, snapshot({ mesh }));
+  h.respond.set('POST /api/swarph/ecrire/envoyer', json(409, { error: 'proxy_absent' }));
   await voir();
+  expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
+  sansABlanc();
+  expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', false);
+  await userEvent.click(screen.getByRole('button', { name: 'Envoyer' }));
   expect(await screen.findByText(A_BLANC)).toBeTruthy();
   expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', true);
+  expect(
+    screen.getByText(
+      "Le proxy de ta cellule n'est pas configuré. Rien ne peut partir ; l'aperçu reste disponible.",
+    ),
+  ).toBeTruthy();
 });
 
 test('D-AB-2 : lecture seule, « À blanc » exact et bandeau inchangé', async () => {
@@ -657,16 +677,11 @@ test('D-AB-2 : lecture seule, « À blanc » exact et bandeau inchangé', async 
   ).toBeTruthy();
   expect(await screen.findByText(A_BLANC)).toBeTruthy();
   expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', true);
 });
 
 test('D-AB-2 : après un 409 proxy_absent, « À blanc » exact et bandeau inchangé', async () => {
-  const h = ouvrir(
-    'dm.envoyer',
-    undefined,
-    snapshot({
-      mesh: { ...mesh, state: { ...mesh.state, proxyConfigure: true, ecritures: true } },
-    }),
-  );
+  const h = ouvrir('dm.envoyer', undefined, meshActif);
   h.respond.set('POST /api/swarph/ecrire/envoyer', json(409, { error: 'proxy_absent' }));
   await voir();
   await userEvent.click(await screen.findByRole('button', { name: 'Envoyer' }));
@@ -679,26 +694,80 @@ test('D-AB-2 : après un 409 proxy_absent, « À blanc » exact et bandeau incha
   expect(screen.queryByText(ENVOI_REEL)).toBeNull();
 });
 
-test('D-AB-4 : la promesse « L’envoi viendra avec le proxy local » a disparu de web/src et src', () => {
+test.each(['dm.envoyer', 'carte.note', 'canal.poster'] as const)(
+  'D-AB-5 : %s, le dialogue s’appelle « Écrire au mesh »',
+  (action) => {
+    ouvrir(action, undefined, meshActif);
+    const dialogue = screen.getByRole('dialog', { name: 'Écrire au mesh' });
+    expect(dialogue.querySelector('h2')?.textContent).toBe('Écrire au mesh');
+    sansABlanc();
+  },
+);
+
+test('D-AB-5 : « Créer la carte » garde son titre', () => {
+  ouvrir('carte.creer', undefined, meshActif);
+  expect(screen.getByRole('dialog', { name: 'Créer la carte' })).toBeTruthy();
+});
+
+test('D-AB-6 : après un envoi réussi, ni le texte de D-AB-1 ni celui de D-AB-2', async () => {
+  const h = ouvrir('dm.envoyer', undefined, meshActif);
+  h.respond.set(
+    'POST /api/swarph/ecrire/envoyer',
+    json(200, { code: 'succes', id: 12, open_obligations: [] }),
+  );
+  await voir();
+  expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
+  await userEvent.click(screen.getByRole('button', { name: 'Envoyer' }));
+  expect(await screen.findByText('Parti.')).toBeTruthy();
+  expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+  expect(screen.queryByText(A_BLANC)).toBeNull();
+});
+
+test('D-AB-6 : pendant l’attente de la confirmation, ni le texte de D-AB-1 ni celui de D-AB-2', async () => {
+  const h = ouvrir('dm.envoyer', undefined, meshActif);
+  const demande = {
+    id: 'demande-attente',
+    classe: 'defaut',
+    resume: 'DM',
+    echeance: 1,
+    etat: 'ouverte',
+    resultat: null,
+  };
+  h.respond.set('POST /api/swarph/ecrire/envoyer', json(202, { confirmation: demande.id }));
+  h.respond.set('GET /api/confirmations', json(200, { ouvertes: [demande], recentes: [] }));
+  await voir();
+  expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
+  await userEvent.click(screen.getByRole('button', { name: 'Envoyer' }));
+  expect(await screen.findByText('En attente de ta confirmation sur le téléphone.')).toBeTruthy();
+  expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+  expect(screen.queryByText(A_BLANC)).toBeNull();
+});
+
+test('D-AB-4 : ni la promesse « L’envoi viendra avec le proxy local » ni « (à blanc) » dans web/ et src/', () => {
   // Sous jsdom, import.meta.url n'est pas une URL file: ; vitest tourne à la racine du dépôt.
   const racine = process.cwd() + sep;
-  const fichiers: string[] = [];
-  const parcourir = (dossier: string) => {
+  const parcourir = (dossier: string, fichiers: string[] = []) => {
     for (const entree of readdirSync(dossier, { withFileTypes: true })) {
+      if (entree.name === 'node_modules') continue;
       const chemin = join(dossier, entree.name);
-      if (entree.isDirectory()) parcourir(chemin);
+      if (entree.isDirectory()) parcourir(chemin, fichiers);
       else if (entree.isFile()) fichiers.push(chemin);
     }
+    return fichiers;
   };
-  parcourir(join(racine, 'web', 'src'));
-  parcourir(join(racine, 'src'));
-  expect(fichiers.length).toBeGreaterThan(0);
-  const formes = ["L'envoi", 'L&apos;envoi', 'L’envoi'].map(
+  const web = parcourir(join(racine, 'web'));
+  const src = parcourir(join(racine, 'src'));
+  // Une racine mal résolue ou vide ne doit pas faire passer le test à tort.
+  expect(web.length).toBeGreaterThan(0);
+  expect(src.length).toBeGreaterThan(0);
+  expect(web.some((f) => f.endsWith(join('web', 'src', 'ui', 'EcrireAuMesh.tsx')))).toBe(true);
+  expect(src.some((f) => f.endsWith(join('src', 'shared', 'ecritures.ts')))).toBe(true);
+  const promesses = ["L'envoi", 'L&apos;envoi', 'L’envoi'].map(
     (d) => `${d} viendra avec le proxy local`,
   );
-  const fautifs = fichiers.filter((f) => {
+  const fautifs = [...web, ...src].filter((f) => {
     const contenu = readFileSync(f, 'utf8');
-    return formes.some((forme) => contenu.includes(forme));
+    return promesses.some((p) => contenu.includes(p)) || /\(à blanc\)/i.test(contenu);
   });
   expect(fautifs.map((f) => f.slice(racine.length))).toEqual([]);
 });
