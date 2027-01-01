@@ -41,7 +41,13 @@ export interface AidConfig {
   structural: StructuralConfig;
   mesh: MeshConfig;
   meshes: Record<string, ConfigMeshNomme>;
-  github: { bin: string; depots: Record<string, ModeDepotCi>; signataires?: string };
+  github: {
+    bin: string;
+    depots: Record<string, ModeDepotCi>;
+    signataires?: string;
+    /** D77.6-bd : l'empreinte `SHA256:…` de la clé de `signataires`, lue au chargement. */
+    empreinteCle?: string;
+  };
   agents: AgentsConfig;
   artefacts: ArtefactsConfig;
   modeHost: ModeHostConfig;
@@ -234,6 +240,9 @@ function lireDepotsCi(raw: unknown): Record<string, ModeDepotCi> {
     // D77.6-h : aidboard est jugé par les check runs, sans refs/aid-ci/ ; en vps il attendrait sans fin.
     if (ci === 'vps' && cle.split('/')[1]!.toLowerCase() === 'aidboard')
       throw new ConfigError(`config.yaml : ${nom} : aidboard reste en mode gh`);
+    // D77.6-bc : l'id désigne le dépôt inscrit au VPS ; deux dépôts ne le partagent pas.
+    if (id !== undefined && Object.values(depots).some((autre) => autre.id === id))
+      throw new ConfigError(`config.yaml : github.depots : id en double : ${id as string}`);
     depots[cle] = id === undefined ? { ci } : { ci, id: id as string };
     if (garde !== undefined) depots[cle] = { ...depots[cle]!, garde: lireGarde(garde, ci, nom) };
   }
@@ -262,8 +271,11 @@ function lireGarde(garde: unknown, ci: 'gh' | 'vps', nom: string): GardeDepot {
   return { type, jusqu_au };
 }
 
-/** D77.6-q : le fichier `allowedSigners` est lu au chargement ; une seule clé ed25519. */
-function lireSignataires(raw: unknown): string {
+/**
+ * D77.6-q : le fichier `allowedSigners` est lu au chargement ; une seule clé ed25519.
+ * D77.6-bd : son empreinte est rendue avec le chemin, et figée jusqu'au redémarrage.
+ */
+function lireSignataires(raw: unknown): { signataires: string; empreinteCle: string } {
   const erreur = new ConfigError(
     'config.yaml : github.signataires est le chemin absolu d\'un fichier allowedSigners à une seule entrée `<principal> namespaces="git" ssh-ed25519 <clé>`',
   );
@@ -274,8 +286,9 @@ function lireSignataires(raw: unknown): string {
   } catch {
     throw erreur;
   }
-  if (!empreinteSignataires(texte)) throw erreur;
-  return raw;
+  const empreinteCle = empreinteSignataires(texte);
+  if (!empreinteCle) throw erreur;
+  return { signataires: raw, empreinteCle };
 }
 
 function positiveInt(v: unknown, name: string, max = Number.MAX_SAFE_INTEGER): number {
@@ -359,7 +372,7 @@ export function parseConfig(text: string, avertir?: (message: string) => void): 
     if (doc.github.depots !== undefined) cfg.github.depots = lireDepotsCi(doc.github.depots);
     // Après github.depots : une erreur de dépôt reste nommée comme telle.
     if (doc.github.signataires !== undefined)
-      cfg.github.signataires = lireSignataires(doc.github.signataires);
+      Object.assign(cfg.github, lireSignataires(doc.github.signataires));
     if (
       cfg.github.signataires === undefined &&
       Object.values(cfg.github.depots).some(({ ci }) => ci === 'vps')

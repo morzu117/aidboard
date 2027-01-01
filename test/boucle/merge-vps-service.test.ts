@@ -877,7 +877,9 @@ describe('main.ts : modeCi injecté seulement si un dépôt est en vps', () => {
     });
     expect(modeCi).toBeTypeOf('function');
     for (const depot of ['Exemple/Depot', 'exemple/depot', 'EXEMPLE/depot', 'exemple/DEPOT'])
-      expect(modeCi!(depot), depot).toEqual({ ci: 'vps', id, signataires });
+      // D77.6-bd : la configuration de ce montage ne porte pas d'empreinte ; le mode en porte
+      // une vide, à laquelle aucune clé n'est égale.
+      expect(modeCi!(depot), depot).toEqual({ ci: 'vps', id, signataires, empreinteCle: '' });
     expect(modeCi!('Exemple/Autre')).toEqual({ ci: 'gh' });
     expect(modeCi!('exemple/inconnu')).toEqual({ ci: 'gh' });
     expect(modeCi!(null)).toEqual({ ci: 'gh' });

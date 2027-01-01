@@ -99,6 +99,13 @@ export type ModeCi =
       garde?: 'ruleset' | { type: 'aid'; jusqu_au: string };
     };
 
+/**
+ * Le mode figé à `merge_demarre`. D77.6-bd : en vps, il porte aussi l'empreinte de la clé lue au
+ * chargement de la configuration, comparée à celle du fichier à chaque vérification.
+ */
+export type ModeCiFige =
+  Extract<ModeCi, { ci: 'gh' }> | (Extract<ModeCi, { ci: 'vps' }> & { empreinteCle?: string });
+
 export interface Tentative {
   type: Etape | 'triage' | 'merge';
   sousEtat?: SousEtatMerge;
@@ -134,7 +141,7 @@ export interface Tentative {
   erreurMerge?: string;
   tentativeMerge?: boolean;
   /** 77.6.1 (D77.6-f) : source de la condition `ci`, figée à `merge_demarre`. Absente : `gh`. */
-  modeCi?: ModeCi;
+  modeCi?: ModeCiFige;
   categories?: string[];
   route?: 'dev' | 'humain' | 'livraison';
   mesures?: MesuresEtape;
@@ -217,7 +224,7 @@ export type EvenementBoucle =
   | { type: 'revue_terminee'; tete: string; issue?: 'pass' | 'fail' }
   | { type: 'tete_modifiee'; tete: string }
   | { type: 'triage_termine'; categories: string[] }
-  | { type: 'merge_demarre'; modeCi?: ModeCi }
+  | { type: 'merge_demarre'; modeCi?: ModeCiFige }
   | { type: 'merge_termine' }
   | { type: 'merge_avance'; sousEtat: SousEtatMerge }
   | { type: 'merge_refuse'; conditions: ConditionRefusee[] };

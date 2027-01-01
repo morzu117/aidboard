@@ -1,7 +1,7 @@
 import { sonderBwrap } from './isolation/sonde.js';
 import { resolveOnPath } from './pty/spawn.js';
 import { ServiceBoucle, TAILLE_MAX_REPONSE_BOUCLE } from './boucle/service.js';
-import type { ModeCi } from './boucle/etat.js';
+import type { ModeCiFige } from './boucle/etat.js';
 import { MeshRegistry } from './mesh/registre.js';
 import { ServiceCommandant } from './commandant/service.js';
 import { notifierCommandant } from './push/commandant.js';
@@ -379,7 +379,7 @@ export async function startDaemon(
       // 77.6.1 (D77.6-e) : un dépôt absent de github.depots reste en gh. Sans aucun dépôt en
       // vps, modeCi n'est pas injecté : aucun appel git de plus en mode gh.
       ...(Object.values(config.github.depots).some(({ ci }) => ci === 'vps') && {
-        modeCi: (depotGitHub: string | null): ModeCi => {
+        modeCi: (depotGitHub: string | null): ModeCiFige => {
           // Comparaison en minuscules des deux côtés, comme GitHub.
           const entree = Object.entries(config.github.depots).find(
             ([cle]) => cle.toLowerCase() === depotGitHub?.toLowerCase(),
@@ -390,6 +390,9 @@ export async function startDaemon(
                 ci: 'vps',
                 id: entree.id,
                 signataires: config.github.signataires ?? '',
+                // D77.6-bd : l'empreinte lue au chargement, comparée à chaque vérification ;
+                // absente, aucune clé ne peut lui être égale.
+                empreinteCle: config.github.empreinteCle ?? '',
                 ...(entree.garde && { garde: entree.garde }),
               }
             : { ci: 'gh' };

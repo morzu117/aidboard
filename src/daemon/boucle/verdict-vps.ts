@@ -6,12 +6,13 @@ import {
   type JobVerdict,
 } from '../../../ci/verdict-depot-schema.js';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { Db } from '../db.js';
 import { empreinteSignataires } from '../signataires.js';
-import { gitBoucle, gitLivraison, protectionsGit } from './git.js';
+import { gitBoucle, gitBoucleOctets, gitLivraison, protectionsGit } from './git.js';
 import { depotValide, lireRefDistante, shaValide } from './mergeur.js';
 
 /**
@@ -36,7 +37,9 @@ export type LectureVerdictVps =
 /** Taille maximale de `verdict.json`, lue avant le contenu (§9 a). */
 const TAILLE_MAX_VERDICT = 1024 * 1024;
 
-const ARBRE_VERDICT = /^100644 blob ([0-9a-f]{40})\tverdict\.json\n$/;
+// L'arbre du verdict en octets : une seule entrée, `100644 verdict.json\0`, puis l'oid binaire.
+const ENTREE_ARBRE_VERDICT = Buffer.from('100644 verdict.json\0');
+const TAILLE_OID = 20;
 
 class VerdictIllisible extends Error {}
 
@@ -64,6 +67,14 @@ export const RAISON_SIGNATURE = 'Signature du verdict invalide.';
 export const RAISON_SIGNATAIRES = 'Signataires du verdict illisibles.';
 export const RAISON_GIT = 'Git du verdict introuvable.';
 export const RAISON_REJEU = 'Verdict plus ancien que le dernier lu.';
+/** D77.6-ay : un objet lu dont l'empreinte recalculée n'est pas son oid. */
+export const RAISON_ALTERE = 'Objet du verdict altéré.';
+/** D77.6-ba : `juge_le` au-delà de maintenant + MARGE_FUTUR. */
+export const RAISON_FUTUR = 'Verdict daté dans le futur.';
+/** D77.6-bd : la clé du fichier n'est plus celle lue au chargement de la configuration. */
+export const RAISON_CLE_CHANGEE = 'Clé de signature changée depuis le démarrage.';
+
+const MARGE_FUTUR = 10 * 60_000;
 
 // Le PATH maîtrisé de `verify-commit` : ssh-keygen y est pris, jamais dans le PATH du processus.
 const PATH_SIGNATURE = '/usr/bin:/bin';
@@ -75,6 +86,25 @@ const GIT_FIXE = '/usr/bin/git';
 
 const lireObjet = (depot: string, args: string[]) =>
   gitBoucle(depot, args, undefined, undefined, GIT_FIXE);
+
+/** L'oid sha1 d'un objet git, d'après son type et ses octets (copie de `ci/publieur-depots.ts`). */
+function sha1Objet(type: string, octets: Buffer): string {
+  return createHash('sha1')
+    .update(Buffer.concat([Buffer.from(`${type} ${octets.length}\0`), octets]))
+    .digest('hex');
+}
+
+/**
+ * D77.6-ay : les octets de l'objet `oid`, lus par le git fixe et rattachés à leur oid avant
+ * toute analyse : `cat-file` ne recalcule pas l'empreinte d'un objet libre réécrit.
+ */
+async function lireObjetVerifie(depot: string, type: string, oid: string, raison: string) {
+  const octets = await etape(raison, () =>
+    gitBoucleOctets(depot, ['cat-file', type, oid], GIT_FIXE),
+  );
+  exiger(sha1Objet(type, octets) === oid, RAISON_ALTERE);
+  return octets;
+}
 
 /**
  * D77.6-af : l'empreinte de l'unique ligne de succès SSH de `verify-commit`, sur stdout et
@@ -98,13 +128,20 @@ export function empreinteSignatureSsh(stdout: string, stderr: string): string | 
  * signature, pas d'après `gpg.format`) ; ni configuration système ou globale, ni PATH du
  * compte. Le succès exige le code 0 ET l'empreinte de la clé du fichier.
  */
-async function verifierSignature(depot: string, commit: string, signataires: unknown) {
+async function verifierSignature(
+  depot: string,
+  commit: string,
+  signataires: unknown,
+  empreinteCle: string | undefined,
+) {
   const attendue = await etape(RAISON_SIGNATAIRES, async () =>
     typeof signataires === 'string' && isAbsolute(signataires)
       ? empreinteSignataires(await readFile(signataires, 'utf8'))
       : null,
   );
   exiger(attendue, RAISON_SIGNATAIRES);
+  // D77.6-bd : l'empreinte relue du fichier est celle figée au chargement de la configuration.
+  exiger(empreinteCle === undefined || attendue === empreinteCle, RAISON_CLE_CHANGEE);
   const sshKeygen = PATH_SIGNATURE.split(':')
     .map((dossier) => join(dossier, 'ssh-keygen'))
     .find((chemin) => existsSync(chemin));
@@ -159,13 +196,15 @@ async function formatSha1(depot: string): Promise<boolean> {
  * Lit le verdict publié par le VPS dans `refs/aid-ci/<tête>` d'`origin` (D77.6-b).
  * Le commit est récupéré par son SHA : aucune ref locale créée, `FETCH_HEAD` intact.
  * 77.6.3a : sa signature est vérifiée avant toute lecture de son arbre (D77.6-q). Toute la
- * lecture passe par le git fixe, vérifié avant tout autre appel (D77.6-ah).
+ * lecture passe par le git fixe, vérifié avant tout autre appel (D77.6-ah). Chaque objet lu est
+ * rattaché à son oid (D77.6-ay). `empreinteCle`, figée au chargement de la configuration, est
+ * comparée à celle du fichier `signataires` à chaque lecture (D77.6-bd).
  * Ne lève jamais : toute erreur rend `illisible` (§9 b).
  */
 export async function lireVerdictVps(
   depot: string,
   tete: string,
-  { id, signataires }: { id: string; signataires: string },
+  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle?: string },
   memoriser?: (jugeLe: string) => void,
 ): Promise<LectureVerdictVps> {
   try {
@@ -198,21 +237,21 @@ export async function lireVerdictVps(
     );
 
     await exigerType(depot, commit, 'commit', 'Commit de verdict illisible.');
-    await verifierSignature(depot, commit, signataires);
-    const objet = await etape('Commit de verdict illisible.', () =>
-      lireObjet(depot, ['cat-file', 'commit', commit]),
-    );
-    const entetes = objet.split('\n\n', 1)[0]!.split('\n');
+    await verifierSignature(depot, commit, signataires, empreinteCle);
+    const objet = await lireObjetVerifie(depot, 'commit', commit, 'Commit de verdict illisible.');
+    const entetes = objet.toString('utf8').split('\n\n', 1)[0]!.split('\n');
     exiger(!entetes.some((ligne) => ligne.startsWith('parent ')), 'Commit de verdict avec parent.');
     const arbre = /^tree ([0-9a-f]{40})$/.exec(entetes[0] ?? '')?.[1];
     exiger(arbre, 'Commit de verdict illisible.');
     await exigerType(depot, arbre, 'tree', 'Arbre du verdict illisible.');
 
-    const entrees = await etape('Arbre du verdict illisible.', () =>
-      lireObjet(depot, ['ls-tree', arbre]),
+    const entrees = await lireObjetVerifie(depot, 'tree', arbre, 'Arbre du verdict illisible.');
+    exiger(
+      entrees.length === ENTREE_ARBRE_VERDICT.length + TAILLE_OID &&
+        entrees.subarray(0, ENTREE_ARBRE_VERDICT.length).equals(ENTREE_ARBRE_VERDICT),
+      'Arbre du verdict non conforme.',
     );
-    const blob = ARBRE_VERDICT.exec(entrees)?.[1];
-    exiger(blob, 'Arbre du verdict non conforme.');
+    const blob = entrees.subarray(ENTREE_ARBRE_VERDICT.length).toString('hex');
     await exigerType(depot, blob, 'blob', 'Verdict illisible.');
 
     const taille = Number(
@@ -226,13 +265,11 @@ export async function lireVerdictVps(
       Number.isSafeInteger(taille) && taille >= 0 && taille <= TAILLE_MAX_VERDICT,
       'Verdict trop volumineux.',
     );
-    const texte = await etape('Verdict illisible.', () =>
-      lireObjet(depot, ['cat-file', 'blob', blob]),
-    );
+    const octets = await lireObjetVerifie(depot, 'blob', blob, 'Verdict illisible.');
 
     let entree: unknown;
     try {
-      entree = JSON.parse(texte);
+      entree = JSON.parse(octets.toString('utf8'));
     } catch {
       throw new VerdictIllisible('Verdict qui n’est pas du JSON.');
     }
@@ -241,6 +278,8 @@ export async function lireVerdictVps(
     exiger(verdict.tete === tete, 'Verdict publié pour une autre tête.');
     exiger(verdict.depot === id, 'Verdict d’un autre dépôt.');
     exiger(verdict.juge_par === JUGE_PAR, 'Verdict jugé par un autre que la CI locale.');
+    // D77.6-ba : daté au-delà de la marge, refusé avant la mémorisation.
+    exiger(Date.parse(verdict.juge_le) <= Date.now() + MARGE_FUTUR, RAISON_FUTUR);
     // D77.6-aq : authentifié, le verdict est mémorisé avant la relecture de la ref ; si elle a
     // bougé, il reste refusé, mais le maximum partagé a avancé.
     memoriser?.(verdict.juge_le);

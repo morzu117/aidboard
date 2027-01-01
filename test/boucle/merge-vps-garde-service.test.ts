@@ -642,6 +642,8 @@ describe('main.ts : modeCi porte l’id, les signataires et la garde du dépôt'
         github: {
           bin: '',
           signataires: montage.signataires,
+          // D77.6-bd : l'empreinte lue au chargement, portée par le mode.
+          empreinteCle: montage.vps.empreinte,
           depots: {
             [REPO]: { ci: 'vps', id: ID, garde: { type: 'aid', jusqu_au: '2027-01-08' } },
             'exemple/autre': { ci: 'vps', id: 'autre' },
@@ -658,12 +660,14 @@ describe('main.ts : modeCi porte l’id, les signataires et la garde du dépôt'
       ci: 'vps',
       id: ID,
       signataires: montage.signataires,
+      empreinteCle: montage.vps.empreinte,
       garde: { type: 'aid', jusqu_au: '2027-01-08' },
     });
     expect(modeCi('Exemple/Autre')).toEqual({
       ci: 'vps',
       id: 'autre',
       signataires: montage.signataires,
+      empreinteCle: montage.vps.empreinte,
     });
     expect(modeCi('exemple/gh')).toEqual({ ci: 'gh' });
     expect(modeCi(null)).toEqual({ ci: 'gh' });

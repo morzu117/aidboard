@@ -63,6 +63,9 @@ export interface CiVps {
   empreinteMain: string | null;
   /** 77.6.3a : la raison à texte fixe d'une lecture illisible. */
   raison?: string;
+  /** D77.6-bb : lu, le SHA du commit de verdict et l'empreinte de la clé qui l'a signé. */
+  commit?: string;
+  empreinteCle?: string;
 }
 
 export interface SourcesMerge {

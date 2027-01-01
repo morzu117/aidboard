@@ -55,15 +55,16 @@ export const protectionsGit = [
   'protocol.ext.allow=never',
 ];
 
-function executerGit(
+function lancerGit(
   depot: string,
   args: string[],
   env: NodeJS.ProcessEnv,
   timeout: number,
-  entree?: string,
-  signal?: AbortSignal,
-  executable = 'git',
-): Promise<string> {
+  entree: string | undefined,
+  signal: AbortSignal | undefined,
+  executable: string,
+  octets: boolean,
+): Promise<string | Buffer> {
   return new Promise((resoudre, rejeter) => {
     const enfant = execFile(
       executable,
@@ -75,12 +76,26 @@ function executerGit(
         signal,
         killSignal: 'SIGKILL',
         maxBuffer: 64 * 1024 * 1024,
+        // Sans encodage, stdout est rendu en octets (Buffer).
+        encoding: octets ? null : 'utf8',
       },
       (erreur, stdout) => (erreur ? rejeter(erreur) : resoudre(stdout)),
     );
     enfant.stdin?.on('error', rejeter);
     enfant.stdin?.end(entree);
   });
+}
+
+function executerGit(
+  depot: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeout: number,
+  entree?: string,
+  signal?: AbortSignal,
+  executable = 'git',
+): Promise<string> {
+  return lancerGit(depot, args, env, timeout, entree, signal, executable, false) as Promise<string>;
 }
 
 /**
@@ -109,6 +124,27 @@ export function gitBoucle(
     signal,
     executable,
   );
+}
+
+/**
+ * 77.6.3a (D77.6-ay) : comme `gitBoucle`, mais rend les octets exacts de stdout, sans décodage
+ * (lecture d'objets dont l'empreinte est recalculée).
+ */
+export function gitBoucleOctets(
+  depot: string,
+  args: string[],
+  executable = 'git',
+): Promise<Buffer> {
+  return lancerGit(
+    depot,
+    ['-c', 'credential.helper=', '-c', 'core.sshCommand=false', ...args],
+    { ...environnementGate(), ...configGitGlobale() },
+    10_000,
+    undefined,
+    undefined,
+    executable,
+    true,
+  ) as Promise<Buffer>;
 }
 
 export function lireManifesteBase(depot: string, base: string): string | undefined {

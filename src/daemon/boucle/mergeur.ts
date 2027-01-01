@@ -65,6 +65,35 @@ export async function gh(depot: string, ...args: string[]) {
   }
 }
 
+/**
+ * 77.6.3a (D77.6-az) : en mode vps, GitHub confirme que `tete` contient `main` :
+ * `compare/<main>...<tête>` rend `behind_by === 0` et `merge_base_commit.sha === main`. Toute
+ * réponse absente, illisible ou en erreur rend `false`. Ne lève jamais.
+ */
+export async function ascendanceConfirmee(
+  depot: string,
+  repo: string | undefined,
+  main: string,
+  tete: string,
+): Promise<boolean> {
+  if (!depotValide(repo) || !shaValide(main) || !shaValide(tete)) return false;
+  try {
+    const reponse = JSON.parse(
+      await gh(
+        depot,
+        'api',
+        `repos/${repo}/compare/${main}...${tete}?per_page=1`,
+        // Seuls ces deux champs servent : la liste des fichiers peut dépasser le tampon de sortie.
+        '--jq',
+        '{behind_by: .behind_by, merge_base_commit: {sha: .merge_base_commit.sha}}',
+      ),
+    ) as { behind_by?: unknown; merge_base_commit?: { sha?: unknown } } | null;
+    return reponse?.behind_by === 0 && reponse.merge_base_commit?.sha === main;
+  } catch {
+    return false;
+  }
+}
+
 export interface PrMerge {
   number: number;
   headRefOid: string;
@@ -425,14 +454,14 @@ async function refusVerdict(
   depot: string,
   tete: string,
   main: string,
-  { id, signataires }: { id: string; signataires: string },
+  { id, signataires, empreinteCle }: { id: string; signataires: string; empreinteCle?: string },
 ): Promise<{ refus: string } | { refus: null; jugeLe: string }> {
   // D77.6-w : le contrôle chronologique des conditions ; un verdict vérifié plus récent, même
   // rouge, est persisté avant la décision.
   const cle = `${id}/${tete}`;
   const { lecture, verdictsLus } = controlerRejeu(
     db,
-    await lireVerdictVps(depot, tete, { id, signataires }, (jugeLe) =>
+    await lireVerdictVps(depot, tete, { id, signataires, empreinteCle }, (jugeLe) =>
       memoriserVerdictLu(db, cle, jugeLe),
     ),
     cle,

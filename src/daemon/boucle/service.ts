@@ -4,6 +4,7 @@ import type { Porte } from '../confirmations/porte.js';
 import { conditionsMerge, type FaitsMerge } from './conditions-merge.js';
 import { couvrirDiff } from './perimetre.js';
 import {
+  ascendanceConfirmee,
   construirePreuve,
   depotPr,
   lireProtection,
@@ -2753,8 +2754,11 @@ export class ServiceBoucle {
       const vps = modeCi?.ci === 'vps' ? modeCi : null;
       // D77.6-aq : un verdict authentifié fait avancer le maximum partagé, même refusé ensuite.
       const lectureVerdict = vps
-        ? lireVerdictVps(depot, tete, { id: vps.id, signataires: vps.signataires }, (jugeLe) =>
-            memoriserVerdictLu(this.deps.db, `${vps.id}/${tete}`, jugeLe),
+        ? lireVerdictVps(
+            depot,
+            tete,
+            { id: vps.id, signataires: vps.signataires, empreinteCle: vps.empreinteCle },
+            (jugeLe) => memoriserVerdictLu(this.deps.db, `${vps.id}/${tete}`, jugeLe),
           )
         : null;
       const [vue, distante, shaBase, locale, statut, diff, rapport, controles] = await Promise.all([
@@ -2919,17 +2923,20 @@ export class ServiceBoucle {
             ? { locale, poussee: distante, pr: vue.headRefOid, propre: statut === '' }
             : null,
         // D77.6-as : en mode vps, aucun contrôle d'ascendance sur un clone altéré.
+        // D77.6-az : en mode vps, GitHub confirme en plus ce que dit le git local.
         base:
           shaValide(shaBase) && !histoireAlteree
             ? {
                 sha: shaBase,
-                incluse: (
-                  await gitSujet(
-                    depot,
-                    ['merge-base', '--is-ancestor', shaBase, tete],
-                    vps ? ENV_ASCENDANCE : undefined,
-                  )
-                ).ok,
+                incluse:
+                  (
+                    await gitSujet(
+                      depot,
+                      ['merge-base', '--is-ancestor', shaBase, tete],
+                      vps ? ENV_ASCENDANCE : undefined,
+                    )
+                  ).ok &&
+                  (!vps || (await ascendanceConfirmee(depot, repo, shaBase, tete))),
               }
             : null,
         ci:
@@ -2994,6 +3001,12 @@ export class ServiceBoucle {
           source: 'vps',
           lecture: lecture.etat,
           verdict: lecture.etat === 'lu' ? lecture.verdict : null,
+          // D77.6-bb : la preuve garde le commit de verdict et la clé qui l'a signé (égale à
+          // l'empreinte figée, D77.6-bd).
+          ...(lecture.etat === 'lu' && {
+            commit: lecture.commit,
+            ...(vps.empreinteCle !== undefined && { empreinteCle: vps.empreinteCle }),
+          }),
           empreinteMain: shaValide(shaBase) ? await empreinteDeclarationMain(depot, shaBase) : null,
           ...(lecture.etat === 'illisible' && { raison: lecture.raison }),
         };
