@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import {
   argvEcriture,
@@ -23,6 +25,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 const texte = '<b>Texte exact</b>\n**sans Markdown**';
+const A_BLANC = "À blanc : rien n'est parti.";
+const ENVOI_REEL =
+  "Aperçu : rien n'est encore parti. « Envoyer » publie vraiment ce message sur le mesh.";
 const mesh = {
   state: {
     ecritures: false,
@@ -341,7 +346,7 @@ test('proxy absent : bouton désactivé, bandeau et copie conservés', async () 
     ),
   ).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', true);
-  expect(screen.getByText(/À blanc :/)).toBeTruthy();
+  expect(screen.getByText(A_BLANC)).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Copier le texte' })).toHaveProperty('disabled', false);
   fireEvent.change(screen.getByLabelText('Texte'), { target: { value: 'Autre texte' } });
   await voir();
@@ -605,4 +610,95 @@ test('56.6 : une note confirmée conserve un seul statut métier', async () => {
   expect(await screen.findByText('Parti.')).toBeTruthy();
   expect(screen.getAllByRole('status')).toHaveLength(1);
   expect(screen.queryByText('Exécutée')).toBeNull();
+});
+
+test.each(['dm.envoyer', 'carte.note', 'canal.poster'] as const)(
+  'D-AB-1 : proxy configuré et écritures permises, %s : l’aperçu prévient que l’envoi est réel',
+  async (action) => {
+    ouvrir(
+      action,
+      undefined,
+      snapshot({
+        mesh: { ...mesh, state: { ...mesh.state, proxyConfigure: true, ecritures: true } },
+      }),
+    );
+    await voir();
+    expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
+    expect(screen.queryByText(/À blanc/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Envoyer' })).toHaveProperty('disabled', false);
+  },
+);
+
+test('D-AB-1 bis : état du mesh inconnu, l’aperçu prévient que l’envoi est réel', async () => {
+  ouvrir('dm.envoyer', undefined, snapshot());
+  await voir();
+  expect(await screen.findByText(ENVOI_REEL)).toBeTruthy();
+  expect(screen.queryByText(/À blanc/)).toBeNull();
+});
+
+test('D-AB-2 : proxy non configuré, « À blanc » exact sans promesse', async () => {
+  ouvrir('dm.envoyer', undefined, snapshot({ mesh }));
+  await voir();
+  expect(await screen.findByText(A_BLANC)).toBeTruthy();
+  expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+});
+
+test('D-AB-2 : lecture seule, « À blanc » exact et bandeau inchangé', async () => {
+  ouvrir(
+    'dm.envoyer',
+    undefined,
+    snapshot({
+      mesh: { ...mesh, state: { ...mesh.state, proxyConfigure: true, ecritures: false } },
+    }),
+  );
+  await voir();
+  expect(
+    await screen.findByText('Le proxy de ta cellule est en lecture seule : rien ne peut partir.'),
+  ).toBeTruthy();
+  expect(await screen.findByText(A_BLANC)).toBeTruthy();
+  expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+});
+
+test('D-AB-2 : après un 409 proxy_absent, « À blanc » exact et bandeau inchangé', async () => {
+  const h = ouvrir(
+    'dm.envoyer',
+    undefined,
+    snapshot({
+      mesh: { ...mesh, state: { ...mesh.state, proxyConfigure: true, ecritures: true } },
+    }),
+  );
+  h.respond.set('POST /api/swarph/ecrire/envoyer', json(409, { error: 'proxy_absent' }));
+  await voir();
+  await userEvent.click(await screen.findByRole('button', { name: 'Envoyer' }));
+  expect(
+    await screen.findByText(
+      "Le proxy de ta cellule n'est pas configuré. Rien ne peut partir ; l'aperçu reste disponible.",
+    ),
+  ).toBeTruthy();
+  expect(await screen.findByText(A_BLANC)).toBeTruthy();
+  expect(screen.queryByText(ENVOI_REEL)).toBeNull();
+});
+
+test('D-AB-4 : la promesse « L’envoi viendra avec le proxy local » a disparu de web/src et src', () => {
+  // Sous jsdom, import.meta.url n'est pas une URL file: ; vitest tourne à la racine du dépôt.
+  const racine = process.cwd() + sep;
+  const fichiers: string[] = [];
+  const parcourir = (dossier: string) => {
+    for (const entree of readdirSync(dossier, { withFileTypes: true })) {
+      const chemin = join(dossier, entree.name);
+      if (entree.isDirectory()) parcourir(chemin);
+      else if (entree.isFile()) fichiers.push(chemin);
+    }
+  };
+  parcourir(join(racine, 'web', 'src'));
+  parcourir(join(racine, 'src'));
+  expect(fichiers.length).toBeGreaterThan(0);
+  const formes = ["L'envoi", 'L&apos;envoi', 'L’envoi'].map(
+    (d) => `${d} viendra avec le proxy local`,
+  );
+  const fautifs = fichiers.filter((f) => {
+    const contenu = readFileSync(f, 'utf8');
+    return formes.some((forme) => contenu.includes(forme));
+  });
+  expect(fautifs.map((f) => f.slice(racine.length))).toEqual([]);
 });
