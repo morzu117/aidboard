@@ -425,7 +425,7 @@ function Fiche({
             data-node="carte.actions.ecrire-une-note-a-blanc"
             onClick={() => setEcriture(true)}
           >
-            Écrire une note (à blanc)
+            Écrire une note
           </button>
           {ecriture && (
             <EcrireAuMesh

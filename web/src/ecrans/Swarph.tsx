@@ -37,7 +37,7 @@ function Contenu() {
             data-node="swarph.actions.ecrire-au-mesh-a-blanc"
             onClick={() => setEcriture(true)}
           >
-            Écrire au mesh (à blanc)
+            Écrire au mesh
           </button>
           {ecriture && (
             <EcrireAuMesh

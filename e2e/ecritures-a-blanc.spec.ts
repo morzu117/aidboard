@@ -66,7 +66,7 @@ test('trois aperçus, deux refus et aucune écriture sur le faux swarph', async 
     await node(page, 'reglages.mesh.connecter').click();
     await expect(node(page, 'reglages.mesh.etat')).toContainText('monitor actif');
     await page.goto(`${origine}/board/cartes/101`);
-    await page.getByRole('button', { name: 'Écrire une note (à blanc)' }).click();
+    await page.getByRole('button', { name: 'Écrire une note', exact: true }).click();
     const boite = page.getByRole('dialog');
     const apercu = boite.getByRole('region', { name: 'Aperçu' });
     const voir = boite.getByRole('button', { name: "Voir l'aperçu" });
@@ -83,7 +83,12 @@ test('trois aperçus, deux refus et aucune écriture sur le faux swarph', async 
       'swarph board cards say 101 --content-file FICHIER --kind fyi --as peer-a',
     );
     await expect(apercu.locator('pre').nth(1)).toHaveText('Note synthétique à blanc.');
-    await expect(apercu).toContainText("À blanc : rien n'est parti.");
+    // D-AB-1 : ni proxy absent ni lecture seule, « Envoyer » est actif et l'envoi serait réel.
+    await expect(boite.getByRole('button', { name: 'Envoyer', exact: true })).toBeEnabled();
+    await expect(apercu).toContainText(
+      "Aperçu : rien n'est encore parti. « Envoyer » publie vraiment ce message sur le mesh.",
+    );
+    await expect(apercu).not.toContainText('À blanc');
     await expect(apercu).toContainText("Tu as l'obligation #81 ouverte sur cette carte.");
     await expect(apercu).toContainText('Cette note ne la clôt pas');
     await expect(apercu).not.toContainText("l'obligation #82");
@@ -91,7 +96,7 @@ test('trois aperçus, deux refus et aucune écriture sur le faux swarph', async 
     await boite.getByRole('button', { name: 'Fermer', exact: true }).click();
 
     await page.goto(`${origine}/boite`);
-    await page.getByRole('button', { name: 'Répondre (à blanc)' }).click();
+    await page.getByRole('button', { name: 'Répondre', exact: true }).click();
     await expect(boite.getByLabel('Pair', { exact: true })).toHaveValue('peer-b');
     await expect(boite.getByLabel('Kind')).toHaveValue('answer');
     await boite.getByLabel('Texte', { exact: true }).fill('Réponse synthétique.');
@@ -103,7 +108,7 @@ test('trois aperçus, deux refus et aucune écriture sur le faux swarph', async 
     await boite.getByRole('button', { name: 'Fermer', exact: true }).click();
 
     await page.goto(`${origine}/swarph`);
-    await page.getByRole('button', { name: 'Écrire au mesh (à blanc)' }).click();
+    await page.getByRole('button', { name: 'Écrire au mesh', exact: true }).click();
     await boite.getByLabel('Destination').selectOption({ label: 'Canal' });
     await boite.getByLabel('Canal', { exact: true }).fill('canal-test');
     await boite.getByLabel('Texte', { exact: true }).fill('Post synthétique.');

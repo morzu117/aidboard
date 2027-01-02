@@ -138,7 +138,7 @@ test('56.8 : champs, cases et boutons natifs exécutent leurs actions', async ({
     await expect(page.getByRole('heading', { name: 'Demandes au mesh' })).toBeVisible();
 
     await page.goto(`${origine}/boite`);
-    await page.getByRole('button', { name: 'Répondre (à blanc)' }).click();
+    await page.getByRole('button', { name: 'Répondre', exact: true }).click();
     await expect(page.getByRole('dialog').getByLabel('Pair', { exact: true })).toHaveValue(
       'peer-b',
     );

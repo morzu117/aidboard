@@ -333,9 +333,7 @@ for (const doublon of [false, true]) {
           await node(mac, 'board.carte-103').click();
           for (const refus of [true, false]) {
             refuserNote = refus;
-            await mac
-              .getByRole('button', { name: 'Écrire une note (à blanc)', exact: true })
-              .click();
+            await mac.getByRole('button', { name: 'Écrire une note', exact: true }).click();
             const note = mac.getByRole('dialog');
             await note.getByLabel('Texte', { exact: true }).fill('Étape vérifiée.');
             await note.getByRole('button', { name: "Voir l'aperçu" }).click();
